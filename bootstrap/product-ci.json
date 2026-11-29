@@ -1,7 +1,7 @@
 {
   "version": 1,
   "ginux_repository": "LevitateOS/ginux",
-  "ginux_revision": "a10416b569fa2c5c19f6ef55d29639fd3b1058a9",
+  "ginux_revision": "c1dedc05f64bd5b023095cc4696c5809fc44da37",
   "image_manifest": "ginux-acquisition-image.json",
   "image_digest": "0000000000000000000000000000000000000000000000000000000000000000",
   "rocky_signing_key": {
