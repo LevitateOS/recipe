@@ -72,9 +72,12 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GINUX_SOURCE_SHA"
           # As distro-builder builds them (recipe::ginux::tools): the runtime
-          # freestanding (the checkout's target flags), the ginux CLI and image
-          # tool static musl, the allocator for the host.
-          cargo build -p ginux-init --bin ginux --release --target x86_64-unknown-linux-gnu
+          # freestanding (the link flags in the checkout's Makefile, upstream
+          # #322), the ginux CLI and image tool static musl, the allocator for
+          # the host.
+          flags=$(sed -n 's/^FREESTANDING_RUSTFLAGS := //p' Makefile)
+          test -n "$flags" || { echo "no FREESTANDING_RUSTFLAGS line in the Ginux Makefile" >&2; exit 1; }
+          RUSTFLAGS="$flags" cargo build -p ginux-init --bin ginux --release --target x86_64-unknown-linux-gnu
           RUSTFLAGS='' CC_x86_64_unknown_linux_musl=gcc cargo build --release --target-dir target/host \
             -p ginux-cli -p ginux-oci --target x86_64-unknown-linux-musl
           RUSTFLAGS='' cargo build --release --target-dir target/host -p ginux-allocator
