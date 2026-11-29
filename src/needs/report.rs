@@ -212,6 +212,9 @@ pub fn explain_recipe(
 /// of today's recipe source or Ginux. The runtime's audit lines
 /// (`GINUX_NATIVE_AUDIT: … operation=OP policy-source=S policy-rule=N …`) are
 /// in the supervisor log copy; absence and truncation are explicit.
+/// `network.connect` also matches the denied `syscall.socket` and
+/// `syscall.connect` lines of a run without a network grant
+/// ([`contract::is_network_refusal`]).
 pub fn explain_invocation(directory: &Path, operation: &str) -> Result<serde_json::Value> {
     let crate::invocation_log::Recorded {
         authority,
@@ -230,7 +233,8 @@ pub fn explain_invocation(directory: &Path, operation: &str) -> Result<serde_jso
             .split_whitespace()
             .filter_map(|part| part.split_once('='))
             .collect::<BTreeMap<_, _>>();
-        if fields.get("operation") != Some(&operation) {
+        let refusal = operation == contract::TCP_CONNECT && contract::is_network_refusal(&fields);
+        if fields.get("operation") != Some(&operation) && !refusal {
             continue;
         }
         let source = fields.get("policy-source").copied().unwrap_or("unknown");
@@ -238,7 +242,20 @@ pub fn explain_invocation(directory: &Path, operation: &str) -> Result<serde_jso
             .get("policy-rule")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
-        let recipe_rule = receipt.contract.provenance(source, index, operation);
+        // The refusal came from the missing network backend, not from the
+        // `syscall.*` allow rule the line names.
+        let recipe_rule = if refusal && !receipt.contract.grants_network() {
+            "NEEDS.network has no effective outbound TCP grant (including caller narrowing): \
+             the network grant is missing, so Ginux has no network backend and refuses socket \
+             and connect"
+                .to_owned()
+        } else {
+            receipt.contract.provenance(
+                source,
+                index,
+                fields.get("operation").copied().unwrap_or(operation),
+            )
+        };
         decisions.push(serde_json::json!({"audit":line,"recipe_rule":recipe_rule}));
     }
     Ok(

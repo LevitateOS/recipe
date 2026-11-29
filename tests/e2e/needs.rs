@@ -294,13 +294,26 @@ fn build(src, out) {
     );
     assert_success(&explanation);
     let value: serde_json::Value = serde_json::from_slice(&explanation.stdout).unwrap();
-    assert!(!value["decisions"].as_array().unwrap().is_empty());
+    // A grant-less run's curl is refused at `socket()` (no network backend),
+    // audited as `syscall.socket`; `explain` maps `network.connect` to that
+    // denial and says the network grant is missing. `default-deny` appears
+    // only with `operation=unknown`, never here.
     assert!(
         value["decisions"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|decision| decision["audit"].as_str().unwrap().contains("default-deny"))
+            .any(|decision| {
+                let audit = decision["audit"].as_str().unwrap();
+                (audit.contains(" operation=syscall.socket ")
+                    || audit.contains(" operation=syscall.connect "))
+                    && audit.contains(" action=deny ")
+                    && decision["recipe_rule"]
+                        .as_str()
+                        .unwrap()
+                        .contains("network grant is missing")
+            }),
+        "{value}"
     );
     assert!(
         value["recipe"]["needs"]["network"]

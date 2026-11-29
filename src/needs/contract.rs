@@ -2,6 +2,7 @@
 //! starting a workload or resolving a network hostname.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The Ginux runtime Recipe runs its workers on. Each kind has its own pins
 /// ([`Pins`]); [`RUNTIME`] is the one in use.
@@ -83,6 +84,21 @@ pub(crate) fn operation(name: &str) -> &str {
     } else {
         name
     }
+}
+
+/// Whether an audit line is a network refusal that `network.connect` stands
+/// for. Without a grant the instance has `network.backend = "none"`: Ginux has
+/// nothing to mediate `socket()` through and denies it before any connect, and
+/// a connect is denied by name, both under `syscall.*` operation names rather
+/// than [`TCP_CONNECT`]. Only denied lines count: an allowed `syscall.socket`
+/// or `syscall.connect` is other socket use (AF_UNIX, say), and the audit line
+/// carries no address family to tell a denied one apart, so every denied
+/// `socket`/`connect` of the run is reported.
+pub(crate) fn is_network_refusal(fields: &BTreeMap<&str, &str>) -> bool {
+    matches!(
+        fields.get("operation").copied(),
+        Some("syscall.socket" | "syscall.connect")
+    ) && fields.get("action") == Some(&"deny")
 }
 
 /// The distinct TCP ports of the endpoints `options` declare, sorted. Known
@@ -255,6 +271,12 @@ impl Contract {
             ));
         }
         out
+    }
+
+    /// Whether the contract admits outbound TCP, i.e. the run had a network
+    /// grant and Ginux a network backend.
+    pub fn grants_network(&self) -> bool {
+        self.allow.iter().any(|rule| rule == TCP_CONNECT)
     }
 
     /// Map the effective upstream rule back to its declaration/base owner.
