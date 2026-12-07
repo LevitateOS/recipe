@@ -12,14 +12,14 @@ permissions:
 
 jobs:
   changes:
-    uses: LevitateOS/LevitateOS/.github/workflows/detect-changes.yml@00996159fb2d8a454df85a292b78b9cb99ea90a6
+    uses: LevitateOS/LevitateOS/.github/workflows/detect-changes.yml@aee67c045c7a288cba62bb4c07504675df1bad25
     with:
       type: any
 
   ci:
     needs: changes
     if: needs.changes.outputs.has_changes == 'true' || github.event_name == 'workflow_dispatch'
-    uses: LevitateOS/LevitateOS/.github/workflows/rust-ci.yml@00996159fb2d8a454df85a292b78b9cb99ea90a6
+    uses: LevitateOS/LevitateOS/.github/workflows/rust-ci.yml@aee67c045c7a288cba62bb4c07504675df1bad25
     with:
       msrv: '1.93'
 
