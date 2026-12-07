@@ -1135,11 +1135,13 @@ RECIPE_TEST_BIN=/absolute/path/to/recipe cargo test --offline \
 
 The `test-hooks` feature adds the hooks the `system_journal` cases stop a system
 change with (`RECIPE_TEST_ABORT_AT=staging:N|committing:N`,
-`RECIPE_TEST_FREE_BYTES=N`); the shipped binary is built without it. Those cases
-need no Ginux, image or sudo:
+`RECIPE_TEST_FREE_BYTES=N`); the shipped binary is built without it. Those cases,
+and the `system_route` cases, need no Ginux, image or sudo (`system_route` also
+needs `flock` from util-linux on PATH):
 
 ```sh
 cargo test -p levitate-recipe --features test-hooks --test e2e system_journal::
+cargo test -p levitate-recipe --features test-hooks --test e2e system_route::
 ```
 
 The checkout's workspace and the privileges above are required. See the

@@ -10,7 +10,9 @@
 //! (`RECIPE_TEST_ABORT_AT`, `RECIPE_TEST_FREE_BYTES`); without the feature
 //! those cases fail and say so. The shipped binary is built without it.
 //! `system_journal` needs no Ginux, no image and no sudo (its header has its
-//! preconditions).
+//! preconditions). `system_route` runs the A/B system route against a recab
+//! stand-in and needs no Ginux either (`cargo test --test e2e system_route::`;
+//! its header has its preconditions).
 //!
 //! # Preconditions (Ginux suites)
 //!
@@ -471,3 +473,5 @@ mod mirror;
 mod receipt_migration;
 #[path = "e2e/system_journal.rs"]
 mod system_journal;
+#[path = "e2e/system_route.rs"]
+mod system_route;

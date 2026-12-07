@@ -1,21 +1,41 @@
-# Managed integration CI
+# CI
 
-The package declares Rust 1.93 as its MSRV and retains a release Cargo.lock.
-Shared CI builds/checks the selected dependencies on stable and MSRV and runs
-Clippy/formatting. No CI job builds without Cargo.lock (cut for CI cost).
-Shared workflow definitions are pinned to superproject commit
-`eea341c64a065d8465727919a72bc592878ea70b`; changing their behavior requires an
-explicit source update.
+The package declares Rust 1.93 as its MSRV and keeps a committed `Cargo.lock`.
+`.github/workflows/ci.yml` has three jobs:
 
-`managed-integration` runs only on a manual dispatch (Actions > CI > Run workflow),
-never on a push. It uses a disposable Ubuntu 24.04 hosted runner. Compilation
-runs as the ordinary runner user. Only integration execution uses `sudo`, because
-the public Ginux lifecycle runs its helper through `sudo` as root. Use a disposable host.
-The job builds the Ginux CLI, image tool and runtime, installs them root-owned at
-`/usr/libexec/ginux` on the runner, produces the image layout, and passes the CLI,
-the image reference and the layout to the e2e runner (`RECIPE_GINUX`,
-`RECIPE_IMAGE`, `RECIPE_IMAGE_LAYOUT`). The preconditions of every Ginux suite
-are in the header of `tests/e2e.rs`.
+- `changes` calls the superproject's `detect-changes.yml` with `type: any`.
+  Documentation-only pushes and pull requests skip the `ci` job.
+- `ci` calls the superproject's `rust-ci.yml` with `msrv: '1.93'`. It builds
+  with `cargo build`, runs `cargo clippy -- -D warnings` and
+  `cargo fmt -- --check`, and runs `cargo check` on the MSRV, all with the
+  committed `Cargo.lock`.
+- `managed-integration` runs only on a manual dispatch, never on a push or a
+  pull request. It is described below.
+
+The two shared-workflow `uses:` lines name a commit in LevitateOS/LevitateOS, not
+a branch or a tag. Changing shared workflow behavior is therefore a deliberate
+update of that pin in `.github/workflows/ci.yml`; no other change runs a newer
+version. Every action the shared workflows use is pinned by commit the same way.
+The file is the source of truth for the pins, so this document does not copy
+them.
+
+## Managed integration
+
+`managed-integration` runs on a manual dispatch (Actions > CI > Run workflow),
+never on a push. The dispatch takes no inputs. It uses a disposable Ubuntu 24.04
+hosted runner. The job uses `sudo` to apt-install the host prerequisites, builds
+Ginux as the runner user, `sudo install`s the root-owned Ginux tools, and only
+then compiles Recipe; it uses `sudo` again for integration execution, because
+the public Ginux lifecycle runs its helper through `sudo` as root. Use a
+disposable host.
+
+The job builds the Ginux CLI, image tool, runtime and allocator, and installs
+the helper from `scripts/ginux-host-instance-helper.sh`. The helper, image tool
+and runtime are root-owned under `/usr/libexec/ginux` and the allocator under
+`/usr/lib64/ginux`. The CLI stays at `.artifacts/managed-ci/ginux/ginux-cli` and
+is passed as `RECIPE_GINUX`. The job produces the image layout and passes the
+image reference and the layout as `RECIPE_IMAGE` and `RECIPE_IMAGE_LAYOUT`. The
+preconditions of every Ginux suite are in the header of `tests/e2e.rs`.
 
 The job reads the Ginux source, image manifest, output manifest digest and public
 input URLs from [`bootstrap/managed-ci.json`](../bootstrap/managed-ci.json). Missing or
@@ -55,7 +75,7 @@ cargo test --release --features test-hooks --test e2e --test library_backend --t
 sudo python3 scripts/managed-integration.py \
   --build-json .artifacts/managed-ci/build.json \
   --ginux-dir /absolute/path/to/the/five/ginux/files --ginux-source "$GINUX_SOURCE_SHA" \
-  --image /absolute/path/to/image.oci.tar --image-digest "$RECIPE_IMAGE_MANIFEST_DIGEST" \
+  --image /absolute/path/to/image.oci.tar --image-digest "$RECIPE_IMAGE_DIGEST" \
   --output .artifacts/managed-ci/results
 ```
 
@@ -64,7 +84,18 @@ and hash identities, every case's logs/receipts and final integrity/results.
 Interrupted, failed and omitted cases are never passes. Fixture trees remain
 in local output for investigation.
 
-Pushes and ordinary manual dispatches validate only. Publication requires a
-manual dispatch with `publish_release: true` and successful shared and managed
-CI; `version_bump` is passed to the release producer. Pushing, hosted dispatches
-and publishing still require the applicable user authorization.
+## Publishing
+
+CI never publishes. A release is made on the owner's machine with
+
+```sh
+cargo xtask release recipe --publish
+```
+
+in the LevitateOS superproject (`xtask/src/tasks/recipe_release.rs`), after the
+e2e and gate checks pass for the same Recipe commit. The command builds every
+release format and creates the GitHub release in LevitateOS/recipe. `--publish`
+refuses a build that is not official (dirty sources or a non-static input), a
+commit that is not on the recipe repository's `master` branch, and a version that
+already has a release. Pushing, hosted dispatches and publishing still require
+the applicable user authorization.

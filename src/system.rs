@@ -1477,11 +1477,12 @@ fn write_running_account_file(
 /// into their `+` files and renamed over. On any error the `+` files still
 /// held are removed.
 ///
-/// Remaining risk: BusyBox opens and reads the old file before it takes
-/// `<file>+`. A BusyBox `passwd`/`adduser` that read a file just before
-/// Recipe renamed over it writes back its own copy, without Recipe's new
-/// line. The account is then missing from this computer's files (the other
-/// root's own files keep it); the next system change adds it again.
+/// Remaining risk: BusyBox opens the old file, and later reads that
+/// descriptor, before it takes `<file>+`. A BusyBox `passwd`/`adduser` that
+/// read a file just before Recipe renamed over it writes back its own copy,
+/// without Recipe's new line. The account is then missing from this
+/// computer's files (the other root's own files keep it); a later change that
+/// declares the account again adds it back, and an unrelated change does not.
 fn write_running_accounts(running: &RunningAccounts) -> Result<()> {
     if running.lines.is_empty() {
         return Ok(());
