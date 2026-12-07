@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
 use super::system_route::{
-    Roots, effects, finish, immutable, load_record, now, pending_json, producer_args, roots,
-    save_record, settle, tell, timed, write_into,
+    Roots, effects, finish, immutable, load_record, now, pending_json, producer_args,
+    recover_first, roots, save_record, settle, tell, timed, write_into,
 };
 
 /// Where the root is, and what kind of root it is.
@@ -265,6 +265,10 @@ fn apply(cli: &mut Cli, folder: &Path) -> Result<()> {
     let m = release.manifest.clone();
     let target = target(cli)?;
     let root = target.root.clone();
+    // A change cut off in this root (a step of an earlier apply among them)
+    // is undone or finished at file level before anything else, and before
+    // the step record is looked at.
+    recover_first(cli, &root)?;
     // Changes waiting for the other root that a copy wiped are written
     // first, so the release lands on top of them.
     let not_done = match &target.ab {
@@ -311,7 +315,7 @@ fn apply(cli: &mut Cli, folder: &Path) -> Result<()> {
     let base_current = base.recipe_digest == release.digest;
     let progress = progress_path()?;
     let mut record = release::Progress {
-        schema: 1,
+        schema: release::Progress::SCHEMA,
         root: root.clone(),
         folder: folder.clone(),
         os: m.os.clone(),

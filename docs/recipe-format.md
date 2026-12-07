@@ -136,6 +136,7 @@ as far as each can (the limits below say how far); callers can only narrow it.
 | `memory_mib` | default 2048; the per-process address-space bound of the instance |
 | `storage_max_objects` | default 16384; bounds the members of the archive taken out of the run |
 | `storage_max_bytes` | default bounded by memory; bounds the bytes of the archive taken out of the run |
+| `work_max_bytes` | the size of a Ginux run's work space, everything it writes into its root (`/work`, `/out`, temporary files); default 16 GiB, 256 MiB to 1 TiB (below) |
 | `timeout_secs` | default 3600, 1 to 86400 |
 | `runtime` | `"minimal"`, or left out: the image a Ginux run is unpacked from (below) |
 
@@ -188,11 +189,29 @@ bodies it reads. Ginux itself grants only the PORTS of the declared endpoints
 on the shared host network and counts nothing: a program the recipe starts
 (`git`, `curl`, a build system) can connect to any address on a granted port,
 with no connection or byte cap, and `network_usage` does not include it.
-Likewise `storage_max_bytes` and `storage_max_objects` are not limits inside a
-run (a recipe can fill the host disk while it runs; a watchdog cancels the run
-when the free space of Ginux's state root falls below the larger of 2 GiB and
-5 %); they bound the archive taken out of it, and an output over them fails the
-run after the fact with the storage message.
+`storage_max_bytes` and `storage_max_objects` are not limits inside a run;
+they bound the archive taken out of it, and an output over them fails the run
+after the fact with the storage message.
+
+**The work space.** `work_max_bytes` is the limit inside a Ginux run: its root
+is an overlay whose writable layer is a file system of that size, so a run
+that writes more gets "no space left on device" and fails in the `storage`
+category with "the run's work space (16 GiB) is full. Raise
+NEEDS.work_max_bytes in the recipe, or run again with --work-max-bytes 32G."
+(with the run's own size, and twice it). Running out of inodes counts as
+full as well. When the free space of the disk made the work space smaller
+than its cap, the message says to free space there instead. Declare it when the build needs more
+than 16 GiB of room, or less to leave room for parallel runs. Unlike the other
+fields, the caller may raise it as well as lower it: `--work-max-bytes SIZE`
+(`512M`, `32G`, `1T`, or bytes) replaces the declared value for one run, and
+it is no part of the run's identity. Before the run the helper checks that
+the work space fits beside the runs already going; when it does not, the run
+is refused with the free space left, unless `--work-overcommit` is given.
+On a host without overlay mounts the run is not capped (the helper and
+Recipe say so once) and only the free-space watchdog holds: it cancels the
+run when the free space of Ginux's state root falls below the larger of 2 GiB
+and 5 %. A recipe that starts no program runs on the host, and this field
+does not apply to it.
 
 #### Defines (answer 2)
 
@@ -698,6 +717,39 @@ package folder itself: `make install DESTDIR=out` with `--prefix=PREFIX`
 would put the files under `out/PREFIX/...`. The note's example has that
 mistake.
 
+#### Package symlinks
+
+A `package` output holds `bin/`, `share/` and `lib/` and nothing else at its
+top: `bin/COMMAND` files are the commands, `share/` is linked into the
+profile, and `lib/` is the package's own (linked nowhere). A program with
+files of its own goes under `lib/NAME/`, with its command in `bin/`. There is
+no `libexec/`. Setuid and setgid files and special files are refused.
+
+A symbolic link in a package is placed only in a package folder whose
+receipt is schema 2 (written by the next Recipe release; this release keeps
+the schema it finds and writes schema 1 into a new folder). In a schema 1
+folder every link is refused, with the link named; the way forward there is
+to copy the target in place of the link, or to put a small launcher script in
+`bin/` that runs the program. Where links are placed, each one must:
+
+- have a relative target;
+- resolve inside the package: Recipe opens the package folder and the link's
+  path with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`,
+  so the kernel follows every link on the way, earlier links to folders
+  included, and refuses any step that leaves the package. With
+  `lib/up -> ..`, the link `share/x -> ../lib/up/../../../etc` is refused,
+  though its text names `etc` inside the package;
+- lead to a regular file or a folder (not dangling, not a loop);
+- under `bin/`, lead to an executable regular file, which may be under
+  `lib/`: `bin/node -> ../lib/node/bin/node` is allowed.
+
+Refused links (absolute, leaving the package, dangling, looping, a command
+that leads nowhere executable) fail the install with the link and its target
+named. A placed link is made again in each new generation (never
+hard-linked), and the receipt records it as `{"path": "bin/node", "link":
+"../lib/node/bin/node"}`. A profile link to a package's link resolves through
+it.
+
 #### Downloading inside `build` (answer 8)
 
 A recipe that declares no `SOURCES` may download in `build` with `download`,
@@ -1099,6 +1151,7 @@ Each recipe:
 | `state` | `none`, `downloaded`, `built` or `installed`, on this system |
 | `installed_version` | the installed version, or `null` |
 | `keep` | whether the keep option is on |
+| `hidden` | for an installed package, the system commands its commands come before on `PATH`: `[{"command": "rg", "hidden": "/usr/bin/rg"}]`; empty otherwise. `recipe list` shows them in a column |
 
 Gone: `hooks`.
 
@@ -1140,6 +1193,8 @@ Each package:
 | `needs` | the `NEEDS` it had when installed |
 | `installed_on` | seconds since 1970 |
 | `size_bytes` | its installed files |
+| `files` | its files, `[{"path": "bin/rg"}]`, with `"link"` for a symbolic link (section 3.1, "Package symlinks") |
+| `hidden` | the system commands its commands come before on `PATH`, as in `list --json` |
 | `keep` | the keep option |
 | `on_disk` | `{"downloads": BYTES, "build": BYTES}`: material it holds beside the installed files |
 | `update` | `null`, or `{"to": VERSION, "reason": "version" or "recipe", "source": NAME}`: the recipe as last fetched names another version or is another file. Nothing is fetched to know it. |
@@ -1292,6 +1347,13 @@ With `--machine-events`, one JSON object per line with an `event` field:
 - `fetch`: `recipe`, `source`, `bytes`, `total` (null when unknown).
 - `progress`: `recipe`, `phase`, `what`, `done`, `total`.
 - `done`: `recipe`; the last event of a run that succeeded.
+- `shadows`: `package`, `command`, `hidden`: an installed package's command
+  comes before the system command `hidden` (a full path) on `PATH`. Told once,
+  when the package is activated (also with `--json`); without either option
+  the line is `ripgrep's 'rg' now comes before /usr/bin/rg on your PATH. Run
+  /usr/bin/rg for the system one, or 'recipe remove ripgrep'.` Nothing is
+  refused for it. A `--system` change tells the same for the system profile
+  of a root with the immutable-system marker, naming `recipe --system remove`.
 - `failed`: `recipe`, `step` (null when no step failed) and `reason`; the last
   event of a run that failed. (The `refused` field of the downstream launcher's
   denied-connection log is gone: the native audit lines do not name the address.)

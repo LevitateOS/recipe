@@ -22,6 +22,15 @@
 //! runtime fetch`, which reaches the helper without the guard. Everything else
 //! exits 64, as the helper does for a usage error.
 //!
+//! Before each `import` the guard runs the helper's `prune --keep HEX...` with
+//! the digests of the allowlist and of the image being imported, so cached
+//! image trees of images an update replaced are removed (a missing or
+//! untrusted allowlist prunes nothing). The instance is recorded as owned by
+//! the Recipe process its name carries (`recipe-<uid>-<pid>-...`, a process
+//! of the caller), with that process's start time (`--owner PID START`), so
+//! the helper's sweep deletes it once that process is gone. A config with
+//! `[storage] work_overcommit = true` is passed on as `--work-overcommit`.
+//!
 //! `recipe-ginux-guard --check-config [--image-allowlist LIST] FILE` runs only
 //! the config check (no root, no helper): exit 0, or 65 with the reason on
 //! standard error. With `--image-allowlist` the image is also checked against
@@ -144,6 +153,8 @@ mod shape {
     pub const FS_DENY: [&str; 1] = ["/inputs"];
     pub const DEVICES: [&str; 3] = ["null", "random", "urandom"];
     pub const MAX_PORTS: usize = 8;
+    /// `[storage] work_max_bytes`: 256 MiB to 1 TiB (Ginux's own range).
+    pub const WORK_MAX_BYTES: RangeInclusive<i64> = (256 << 20)..=(1 << 40);
 }
 
 struct Failure {
@@ -421,6 +432,17 @@ fn parse<'a>(args: &[&'a str], caller: u32) -> Checked<Request<'a>> {
                 "--max-path",
                 path_bound,
                 path,
+            ]
+            | [
+                name,
+                "--max-bytes",
+                bytes,
+                "--max-members",
+                members,
+                "--max-path",
+                path_bound,
+                path,
+                "--seal",
             ],
         ) => {
             check_bounds(verb, [bytes, members, path_bound])?;
@@ -580,13 +602,23 @@ fn import(caller: Caller, name: &str, config: &str) -> Checked<i32> {
     } else {
         Images::Listed(IMAGE_ALLOWLIST)
     };
-    let text = sanitize(&bytes, Some(name), images)?;
+    let sanitized = sanitize_config(&bytes, Some(name), images)?;
+    let owner = owner(name, caller)?;
     std::env::set_current_dir("/").map_err(|error| os_error("cannot enter /", error))?;
+    prune(&sanitized.root);
     // Blocked from here on, so a signal cannot end the guard between writing
     // the copy and removing it; one that arrives is passed to the helper.
     let signals = Signals::block()?;
-    let staged = Staged::write(&text)?;
-    let spawned = helper(&["import", name, &staged.file.to_string_lossy()]).spawn();
+    let staged = Staged::write(&sanitized.text)?;
+    let file = staged.file.to_string_lossy().into_owned();
+    let mut verb = vec!["import", name, file.as_str()];
+    if let Some((pid, start)) = &owner {
+        verb.extend(["--owner", pid.as_str(), start.as_str()]);
+    }
+    if sanitized.overcommit {
+        verb.push("--work-overcommit");
+    }
+    let spawned = helper(&verb).spawn();
     let status = spawned.and_then(|child| signals.wait_forwarding(child));
     staged.remove();
     match status {
@@ -595,6 +627,95 @@ fn import(caller: Caller, name: &str, config: &str) -> Checked<i32> {
             UNAVAILABLE,
             format!("{ME}: cannot run {HELPER}: {error}"),
         )),
+    }
+}
+
+/// The Recipe process an instance belongs to: the pid in its name
+/// (`recipe-<uid>-<pid>-<hex>`, `src/ginux.rs` `instance_name`) and that
+/// process's start time, field 22 of `/proc/PID/stat`. The process must be
+/// the caller's own (its real uid), except for root. A name without a pid
+/// part records no owner: the helper's sweep then leaves the instance to its
+/// creator's `delete`.
+fn owner(name: &str, caller: Caller) -> Checked<Option<(String, String)>> {
+    let Some(pid) = name
+        .strip_prefix("recipe-")
+        .and_then(|rest| rest.split('-').nth(1))
+        .and_then(number)
+        .filter(|pid| *pid > 0 && *pid <= i32::MAX as u64)
+    else {
+        return Ok(None);
+    };
+    let refused = |reason: &str| {
+        fail(
+            NOPERM,
+            format!(
+                "{ME}: the instance name {} names process {pid}, {reason}; Recipe names its instances after its own process, so run Recipe again",
+                shown(name)
+            ),
+        )
+    };
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| refused("which does not exist"))?;
+    // Fields after the command name, which may hold spaces and parentheses.
+    let after = stat
+        .rsplit_once(") ")
+        .map(|(_, after)| after)
+        .ok_or_else(|| refused("whose /proc record cannot be read"))?;
+    let start = after
+        .split(' ')
+        .nth(19)
+        .and_then(number)
+        .ok_or_else(|| refused("whose /proc record cannot be read"))?;
+    if caller.uid != 0 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .map_err(|_| refused("which does not exist"))?;
+        let real = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|ids| ids.split_whitespace().next())
+            .and_then(number);
+        if real != Some(u64::from(caller.uid)) {
+            return Err(refused(&format!(
+                "which is not a process of uid {}",
+                caller.uid
+            )));
+        }
+    }
+    Ok(Some((pid.to_string(), start.to_string())))
+}
+
+/// Run the helper's `prune --keep` with the allowlist's digests and the
+/// digest of `image`, the image this import uses. A missing or untrusted
+/// allowlist prunes nothing; a failed prune is a warning, never a refusal.
+fn prune(image: &str) {
+    let Ok(text) = read_allowlist(IMAGE_ALLOWLIST) else {
+        return;
+    };
+    let mut keep: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .chain(std::iter::once(image))
+        .filter_map(|line| line.split_once("@sha256:").map(|(_, hex)| hex))
+        .filter(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .collect();
+    keep.sort_unstable();
+    keep.dedup();
+    let mut verb = vec!["prune", "--keep"];
+    verb.extend(keep);
+    match helper(&verb).stdin(std::process::Stdio::null()).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!(
+            "{ME}: warning: removing cached images of replaced runtime images failed ({status}); the run goes on"
+        ),
+        Err(error) => {
+            eprintln!("{ME}: warning: cannot run {HELPER} prune: {error}; the run goes on")
+        }
     }
 }
 
@@ -1021,6 +1142,17 @@ struct Config {
     vcpus: i64,
     memory_mib: i64,
     ports: Vec<u16>,
+    /// `[storage] work_max_bytes`, when the config sets it.
+    work_max_bytes: Option<i64>,
+}
+
+/// A checked config: the re-rendered text and what the guard passes on as
+/// helper options instead of config keys.
+struct Sanitized {
+    text: String,
+    root: String,
+    /// `[storage] work_overcommit = true`: `--work-overcommit`.
+    overcommit: bool,
 }
 
 /// Which image references a config may name.
@@ -1036,6 +1168,11 @@ enum Images<'a> {
 /// the checked values alone. The instance id becomes `name` (the helper sets
 /// it to the instance name anyway); without a name it is kept.
 fn sanitize(bytes: &[u8], name: Option<&str>, images: Images<'_>) -> Checked<String> {
+    sanitize_config(bytes, name, images).map(|sanitized| sanitized.text)
+}
+
+/// [`sanitize`] with the values the guard passes on beside the text.
+fn sanitize_config(bytes: &[u8], name: Option<&str>, images: Images<'_>) -> Checked<Sanitized> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("it is not UTF-8"))?;
     let document: toml::Table = text.parse().map_err(|error: toml::de::Error| {
         invalid(format!("it is not TOML: {}", shown(error.message())))
@@ -1182,8 +1319,18 @@ fn sanitize(bytes: &[u8], name: Option<&str>, images: Images<'_>) -> Checked<Str
     }
 
     let storage = top.table("storage", "storage")?;
-    storage.only(&["assignments"])?;
+    storage.only(&["assignments", "work_max_bytes", "work_overcommit"])?;
     storage.exact_list("assignments", &[])?;
+    let work_max_bytes = if storage.map.contains_key("work_max_bytes") {
+        Some(storage.integer("work_max_bytes", shape::WORK_MAX_BYTES)?)
+    } else {
+        None
+    };
+    let overcommit = match storage.map.get("work_overcommit") {
+        None => false,
+        Some(toml::Value::Boolean(true)) => true,
+        Some(_) => return Err(invalid("storage.work_overcommit must be true when present")),
+    };
 
     let devices = top.table("devices", "devices")?;
     devices.only(&["assignments"])?;
@@ -1199,14 +1346,19 @@ fn sanitize(bytes: &[u8], name: Option<&str>, images: Images<'_>) -> Checked<Str
     failure.only(&["policy"])?;
     failure.exact("policy", "stop")?;
 
-    Ok(render(&Config {
-        id: name.unwrap_or(id).to_string(),
+    Ok(Sanitized {
+        text: render(&Config {
+            id: name.unwrap_or(id).to_string(),
+            root: root.to_string(),
+            environment: environment.into_iter().map(str::to_string).collect(),
+            vcpus,
+            memory_mib,
+            ports,
+            work_max_bytes,
+        }),
         root: root.to_string(),
-        environment: environment.into_iter().map(str::to_string).collect(),
-        vcpus,
-        memory_mib,
-        ports,
-    }))
+        overcommit,
+    })
 }
 
 fn allow(shared: bool) -> Vec<&'static str> {
@@ -1386,6 +1538,9 @@ fn render(config: &Config) -> String {
         ));
     }
     out.push_str("\n[storage]\nassignments = []\n");
+    if let Some(bytes) = config.work_max_bytes {
+        out.push_str(&format!("work_max_bytes = {bytes}\n"));
+    }
     out.push_str(&format!(
         "\n[devices]\nassignments = {}\n",
         list(&shape::DEVICES)

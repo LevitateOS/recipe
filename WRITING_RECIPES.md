@@ -142,11 +142,15 @@ Two limits do not exist inside a Ginux run, and a recipe must not assume them:
   (`download`, `download_exact`, the `SOURCES` fetches) are held to the declared
   `HOST:PORT` and to `network_max_bytes`. Declare the endpoints you mean, and
   prefer `SOURCES` or `download` over a program's own fetching.
-- **There is no storage limit while the run lives.** `storage_max_bytes` and
-  `storage_max_objects` bound the archive Recipe takes out of the run: an output
-  over them fails the run afterwards. A runaway recipe can fill the host disk
-  (a watchdog cancels the run when the free space of Ginux's state root falls
-  below the larger of 2 GiB and 5 %).
+- **A run has a work space of its own.** Everything a Ginux run writes into
+  its root counts against `NEEDS.work_max_bytes` (default 16 GiB); a run that
+  fills it fails with "the run's work space (16 GiB) is full", the field to
+  raise and the flag (`--work-max-bytes`) for one run. Declare it when a build
+  needs more room. `storage_max_bytes` and `storage_max_objects` bound the
+  archive Recipe takes out of the run: an output over them fails the run
+  afterwards. On a host without overlay mounts the run is not capped (Recipe
+  says so) and a watchdog cancels it when the free space of Ginux's state root
+  falls below the larger of 2 GiB and 5 %.
 
 A recipe that runs in Ginux also needs the host to allow it: root, or an
 administrator's sudoers rule (`recipe runtime stage --sudoers GROUP`); see

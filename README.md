@@ -102,7 +102,12 @@ its lock to the Recipe it runs (`RECAB_LOCK_FD`), and Recipe passes it to the
 is busy they report without writing again what a copy wiped. Before the first
 write into the other root Recipe runs `recab other-check` (its line is shown;
 its refusal stops the change), and after the last, also after a failed write,
-`recab other-written`, so recab knows the root changed.
+`recab other-written`, so recab knows the root changed. While the running root
+is not the boot default yet (it is still starting, or it was held back), recab
+refuses with exit 21 and its own text (the facts and `recab keep`): a change
+then stops with recab's text and exits 21 too, and `installed` and `state`
+skip writing again what a copy wiped and say so ("The running root is not the
+boot default yet, ...") but still report.
 
 A system without `recab.immutable` on its kernel command line has one root, the
 running one, and no recab. `--system` there writes the change into that root with
@@ -186,6 +191,62 @@ is reported like a failed effects run (JSON `effects.library_cache.status` `fail
 exit status nonzero) and does not undo the change; the next change rebuilds it. The
 other values are `done`, `none` (not such a root, or no `ldconfig`) and `unchanged`.
 
+**Interrupted changes.** Every system change (`install`, `update`, `remove`,
+`apply-release`, and the effects written after them) is written in two phases, with
+a journal, `usr/lib/recipe/change.json`, inside the root it writes (beside the
+receipt, so it goes with `--root DIR` too). First every new file, link and account
+file is staged beside its final path as `.recipe-write-NAME` (a payload file on the
+root's filesystem is moved there, any other copied), with its digest checked and
+its mode, owner and attributes set, and the new receipt as `system.json.new`; a path
+that becomes a folder is staged as one folder; then one flush. Nothing in place has
+changed yet. Then the journal says `committing` and the staged files are renamed into
+place (a folder that becomes a file is moved aside as `.recipe-old-NAME` first);
+only then are the old files, the old folders and the empty folders removed, the
+receipt renamed, and the journal deleted. A power cut or crash leaves the journal:
+
+- cut off while staging, the change is **undone**: "An interrupted system change
+  (install firefox) was undone. Nothing of it had been put in place.";
+- cut off while committing, it is **finished**: "An interrupted system change
+  (install firefox) was finished.";
+- when a path holds neither the old nor the new version, nothing more is changed and
+  the message names the path and the way forward: `recipe --system recover
+  --abandon` deletes the journal and the staged files and keeps the root as it is
+  with the old receipt, then the same change again;
+- when the receipt is neither the one from before the change nor the one it
+  wrote, something else wrote the root since: recovery stops, says so and points
+  to `recipe --system recover --abandon`.
+
+A change that recovery leaves written in full (finished, or found already done)
+then gets what every change gets: the root's effects recipe and its library
+cache, also in the install-medium rescue (`recipe --system --root /mnt recover`).
+
+Recovery runs only under the change lock: at the start of every change, and with
+`recipe --system [--root DIR] recover [--abandon]`. `installed` and `state` never
+recover: they add one line, "A system change (install firefox) is running." while
+another command holds the lock, else "... was interrupted. Run 'recipe --system
+recover' to undo or finish it; the next system change does this too.", and with
+`--json` a field `system_change` (`operation`, `state` `running` or `interrupted`,
+`root`, `message`). An install or update also takes files a cut-off change already
+put in place without a journal (an older Recipe, or after `--abandon`) as done: a
+file that is exactly the incoming version counts as written, for a package the
+receipt does not hold yet too, as long as no other package owns the path and it is
+not a folder. A folder that becomes a file is refused, with nothing changed, while
+it holds a file the change does not remove ("/usr/lib/foo is a folder in this root
+and the new version needs a file there, but the folder holds
+/usr/lib/foo/local.conf, which no package owns. Move that file away and run the
+change again.").
+
+Staging holds the new version of every changed file while the old one is still in
+place. Before it starts, Recipe adds up the files it will copy (not those it moves
+on the same filesystem), the account files and the receipt, and refuses when that
+and a 5% reserve of the filesystem do not fit in its free space: "This change needs
+1.6 GiB free on /, and 0.9 GiB is free. Free some space, or run again with
+--no-space-check."
+
+A mutable root that no longer boots after a cut-off change is recovered from the
+install medium, which carries the same Recipe: boot it, mount the root (at `/mnt`)
+and run `recipe --system --root /mnt recover`.
+
 **System releases.** `recipe --system [--root DIR] apply-release FOLDER` applies a
 fetched release (`docs/release-engineering.md` in LevitateOS; FOLDER holds
 `release.json`, `base.tar.zst`, `recipes.tar.zst`, as `recupdate fetch` leaves them)
@@ -226,7 +287,8 @@ before releases and is refused (install the release from its ISO). Image builder
 write `base` as the last step: `recipe --system --root TREE record-base --release
 release.json`. Without A/B the step in progress is recorded in
 `/var/lib/recipe/apply-release.json`, and running the same command again finishes an
-interrupted apply. On A/B, waiting changes are written again first, and record
+interrupted apply; a step cut off inside its writes is first undone or finished at
+file level by the journal (see "Interrupted changes"). On A/B, waiting changes are written again first, and record
 entries the release replaced are dropped. With `--json`, step lines
 (`{"event":"step","n":2,"of":4,"text":...}`) and `{"event":"failed","error":...}`
 precede the result object.
@@ -512,8 +574,10 @@ configured runtime and contract catalog 2. Recipe uses the upstream
 contract (`ginux validate`, its digest checked against the pin) before the
 instance is created. What the public lifecycle does not give, compared with the
 retired downstream `launch`, is stated plainly in
-[supported runtime limits](docs/runtime-limits.md): **no storage limit inside
-a run** (only the size of the outputs taken out is bounded), **network grants
+[supported runtime limits](docs/runtime-limits.md): **storage inside a run is
+capped by the fork's helper**, not by upstream Ginux (each run writes into its
+own work space, `NEEDS.work_max_bytes`, default 16 GiB; on a host without
+overlay mounts the run is not capped and Recipe says so), **network grants
 are per port** on the shared host network (a program can reach any address on a
 granted port, and nothing caps its connections or bytes; only Recipe's own
 downloads are held to the declared `HOST:PORT` and the byte cap), and live
@@ -978,6 +1042,8 @@ Run `recipe --help` and `recipe install --help` for the complete current syntax.
 | `--memory-mib N` | Lower `NEEDS.memory_mib` (default declaration 2048 MiB). |
 | `--storage-max-objects N` | Lower `NEEDS.storage_max_objects` (default declaration 16384). |
 | `--storage-max-bytes N` | Lower the declared writable-data cap within effective memory. |
+| `--work-max-bytes SIZE` | The size of a Ginux run's work space (`512M`, `32G`, `1T` or bytes; 256 MiB to 1 TiB), replacing `NEEDS.work_max_bytes` (default 16 GiB). |
+| `--work-overcommit` | Start the run even when its work space does not fit beside the runs already going. |
 | `--network-host HOST:PORT` | Select a subset of `NEEDS.network`, repeatable; `--no-network` selects none. |
 | `--network-max-bytes N` | Lower `NEEDS.network_max_bytes` (default declaration 8 GiB). |
 | `--json-output FILE` | Final context result, separate from stderr diagnostics. |
@@ -985,11 +1051,14 @@ Run `recipe --help` and `recipe install --help` for the complete current syntax.
 
 Inputs, restored kept files and publications are bounded and validated;
 increasing a bound does not add a missing syscall or compiler capability.
-**There is no storage limit inside a run**: `storage_max_bytes` and
+**A run writes into its own work space**: `NEEDS.work_max_bytes` (default
+16 GiB, `--work-max-bytes` for one run) caps what it writes into its root, and
+a run that fills it fails with the storage message. `storage_max_bytes` and
 `storage_max_objects` bound the archive taken out of the instance (an output
-over them fails the run with the storage message, after the fact), and a
-free-space watchdog cancels a run whose host disk drops below `max(2 GiB, 5 %)`,
-but a recipe can fill the host file system holding the state root while it runs.
+over them fails the run with the storage message, after the fact). On a host
+without overlay mounts the run is not capped (the helper and Recipe say so) and
+only the free-space watchdog, which cancels a run whose host disk drops below
+`max(2 GiB, 5 %)`, holds.
 Network grants resolve and pin numeric TCP endpoints before the instance
 is created and install the hostname map (`/etc/hosts`, always present, with
 `localhost`). **A grant is a port**, not an address: the instance shares the
@@ -1059,9 +1128,18 @@ rule, the five Ginux files installed root-owned, `RECIPE_GINUX`, `RECIPE_IMAGE`,
 unchanged for that run:
 
 ```sh
-cargo test --offline -p levitate-recipe --test e2e --no-run
+cargo test --offline -p levitate-recipe --features test-hooks --test e2e --no-run
 RECIPE_TEST_BIN=/absolute/path/to/recipe cargo test --offline \
-  -p levitate-recipe --test e2e managed_target:: -- --test-threads=1
+  -p levitate-recipe --features test-hooks --test e2e managed_target:: -- --test-threads=1
+```
+
+The `test-hooks` feature adds the hooks the `system_journal` cases stop a system
+change with (`RECIPE_TEST_ABORT_AT=staging:N|committing:N`,
+`RECIPE_TEST_FREE_BYTES=N`); the shipped binary is built without it. Those cases
+need no Ginux, image or sudo:
+
+```sh
+cargo test -p levitate-recipe --features test-hooks --test e2e system_journal::
 ```
 
 The checkout's workspace and the privileges above are required. See the

@@ -70,7 +70,14 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             eprintln!("Error: {error:#}");
             let signal = levitate_recipe::bin_support::signal();
-            std::process::ExitCode::from(if signal != 0 { (128 + signal) as u8 } else { 1 })
+            std::process::ExitCode::from(if signal != 0 {
+                (128 + signal) as u8
+            } else if recab_lock::refused(&error) {
+                // recab's refusal by the write rule, passed through.
+                recab_lock::REFUSED_EXIT
+            } else {
+                1
+            })
         }
     }
 }

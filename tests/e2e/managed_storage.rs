@@ -1,10 +1,11 @@
 //! Real source-tree copy, kept-result restart and named artifact publication
 //! on the public Ginux lifecycle. Preconditions: header of `tests/e2e.rs`.
 //!
-//! Storage is the instance root on the host filesystem: there is no storage
-//! limit inside the run (accepted regression, `docs/runtime-limits.md`). The
-//! bound that remains is on the way out: `ginux extract --max-bytes` refuses
-//! outputs over `storage_max_bytes` after the run. Inputs and outputs travel
+//! The instance root is an overlay whose writable layer is the run's work
+//! space, `NEEDS.work_max_bytes` (default 16 GiB, `--work-max-bytes` for one
+//! run); a run that fills it fails with the storage message. On the way out
+//! `ginux extract --max-bytes` refuses outputs over `storage_max_bytes`.
+//! Inputs are injected sealed (root's, no write bits). Inputs and outputs travel
 //! as tars of directories, regular files and symlinks, so hard links do not
 //! survive: a file linked twice arrives as two independent files.
 use super::*;
@@ -222,7 +223,7 @@ fn build(src, out) {
 
 #[test]
 fn managed_storage_refuses_outputs_over_the_declared_bound_at_extract() {
-    // The run itself is not limited. The archive of `/work` and `/out` is
+    // Within its work space the run is not limited. The archive of `/work` and `/out` is
     // bounded by `storage_max_bytes` (plus tar overhead per object): a sparse
     // 256 MiB file under a 16 MiB bound is refused when the outputs are taken
     // out, with the storage message, and nothing is published.
@@ -255,5 +256,128 @@ fn build(src, out) { exec_checked("/usr/bin/truncate", ["-s", "268435456", out])
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostics.contains("exceed"), "{diagnostics}");
     assert!(!dir.path().join("state/recipe/exports").exists());
+    assert!(leaked_instances().is_empty());
+}
+
+/// A recipe whose build writes `megabytes` MiB of real (not sparse) data into
+/// `WORK`, through a small C program, so the blocks are taken from the run's
+/// work space.
+fn work_filler(megabytes: u64, work_max_bytes: Option<u64>) -> String {
+    let declared = work_max_bytes
+        .map(|bytes| format!(", work_max_bytes: {bytes}"))
+        .unwrap_or_default();
+    format!(
+        r##"
+const RECIPE_API = 1;
+const NEEDS = #{{ outputs: #{{ payload: "file" }}{declared} }};
+fn build(src, out) {{
+    let source = join_path(WORK, "fill.c");
+    write_file(source, "#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n#include <fcntl.h>\nint main(int c,char**v){{static char b[1<<20];memset(b,'x',sizeof b);int f=open(v[1],O_WRONLY|O_CREAT|O_TRUNC,0600);if(f<0){{perror(\"fill\");return 1;}}for(int i=0;i<{megabytes};i++){{if(write(f,b,sizeof b)!=(ssize_t)sizeof b){{perror(\"fill\");return 1;}}}}return fsync(f)||close(f);}}\n");
+    exec_checked("/usr/bin/gcc", [source, "-o", join_path(WORK, "fill")]);
+    exec_checked(join_path(WORK, "fill"), [join_path(WORK, "filled")]);
+    write_file(out, "filled");
+}}
+"##
+    )
+}
+
+#[test]
+fn managed_storage_work_space_full_fails_with_the_storage_message() {
+    // 512 MiB of data in a 256 MiB work space: the write fails with ENOSPC in
+    // the run, and Recipe names the work space, the field and the flag.
+    let (dir, recipes) = create_test_env();
+    write_recipe(&recipes, "check", &work_filler(512, Some(268435456)));
+    let output = recipe_command(&recipes)
+        .args(["install", "check", "--no-persist-state", "--recipes-path"])
+        .arg(&recipes)
+        .arg("--build-dir")
+        .arg(dir.path().join("destination"))
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostics.contains(
+            "backend storage failure: the run's work space (256 MiB) is full. Raise \
+             NEEDS.work_max_bytes in the recipe, or run again with --work-max-bytes 512M."
+        ),
+        "{diagnostics}"
+    );
+    assert!(!dir.path().join("state/recipe/exports").exists());
+    assert!(leaked_instances().is_empty());
+}
+
+#[test]
+fn managed_storage_work_max_bytes_flag_raises_the_declared_work_space() {
+    // The same recipe passes when the caller gives the run 1 GiB.
+    let (dir, recipes) = create_test_env();
+    write_recipe(&recipes, "check", &work_filler(512, Some(268435456)));
+    let output = recipe_command_with_work(&recipes, "1G")
+        .args(["install", "check", "--no-persist-state", "--recipes-path"])
+        .arg(&recipes)
+        .arg("--build-dir")
+        .arg(dir.path().join("destination"))
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(result["outputs"]["payload"].as_str().unwrap()).unwrap(),
+        "filled"
+    );
+    assert!(leaked_instances().is_empty());
+}
+
+#[test]
+fn managed_storage_inputs_are_sealed_against_proc_fd_paths() {
+    // `/inputs` is injected with `--seal`: root's, without write bits. The
+    // path deny on `/inputs` is avoided by going through `/proc/self/fd`, so
+    // only the kernel's permission check stands: chmod gets EPERM (not the
+    // owner), a rename inside the sealed folder EACCES, a write open EACCES.
+    let (dir, recipes) = create_test_env();
+    let note = dir.path().join("note.txt");
+    std::fs::write(&note, "sealed").unwrap();
+    std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o644)).unwrap();
+    write_recipe(
+        &recipes,
+        "check",
+        r##"
+const RECIPE_API = 1;
+const NEEDS = #{ inputs: #{ note: "file" }, outputs: #{ report: "file" } };
+fn build(src, out) {
+    let source = join_path(WORK, "seal.c");
+    write_file(source, "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(int c,char**v){int f=open(v[1],O_RDONLY);int d=open(v[2],O_RDONLY|O_DIRECTORY);if(f<0||d<0){perror(\"open\");return 1;}char p[64],a[96],b[96];snprintf(p,sizeof p,\"/proc/self/fd/%d\",f);snprintf(a,sizeof a,\"/proc/self/fd/%d/%s\",d,v[3]);snprintf(b,sizeof b,\"/proc/self/fd/%d/moved\",d);int m=chmod(p,0666);int me=errno;int r=rename(a,b);int re=errno;int w=open(p,O_WRONLY);int we=errno;printf(\"chmod=%d:%s rename=%d:%s write=%d:%s\\n\",m,m?strerror(me):\"ok\",r,r?strerror(re):\"ok\",w,w<0?strerror(we):\"ok\");return !(m&&(me==EPERM||me==EACCES)&&r&&(re==EPERM||re==EACCES)&&w<0&&(we==EPERM||we==EACCES));}\n");
+    exec_checked("/usr/bin/gcc", [source, "-o", join_path(WORK, "seal")]);
+    let name = INPUTS.note.split("/").pop();
+    let report = exec_output(join_path(WORK, "seal"), [INPUTS.note, INPUTS.note.sub_string(0, INPUTS.note.len() - name.len() - 1), name]);
+    write_file(out, report);
+}
+"##,
+    );
+    let output = recipe_command(&recipes)
+        .args(["install", "check", "--no-persist-state", "--recipes-path"])
+        .arg(&recipes)
+        .arg("--build-dir")
+        .arg(dir.path().join("destination"))
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .arg("--input")
+        .arg(format!("note={}", note.display()))
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report = std::fs::read_to_string(result["outputs"]["report"].as_str().unwrap()).unwrap();
+    assert!(
+        report.starts_with("chmod=-1:")
+            && report.contains(" rename=-1:")
+            && report.contains(" write=-1:"),
+        "{report}"
+    );
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "sealed");
     assert!(leaked_instances().is_empty());
 }

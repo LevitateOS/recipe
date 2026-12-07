@@ -8,11 +8,17 @@
 //! `[audit]` and `[failure]` (`stop`). Every bound is enforced here with an
 //! explicit error; nothing is truncated.
 //!
-//! What the public lifecycle does not offer is not rendered: no storage
-//! limits (outputs are bounded when they are extracted, `crate::launch`), no
-//! per-address network endpoints, connection or byte caps (the shared network
-//! admits any address on a granted port; the worker holds Recipe's own
-//! downloads to the pins, `crate::helpers::acquire::net`).
+//! `[storage] work_max_bytes` is the run's work space: the size of the
+//! instance's writable layer, which Ginux's helper builds as an overlay with
+//! its upper layer on a sparse ext4 image of that size (where the host cannot
+//! mount one, the helper says so and the run is not capped). With
+//! `--work-overcommit`, `work_overcommit = true` asks the helper (through
+//! Recipe's guard) to skip its check of the work spaces of the runs already
+//! going. Outputs are bounded again when they are extracted
+//! (`crate::launch`). Not rendered: per-address network endpoints,
+//! connection or byte caps (the shared network admits any address on a
+//! granted port; the worker holds Recipe's own downloads to the pins,
+//! `crate::helpers::acquire::net`).
 
 use anyhow::{Result, bail};
 
@@ -41,6 +47,10 @@ pub struct InstanceConfig {
     /// backend`); no ports means no network at all.
     outbound: crate::needs::contract::Outbound,
     contract: crate::needs::contract::Contract,
+    /// `[storage] work_max_bytes`.
+    work_max_bytes: u64,
+    /// `[storage] work_overcommit = true`.
+    work_overcommit: bool,
 }
 
 impl InstanceConfig {
@@ -88,6 +98,8 @@ impl InstanceConfig {
             memory_mib: options.memory_mib,
             contract: outbound.contract(),
             outbound,
+            work_max_bytes: options.work_cap(),
+            work_overcommit: options.work_overcommit,
         })
     }
 
@@ -138,7 +150,13 @@ impl InstanceConfig {
         out.push_str(&crate::needs::contract::Contract::render_lists(
             self.outbound.ports(),
         ));
-        out.push_str("\n[storage]\nassignments = []\n");
+        out.push_str(&format!(
+            "\n[storage]\nassignments = []\nwork_max_bytes = {}\n",
+            self.work_max_bytes
+        ));
+        if self.work_overcommit {
+            out.push_str("work_overcommit = true\n");
+        }
         out.push_str("\n[devices]\nassignments = [\"null\", \"random\", \"urandom\"]\n");
         out.push_str(&self.outbound.network_section());
         out.push_str("\n[audit]\nenabled = true\n");

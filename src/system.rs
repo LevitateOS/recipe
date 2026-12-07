@@ -15,6 +15,11 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const RECEIPT: &str = "usr/lib/recipe/system.json";
+mod journal;
+pub use journal::{
+    JOURNAL, Recovered, describe as describe_change, pending as pending_change,
+    pending_line as pending_change_line, recover, skip_space_check,
+};
 pub const PROFILE: &str = "usr/lib/recipe/profile";
 /// The reserved package a root's effects recipe (`usr/lib/recipe/effects.rhai`)
 /// writes its caches as; no recipe installs under this name.
@@ -55,8 +60,15 @@ pub struct Receipt {
     pub packages: BTreeMap<String, Package>,
 }
 /// The receipt's format: version 2 records each package's files compactly
-/// ([`file_records`]).
-const SCHEMA_VERSION: u32 = 2;
+/// ([`file_records`]). Installed 1.0 systems hold schema 2.
+pub const SCHEMA_VERSION: u32 = 2;
+/// The newest receipt schema this Recipe reads. When a release carries the
+/// model of schema N+1 it reads N+1 too and writes a receipt back in the
+/// schema it found it in (the two-release rule, REQUIREMENTS.md).
+pub const NEWEST_SCHEMA: u32 = SCHEMA_VERSION;
+/// The oldest receipt schema this Recipe migrates: the schema of the oldest
+/// supported release (1.0).
+pub const OLDEST_SCHEMA: u32 = 2;
 impl Default for Receipt {
     fn default() -> Self {
         Self {
@@ -65,33 +77,27 @@ impl Default for Receipt {
         }
     }
 }
-/// A receipt of another schema is not read (Recipe keeps one form).
-fn older_schema(found: u32) -> anyhow::Error {
-    anyhow::anyhow!(
-        "this system receipt is schema {found}, written by an older Recipe, which this Recipe (schema {SCHEMA_VERSION}) does not read: install the system again from a current image"
-    )
-}
+/// What [`crate::schema::read`] knows about the system receipt.
+pub const RECEIPT_KIND: crate::schema::Kind<'static> = crate::schema::Kind {
+    what: "root's system receipt",
+    field: "schema_version",
+    current: SCHEMA_VERSION,
+    newest: NEWEST_SCHEMA,
+    oldest: OLDEST_SCHEMA,
+    migrations: &[],
+    newer: "On an A/B system, boot the root that wrote it or run 'recab copy' to make the other root a copy of this one; on any other system, update it with 'recupdate apply'.",
+    older: "That release is no longer supported: install the system again from a current image.",
+};
 impl Receipt {
     pub fn parse(text: Option<&str>) -> Result<Self> {
         let result: Self = match text {
-            Some(t) => serde_json::from_str(t).map_err(|error| {
-                // Another schema's layout fails to parse as this one: say so.
-                #[derive(Deserialize)]
-                struct Schema {
-                    schema_version: u32,
-                }
-                match serde_json::from_str::<Schema>(t) {
-                    Ok(other) if other.schema_version != SCHEMA_VERSION => {
-                        older_schema(other.schema_version)
-                    }
-                    _ => error.into(),
-                }
-            })?,
+            // A read never rewrites the file. A migrated receipt carries the
+            // current schema and one this release reads ahead keeps its own:
+            // `stage_receipt` writes it back so only when a change writes
+            // the root anyway (never older, never newer than found).
+            Some(t) => crate::schema::read::<Self>(t, &RECEIPT_KIND)?.value,
             None => Self::default(),
         };
-        if result.schema_version != SCHEMA_VERSION {
-            return Err(older_schema(result.schema_version));
-        }
         ensure!(result.packages.len() <= 4096, "too many selected packages");
         for (name, p) in &result.packages {
             valid_name(name)?;
@@ -683,6 +689,17 @@ pub struct Plan {
     /// they are neither written nor given a `.recipe-new`.
     #[serde(default)]
     pub untouched: BTreeSet<String>,
+    /// Paths whose kind changes between a directory and anything else, as
+    /// the root holds them when the change is written: `to-dir` (the new
+    /// subtree is staged as one temp directory) or `from-dir` (the old
+    /// directory is moved aside in the commit). Filled in by [`apply`] and
+    /// kept in the journal.
+    #[serde(default)]
+    pub type_changes: BTreeMap<String, String>,
+    /// Directories the change makes, removed again (when empty) if it is
+    /// undone. Filled in by [`apply`] and kept in the journal.
+    #[serde(default)]
+    pub new_dirs: Vec<String>,
 }
 
 /// Where a configuration file the administrator changed is kept: a file or
@@ -916,6 +933,8 @@ pub fn reconcile(
         running_accounts: None,
         stale_new,
         untouched,
+        type_changes: BTreeMap::new(),
+        new_dirs: Vec::new(),
     })
 }
 
@@ -1673,6 +1692,13 @@ pub fn plan(
     remove: Option<&str>,
 ) -> Result<Plan> {
     let accounts = resolve_owners(root, payloads)?;
+    // Files an interrupted change already put in place as these payloads
+    // have them count as done (see [`adopt_written`]).
+    let mut old = old.clone();
+    for payload in payloads.iter() {
+        adopt_written(root, &mut old, &payload.package)?;
+    }
+    let old = &old;
     let observed = observe(root, old, &old.affected(payloads, remove))?;
     let mut plan = reconcile(old, payloads, remove, &observed)?;
     plan.accounts = accounts.files;
@@ -1816,10 +1842,56 @@ pub fn plan_base(
 /// holds as `incoming` has it as recorded, and forget every path `incoming`
 /// drops that is already gone. Returns those paths. Only exact matches count,
 /// so nothing an administrator changed is taken; directories are left out.
+/// Called for every install, update and base: a change cut off without its
+/// journal (or abandoned with `recover --abandon`) is then taken up again by
+/// the same command instead of refused as damage.
+///
+/// For a package the receipt does not hold yet, its files are adopted when
+/// the content matches exactly and no other package of the receipt owns the
+/// path: they are recorded as an entry of that package holding only them,
+/// which the change then replaces as it replaces any earlier version.
 fn adopt_written(root: &Path, old: &mut Receipt, incoming: &Package) -> Result<Vec<String>> {
-    let Some(prior) = old.packages.get(&incoming.name) else {
-        return Ok(Vec::new());
-    };
+    if !old.packages.contains_key(&incoming.name) {
+        let owned: BTreeSet<&String> = old.packages.values().flat_map(|p| p.files.keys()).collect();
+        let candidates: BTreeSet<String> = incoming
+            .files
+            .iter()
+            .filter(|(path, entry)| entry.kind != "dir" && !owned.contains(path))
+            .map(|(path, _)| path.clone())
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut probe = Receipt::default();
+        probe
+            .packages
+            .insert(incoming.name.clone(), incoming.clone());
+        let now = observe(root, &probe, &candidates)?;
+        let mut files = BTreeMap::new();
+        for path in candidates {
+            let want = &incoming.files[&path];
+            let mut have = now.get(&path).cloned();
+            if !want.xattrs.contains_key("security.selinux")
+                && let Some(have) = &mut have
+            {
+                have.xattrs.remove("security.selinux");
+            }
+            if have.as_ref() == Some(want) {
+                files.insert(path, want.clone());
+            }
+        }
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let adopted = files.keys().cloned().collect();
+        let mut package = incoming.clone();
+        package.files = files;
+        package.dependencies.clear();
+        package.accounts.clear();
+        old.packages.insert(incoming.name.clone(), package);
+        return Ok(adopted);
+    }
+    let prior = &old.packages[&incoming.name];
     let changed: BTreeSet<String> = incoming
         .files
         .iter()
@@ -1948,7 +2020,11 @@ pub fn observe(
     let mut found = BTreeMap::new();
     let mut to_hash: Vec<(String, PathBuf)> = Vec::new();
     for name in paths {
-        let path = confined(root, name, false)?;
+        // Below a path that is not a directory (a file that becomes a
+        // directory in this change) nothing can be there.
+        let Some(path) = journal::lookup(root, name)? else {
+            continue;
+        };
         let md = match fs::symlink_metadata(&path) {
             Ok(md) => md,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -2053,44 +2129,6 @@ fn own(path: &Path, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
-/// Replace the root's account file `name` with `text`, keeping the mode and
-/// owner the file has (`mode` for a new one).
-fn write_account_file(root: &Path, name: &str, text: &str, mode: u32) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let dest = confined(root, name, true)?;
-    let (mode, owner) = match fs::symlink_metadata(&dest) {
-        Ok(md) => {
-            ensure!(
-                md.is_file(),
-                "{} is not a regular file, so accounts cannot be added to it",
-                dest.display()
-            );
-            (md.mode() & 0o7777, Some((md.uid(), md.gid())))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (mode, None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dest.display())),
-    };
-    let temp = dest.with_file_name(format!(
-        ".recipe-write-{}",
-        dest.file_name().unwrap().to_string_lossy()
-    ));
-    let _ = fs::remove_file(&temp);
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    out.write_all(text.as_bytes())?;
-    drop(out);
-    fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
-    if let Some((uid, gid)) = owner
-        && unsafe { libc::geteuid() } == 0
-    {
-        std::os::unix::fs::lchown(&temp, Some(uid), Some(gid))?;
-    }
-    fs::rename(&temp, &dest)?;
-    Ok(())
-}
-
 /// Check the payload file `source` against `entry` (its digest) and move it
 /// to `dest` with the entry's mode and owner. False when it cannot be moved
 /// (another filesystem, or another name still uses it); the caller copies it.
@@ -2136,184 +2174,13 @@ fn sync_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write `plan` into the root at `root`: remove what it removes, create the
-/// accounts it creates, write what it wants from the payloads, remove the
-/// directories it left empty, then record the new receipt. The caller chose
-/// `root`; it is never the booted root of an A/B system.
+/// Write `plan` into the root at `root`, journalled: everything is staged
+/// beside its final path first, then put in place by renames, then the old
+/// files go and the receipt is replaced (`system/journal.rs`). An
+/// interrupted change is undone or finished by [`recover`]; the caller
+/// chose `root`, which is never the booted root of an A/B system.
 pub fn apply(root: &Path, payloads: &[Payload], plan: &Plan) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    for name in &plan.removals {
-        let path = confined(root, name, false)?;
-        match fs::symlink_metadata(&path) {
-            Ok(m) if !m.is_dir() => fs::remove_file(&path)?,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
-        }
-    }
-    // This computer's account files first: the owners below are their ids.
-    if let Some(running) = &plan.running_accounts {
-        write_running_accounts(running)?;
-    }
-    if let Some(files) = &plan.accounts {
-        // Group files first: a user line names its group.
-        write_account_file(root, "etc/group", &files.group, 0o644)?;
-        write_account_file(root, "etc/gshadow", &files.gshadow, 0o600)?;
-        write_account_file(root, "etc/passwd", &files.passwd, 0o644)?;
-        write_account_file(root, "etc/shadow", &files.shadow, 0o600)?;
-    }
-    let sources: BTreeMap<&str, (&Payload, &str)> = payloads
-        .iter()
-        .flat_map(|p| {
-            p.paths
-                .iter()
-                .map(move |(to, from)| (to.as_str(), (p, from.as_str())))
-        })
-        .collect();
-    // Every payload file's digest, read across the CPUs before anything is
-    // moved; a file is only moved when its digest is the recorded one.
-    let files: Vec<(&str, PathBuf)> = plan
-        .wanted
-        .iter()
-        .filter(|(_, e)| e.kind == "file")
-        .filter_map(|(name, _)| {
-            sources
-                .get(name.as_str())
-                .map(|(payload, from)| (name.as_str(), payload.root.join(from)))
-        })
-        .collect();
-    let digests: BTreeMap<&str, String> = files
-        .iter()
-        .map(|(name, _)| *name)
-        .zip(target::hash_all(
-            &files.iter().map(|(_, p)| p.as_path()).collect::<Vec<_>>(),
-        )?)
-        .collect();
-    let mut links = Vec::new();
-    for (name, entry) in &plan.wanted {
-        if plan.untouched.contains(name) {
-            continue;
-        }
-        let dest = if plan.beside.contains(name) {
-            confined(root, &format!("{name}.recipe-new"), true)?
-        } else {
-            confined(root, name, true)?
-        };
-        let existing = fs::symlink_metadata(&dest).ok();
-        match entry.kind.as_str() {
-            "dir" => {
-                if existing.is_none() {
-                    fs::create_dir(&dest)?;
-                } else if !existing.is_some_and(|m| m.is_dir()) {
-                    anyhow::bail!("{} is not a directory in the target root", dest.display());
-                }
-                fs::set_permissions(&dest, fs::Permissions::from_mode(entry.mode))?;
-                own(&dest, entry)?;
-            }
-            "symlink" => {
-                if existing.is_some() {
-                    fs::remove_file(&dest)?;
-                }
-                std::os::unix::fs::symlink(entry.link.as_ref().context("missing symlink")?, &dest)?;
-                own(&dest, entry)?;
-            }
-            "file" => {
-                let (payload, from) = sources
-                    .get(name.as_str())
-                    .context("payload file is missing")?;
-                let source = payload.root.join(from);
-                ensure!(
-                    fs::symlink_metadata(&source)?.is_file(),
-                    "payload {} is not a regular file",
-                    source.display()
-                );
-                // The payload is the producer's published output, deleted
-                // after the change: on the same filesystem its file is
-                // checked and moved into place instead of copied.
-                if move_payload(&source, &dest, entry, name, digests.get(name.as_str()))? {
-                    continue;
-                }
-                let temp = dest.with_file_name(format!(
-                    ".recipe-write-{}",
-                    dest.file_name().unwrap().to_string_lossy()
-                ));
-                let _ = fs::remove_file(&temp);
-                let mut hash = Sha256::new();
-                {
-                    let mut input = fs::File::open(&source)?;
-                    let mut output = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temp)?;
-                    let mut buffer = vec![0; 1 << 16];
-                    loop {
-                        let n = std::io::Read::read(&mut input, &mut buffer)?;
-                        if n == 0 {
-                            break;
-                        }
-                        hash.update(&buffer[..n]);
-                        output.write_all(&buffer[..n])?;
-                    }
-                }
-                ensure!(
-                    Some(hex::encode(hash.finalize())) == entry.sha256,
-                    "{name} changed after the recipe published it"
-                );
-                fs::set_permissions(&temp, fs::Permissions::from_mode(entry.mode))?;
-                own(&temp, entry)?;
-                fs::rename(&temp, &dest)?;
-            }
-            "hardlink" => links.push((dest, entry)),
-            other => anyhow::bail!("unsupported kind {other} for {name}"),
-        }
-    }
-    for (dest, entry) in links {
-        let target = confined(
-            root,
-            entry.link.as_ref().context("missing hardlink")?,
-            false,
-        )?;
-        if fs::symlink_metadata(&dest).is_ok() {
-            fs::remove_file(&dest)?;
-        }
-        fs::hard_link(target, &dest)?;
-    }
-    for (name, sha) in &plan.stale_new {
-        let Ok(path) = confined(root, name, false) else {
-            continue;
-        };
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        let mut hash = Sha256::new();
-        std::io::copy(&mut fs::File::open(&path)?, &mut hash)?;
-        if hex::encode(hash.finalize()) == *sha {
-            fs::remove_file(&path)?;
-        }
-    }
-    // Deepest first, so a parent left empty by its children goes too.
-    let mut dirs: Vec<&String> = plan.dirs.iter().collect();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
-    for name in dirs {
-        let path = confined(root, name, false)?;
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-            // Not empty (someone else's files) or already gone: left alone.
-            let _ = fs::remove_dir(&path);
-        }
-    }
-    // The new receipt is written beside the old one first, so that the one
-    // flush of the filesystem makes it durable with everything it records;
-    // only then does it replace the old one.
-    let receipt = stage_receipt(root, &plan.receipt)?;
-    let flushing = std::time::Instant::now();
-    sync_root(root)?;
-    if std::env::var_os("RECIPE_TIMING").is_some() {
-        eprintln!(
-            "recipe: timing: apply: flushing what it wrote took {:.1} s",
-            flushing.elapsed().as_secs_f64()
-        );
-    }
-    receipt.commit()
+    journal::apply(root, payloads, plan)
 }
 
 /// Record `receipt` as the system receipt of the root at `root`, durably.

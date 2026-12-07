@@ -2,6 +2,13 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+/// The work space of a Ginux run when neither `NEEDS.work_max_bytes` nor
+/// `--work-max-bytes` names one: the size of the instance's writable layer
+/// (`[storage] work_max_bytes`), everything the run writes into its root.
+pub const DEFAULT_WORK_MAX_BYTES: u64 = 16 << 30;
+/// The range Ginux's helper accepts for a run's work space: 256 MiB to 1 TiB.
+pub const WORK_MAX_BYTES: std::ops::RangeInclusive<u64> = (256 << 20)..=(1 << 40);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionOptions {
@@ -26,6 +33,16 @@ pub struct ExecutionOptions {
     pub(crate) network_hosts: Vec<String>,
     /// Cumulative transmitted and received network bytes per invocation.
     pub(crate) network_max_bytes: u64,
+    /// The run's work space in Ginux (`[storage] work_max_bytes`):
+    /// `--work-max-bytes`, else `NEEDS.work_max_bytes`, else
+    /// [`DEFAULT_WORK_MAX_BYTES`]. Set by the caller to override the recipe.
+    #[serde(default)]
+    pub work_max_bytes: Option<u64>,
+    /// `--work-overcommit`: start the run even when the work spaces of the
+    /// runs already going leave too little free space for its own. Coordinator
+    /// only: never sent to the worker.
+    #[serde(skip)]
+    pub work_overcommit: bool,
     /// The mirrors a pinned download falls over to (`crate::mirrors`):
     /// base URLs, `RECIPE_MIRRORS` or the built-in LevitateOS mirror. Not
     /// part of `NEEDS.network` and not part of any identity.
@@ -76,6 +93,8 @@ impl Default for ExecutionOptions {
             storage_max_bytes: None,
             network_hosts: Vec::new(),
             network_max_bytes: 8 * 1024 * 1024 * 1024,
+            work_max_bytes: None,
+            work_overcommit: false,
             mirrors: crate::mirrors::from_env(),
             exact_identity: false,
             package_prefix: None,
@@ -136,8 +155,19 @@ impl ExecutionOptions {
                 crate::domain::MAX_NETWORK_ENDPOINTS
             );
         }
+        if let Some(bytes) = self.work_max_bytes
+            && !WORK_MAX_BYTES.contains(&bytes)
+        {
+            bail!(
+                "the work space must be from 256 MiB to 1 TiB, not {bytes} bytes (NEEDS.work_max_bytes or --work-max-bytes)"
+            );
+        }
         crate::mirrors::parse(&self.mirrors)?;
         Ok(())
+    }
+    /// The run's work space in bytes ([`ExecutionOptions::work_max_bytes`]).
+    pub(crate) fn work_cap(&self) -> u64 {
+        self.work_max_bytes.unwrap_or(DEFAULT_WORK_MAX_BYTES)
     }
     /// Largest export archive: the stored bytes plus tar headers per object.
     pub(crate) fn archive_bound(&self) -> u64 {

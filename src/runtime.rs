@@ -875,8 +875,10 @@ fn fetch_image(digest: &str, destination: &Path, variable: &str) -> Result<()> {
 /// with Recipe (full and minimal) when it is the one in use. A layout
 /// selected with `RECIPE_IMAGE_LAYOUT` or `RECIPE_MINIMAL_IMAGE_LAYOUT` is
 /// the caller's file, not Recipe's, and is not counted. The imported images
-/// in Ginux's root-owned cache are counted apart (`system_bytes`): no public
-/// Ginux verb deletes an imported image, so nothing here can free them.
+/// in Ginux's root-owned cache, with their prepared bases and pristine roots,
+/// are counted apart (`system_bytes`): no public Ginux verb deletes them;
+/// Recipe's guard prunes the trees of images no longer allowed before each
+/// run.
 pub struct BuildImage {
     /// The download cache (`~/.cache/recipe/images`).
     pub path: PathBuf,
@@ -884,7 +886,9 @@ pub struct BuildImage {
     /// Whether `recipe runtime remove` can delete any of it: false when all
     /// there is is the layout installed with the system.
     pub removable: bool,
-    /// The blobs imported into Ginux's cache under the state root.
+    /// The blobs imported into Ginux's cache under the state root, plus the
+    /// prepared bases (`cache/prepared`) and pristine roots (`cache/roots`)
+    /// built from them, as far as this user can read them.
     pub system_bytes: u64,
 }
 
@@ -911,6 +915,42 @@ fn cached_images(directory: &Path) -> Vec<(PathBuf, u64)> {
         .collect()
 }
 
+/// The disk blocks of the files under `directory`, without following links
+/// or crossing mounts; what this user cannot read counts as nothing (the
+/// cached trees are root's, so a caller without root sees only what the
+/// helper left readable).
+fn tree_bytes(directory: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(top) = std::fs::symlink_metadata(directory) else {
+        return 0;
+    };
+    let device = top.dev();
+    let mut total = 0;
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if metadata.dev() != device {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if metadata.is_file() && metadata.nlink() == 1 {
+                total += metadata.blocks() * 512;
+            } else if metadata.is_file() {
+                // A hard link shares its blocks; count each name's share.
+                total += metadata.blocks() * 512 / metadata.nlink();
+            }
+        }
+    }
+    total
+}
+
 pub fn build_image() -> Result<BuildImage> {
     let path = images_directory()?;
     let removable_bytes = cached_images(&path)
@@ -929,10 +969,13 @@ pub fn build_image() -> Result<BuildImage> {
         })
         .sum::<u64>();
     let state_root = state_root().unwrap_or_else(|_| STATE_ROOT.into());
-    let system_bytes = cached_images(&Path::new(&state_root).join("cache/oci/blobs/sha256"))
+    let cache = Path::new(&state_root).join("cache");
+    let system_bytes = cached_images(&cache.join("oci/blobs/sha256"))
         .iter()
         .map(|(_, bytes)| bytes)
-        .sum::<u64>();
+        .sum::<u64>()
+        + tree_bytes(&cache.join("prepared/sha256"))
+        + tree_bytes(&cache.join("roots/sha256"));
     Ok(BuildImage {
         path,
         bytes: removable_bytes + shipped_bytes,

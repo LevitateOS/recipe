@@ -1,6 +1,9 @@
 # System software belongs to the booted generation; user profiles remain independent.
 # On a host without an immutable system, software installed for this computer
 # lives in /var/lib/recipe and is on everyone's PATH; a user's own software wins.
+# When a package's command hides a system one of the same name, Recipe says so once,
+# on install ("NAME's 'CMD' now comes before /usr/bin/CMD on your PATH"), and
+# 'recipe list' shows it.
 if [ -f /usr/lib/recab/immutable ]; then
     case ":$PATH:" in *:/usr/lib/recipe/profile/bin:*) ;; *) PATH="/usr/lib/recipe/profile/bin:$PATH" ;; esac
     recipe_user_bin=

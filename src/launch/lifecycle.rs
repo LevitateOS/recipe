@@ -138,11 +138,13 @@ pub(crate) fn run(spec: LaunchSpec<'_>) -> Result<RunOutcome> {
         .map_err(|error| startup(error, "cannot provide the Ginux image"))?;
     crate::cancellation::check()?;
 
+    let inputs_tar = run_dir.path().join("inject-inputs.tar");
     let tar = run_dir.path().join("inject.tar");
     let staged = crate::inputs::inject_archive(
         prepared,
         &mut request,
         restore.then_some(restore_path),
+        &inputs_tar,
         &tar,
     )
     .map_err(|error| startup(error, "cannot stage the inputs"))?;
@@ -155,27 +157,36 @@ pub(crate) fn run(spec: LaunchSpec<'_>) -> Result<RunOutcome> {
 
     let instance = Instance::create(ginux, &prepared.config_path(), diagnostics)?;
     let name = instance.name.as_str();
-    let inject = ginux.inject(
-        name,
-        &tar,
-        (staged.bytes as u64).saturating_add(INJECT_SLACK_BYTES),
-        (staged.members as u64).saturating_add(INJECT_SLACK_MEMBERS),
-        budget,
-    )?;
-    if !inject.ok() {
-        bail!(Category::Startup.error(format!(
-            "cannot inject the inputs of invocation {invocation} into the Ginux instance \
-             {name}: {}{}",
-            inject.message(),
-            if inject.code == Some(exit::INVALID) {
-                " (exit 65: the image already holds a path Recipe injects, or the tar holds \
-                 something the injector refuses)"
-            } else {
-                ""
-            }
-        )));
+    // The inputs first, sealed (root's, no write bits), then the writable
+    // folders and the kept files, which the workload owns.
+    for (archive, size, into, seal) in [
+        (&inputs_tar, staged.inputs, crate::domain::INPUTS, true),
+        (&tar, staged.root, "/", false),
+    ] {
+        let inject = ginux.inject(
+            name,
+            archive,
+            into,
+            seal,
+            size.bytes.saturating_add(INJECT_SLACK_BYTES),
+            size.members.saturating_add(INJECT_SLACK_MEMBERS),
+            budget,
+        )?;
+        if !inject.ok() {
+            bail!(Category::Startup.error(format!(
+                "cannot inject the inputs of invocation {invocation} into {into} of the Ginux \
+                 instance {name}: {}{}",
+                inject.message(),
+                if inject.code == Some(exit::INVALID) {
+                    " (exit 65: the image already holds a path Recipe injects, or the tar holds \
+                     something the injector refuses)"
+                } else {
+                    ""
+                }
+            )));
+        }
+        let _ = std::fs::remove_file(archive);
     }
-    let _ = std::fs::remove_file(&tar);
     crate::cancellation::check()?;
 
     let mut command = ginux.start_command(name);
@@ -260,12 +271,16 @@ pub(crate) fn run(spec: LaunchSpec<'_>) -> Result<RunOutcome> {
     // Diagnostics are not fsynced (see `crate::invocation_log`).
     drop(worker_diagnostics);
 
+    let mut work = None;
     let record = match ginux.status(name) {
-        Ok(status) if !status.running => Some(
-            status
-                .outcome
-                .unwrap_or_else(OutcomeRecord::supervisor_error),
-        ),
+        Ok(status) if !status.running => {
+            work = status.work;
+            Some(
+                status
+                    .outcome
+                    .unwrap_or_else(OutcomeRecord::supervisor_error),
+            )
+        }
         Ok(_) => {
             crate::diagnostics::diag!(
                 "recipe: warning: the Ginux instance {name} still runs after ginux start \
@@ -294,64 +309,124 @@ pub(crate) fn run(spec: LaunchSpec<'_>) -> Result<RunOutcome> {
         };
     }
 
-    if let Err(error) = pumped {
-        return Err(enrich_stream_error(
-            &invocation,
-            error,
-            cli_exit,
-            &drained,
-            record.as_ref(),
-            worker_started,
-        ));
-    }
-    let Some(record) = record else {
-        return Err(enrich_stream_error(
-            &invocation,
-            worker_io::missing_result(&invocation, "Ginux recorded no outcome for the run"),
-            cli_exit,
-            &drained,
-            None,
-            worker_started,
-        ));
-    };
-    if record.outcome != Outcome::Exited {
-        return Err(enrich_stream_error(
-            &invocation,
-            worker_io::missing_result(
-                &invocation,
-                &format!("the workload ended {}", record.describe()),
-            ),
-            cli_exit,
-            &drained,
-            Some(&record),
-            worker_started,
-        ));
-    }
-
-    extract(ginux, name, export_path, &execution, budget)?;
-    let result = match worker_io::result_from_archive(export_path, &invocation, &execution) {
-        Ok(result) => result,
-        Err(reason) => {
+    // A run that failed with its work layer full failed for that reason,
+    // whatever the program printed: the workload sees a virtual statfs and
+    // only the helper sees the work layer's real free space.
+    let finished = (|| -> Result<RunOutcome> {
+        if let Err(error) = pumped {
             return Err(enrich_stream_error(
                 &invocation,
-                worker_io::missing_result(&invocation, &reason),
+                error,
+                cli_exit,
+                &drained,
+                record.as_ref(),
+                worker_started,
+            ));
+        }
+        let Some(record) = record else {
+            return Err(enrich_stream_error(
+                &invocation,
+                worker_io::missing_result(&invocation, "Ginux recorded no outcome for the run"),
+                cli_exit,
+                &drained,
+                None,
+                worker_started,
+            ));
+        };
+        if record.outcome != Outcome::Exited {
+            return Err(enrich_stream_error(
+                &invocation,
+                worker_io::missing_result(
+                    &invocation,
+                    &format!("the workload ended {}", record.describe()),
+                ),
                 cli_exit,
                 &drained,
                 Some(&record),
                 worker_started,
             ));
         }
+
+        extract(ginux, name, export_path, &execution, budget)?;
+        let result = match worker_io::result_from_archive(export_path, &invocation, &execution) {
+            Ok(result) => result,
+            Err(reason) => {
+                return Err(enrich_stream_error(
+                    &invocation,
+                    worker_io::missing_result(&invocation, &reason),
+                    cli_exit,
+                    &drained,
+                    Some(&record),
+                    worker_started,
+                ));
+            }
+        };
+        check_agreement(&invocation, &result, &record)?;
+        check_cli_exit(&invocation, &result, &record, cli_exit)?;
+        Ok(RunOutcome {
+            result,
+            launcher_code: cli_exit,
+            outcome: record.outcome,
+            code: record.code,
+            log: drained,
+        })
+    })();
+    let failed = match &finished {
+        Ok(outcome) => !outcome.result.ok,
+        Err(_) => true,
     };
-    check_agreement(&invocation, &result, &record)?;
-    check_cli_exit(&invocation, &result, &record, cli_exit)?;
+    if failed && let Some(work) = work.filter(crate::ginux::WorkSpace::full) {
+        bail!(Category::Storage.error(work_full_message(&work)));
+    }
+    let outcome = finished?;
     instance.delete();
-    Ok(RunOutcome {
-        result,
-        launcher_code: cli_exit,
-        outcome: record.outcome,
-        code: record.code,
-        log: drained,
-    })
+    Ok(outcome)
+}
+
+/// The failure of a run whose work layer filled up, with the way forward:
+/// free disk space when the free space, not the cap, set the layer's size;
+/// else a larger `NEEDS.work_max_bytes`, or twice the cap on the command
+/// line.
+fn work_full_message(work: &crate::ginux::WorkSpace) -> String {
+    let what = if work.out_of_inodes() {
+        "has no free inodes left (the run made too many files)"
+    } else {
+        "is full"
+    };
+    if work.clamped() {
+        return format!(
+            "the run's work space ({}) {what}. It was only that large because the disk that holds Ginux's state had no more free space (the cap was {}): free space on that disk and run again; a larger cap does not help until then.",
+            size_text(work.max_bytes),
+            size_text(work.requested_bytes),
+        );
+    }
+    format!(
+        "the run's work space ({}) {what}. Raise NEEDS.work_max_bytes in the recipe, \
+         or run again with --work-max-bytes {}.",
+        size_text(work.max_bytes),
+        size_flag(work.max_bytes.saturating_mul(2)),
+    )
+}
+
+/// `16 GiB`, `512 MiB`: the largest binary unit that divides the size, or
+/// one decimal place of GiB when none does.
+fn size_text(bytes: u64) -> String {
+    for (shift, unit) in [(40, "TiB"), (30, "GiB"), (20, "MiB")] {
+        if bytes >= 1 << shift && bytes.is_multiple_of(1 << shift) {
+            return format!("{} {unit}", bytes >> shift);
+        }
+    }
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// The same size as `--work-max-bytes` takes it: `32G`, `768M`.
+fn size_flag(bytes: u64) -> String {
+    for (shift, unit) in [(40, "T"), (30, "G"), (20, "M")] {
+        if bytes >= 1 << shift && bytes.is_multiple_of(1 << shift) {
+            return format!("{}{unit}", bytes >> shift);
+        }
+    }
+    bytes.to_string()
 }
 
 /// A created instance, deleted when this value goes, however `run` leaves.

@@ -236,10 +236,34 @@ impl Drop for WriteMarks {
     }
 }
 
+/// The exit status of recab's refusal by the write rule (design 14, section
+/// 2): the booted root is not the boot default yet, so the other root is the
+/// one that starts if it fails. Recipe exits with it too.
+pub(crate) const REFUSED_EXIT: u8 = 21;
+
+/// recab refused the write into the other root by the write rule; the text
+/// is recab's own (the facts and `recab keep`).
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `error` is (or wraps) recab's refusal by the write rule.
+pub(crate) fn refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<Refused>())
+}
+
 /// Call before writing into the other root. The first call of a run with
 /// [`WriteMarks`] runs `recab other-check`: a line it prints is shown, and
-/// its refusal stops the run with recab's message. Without marks (one root,
-/// `--root DIR`) it does nothing.
+/// its refusal stops the run with recab's message (exit 21 by the write
+/// rule is kept as [`Refused`], so Recipe exits 21 too). Without marks (one
+/// root, `--root DIR`) it does nothing.
 pub(super) fn before_write() -> Result<()> {
     let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
     if !marks.active || marks.begun {
@@ -249,6 +273,9 @@ pub(super) fn before_write() -> Result<()> {
         .arg("other-check")
         .output()
         .context("cannot run recab other-check before writing into the other root")?;
+    if out.status.code() == Some(i32::from(REFUSED_EXIT)) {
+        return Err(anyhow::Error::new(Refused(words(&out))));
+    }
     if !out.status.success() {
         anyhow::bail!("{}", words(&out));
     }

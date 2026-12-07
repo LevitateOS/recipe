@@ -251,6 +251,10 @@ impl Retained {
             machine_events: _,
             progress_file: _,
             timeout_secs: _,
+            // The work space bounds a run without changing what it writes;
+            // a run that does not fit fails instead.
+            work_max_bytes: _,
+            work_overcommit: _,
             exact_identity,
             // Shown to recipes as HOST_LIBC: what a build fetches and
             // places depends on it.

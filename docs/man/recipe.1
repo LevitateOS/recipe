@@ -24,6 +24,9 @@ recipe \- execute Rhai package recipes through Ginux
 \-\-system \-\-root TREE record\-base \-\-release FILE
 .br
 .B recipe
+\-\-system [\-\-root DIR] recover [\-\-abandon]
+.br
+.B recipe
 runtime status|fetch|stage|remove
 .br
 .B recipe
@@ -240,9 +243,31 @@ never overwritten, owned or removed. A configuration file under etc/ that was ch
 installed is kept and reported: a removal leaves it, an update writes the new version
 beside it as NAME.recipe-new. Any other changed file refuses the change. Directories
 left empty by a removal are removed; directories the root had before are never
-recorded. One syncfs flushes each change before the receipt is written. The
-producer's published outputs are deleted once written (its kept results stay unless
+recorded. The producer's published outputs are deleted once written (its kept results stay unless
 --no-persist-state; --state-dir and --build-dir choose where both live).
+.PP
+Every system change is journalled in usr/lib/recipe/change.json inside the root
+it writes. It is staged first: every new file, link and account file beside its
+final path as .recipe\-write\-NAME (moved from the producer's output on the same
+filesystem, copied otherwise; digest checked, mode, owner and attributes set), a
+path that becomes a folder as one staged folder, the new receipt as
+system.json.new, then one syncfs; nothing in place has changed. Then the journal
+says committing and the staged files are renamed into place (a folder that
+becomes a file is moved aside as .recipe\-old\-NAME first); only then are the old
+files and folders removed, the receipt renamed and the journal deleted. A change
+cut off while staging is undone, one cut off while committing is finished, at
+the start of the next change (install, update, remove, apply\-release) or by
+\fBrecover\fR; both take the change lock. installed and state never recover: they
+add the line "A system change (OPERATION) is running." or "... was interrupted.
+Run 'recipe \-\-system recover' to undo or finish it; the next system change does
+this too." and, with \-\-json, the field system_change (operation, state, root,
+message). An install or update takes a file a cut-off change already put in place
+as exactly the incoming version as done, for a package the receipt does not hold
+yet too when no other package owns the path and it is not a folder. A folder that
+becomes a file while it holds a file the change does not remove is refused before
+anything is written. Before staging, the copied files, the account files and the
+receipt must fit in the root's free space less a 5% reserve (see
+\-\-no\-space\-check).
 .PP
 \fB\-\-system apply\-release FOLDER\fR applies a fetched release (release.json,
 base.tar.zst, recipes.tar.zst) to the root above. It refuses another os than the
@@ -260,7 +285,8 @@ use as the release source; only a base without that folder has recipes.tar.zst
 unpacked under /var/lib/recipe/release/SERIAL for the apply, removed at its end. On the running root the running
 kernel's old modules stay as the hidden package previous-kernel. A root without
 base is refused. Without A/B, /var/lib/recipe/apply-release.json records the step,
-and the same command finishes an interrupted apply. \fBrecord\-base\fR writes base
+and the same command finishes an interrupted apply (a step cut off inside its
+writes is first undone or finished by the journal). \fBrecord\-base\fR writes base
 for an image tree at build time. base is listed by installed \-\-json only, and
 cannot be installed, updated or removed.
 .PP
@@ -279,6 +305,22 @@ fixes this". installed does not run the check: it shows the findings recupdate
 after\-update recorded in /var/lib/recupdate/after\-update.json for the
 installed release (broken_libraries in JSON).
 .SH COMMANDS
+.TP
+.B --system [--root DIR] recover [--abandon]
+Undo or finish a system change that was interrupted in the root changes go to
+(DIR, the other root of an A/B system, or the running root), under the change
+lock. Staging is undone ("An interrupted system change (OPERATION) was undone.
+Nothing of it had been put in place."), committing is finished ("... was
+finished."). When a path holds neither the old nor the new version nothing more
+is changed and the message names it; so it does when the receipt is neither the
+one from before the change nor the one it wrote (something else wrote the root
+since). A change left written in full then gets the root's effects recipe and
+library cache, as after any change (\-\-json adds effects). \-\-abandon deletes the journal and the
+staged files and keeps the root as it is with the receipt from before the
+change; running the change again then takes the files already in place as done.
+A mutable root that no longer boots: boot the install medium, mount the root at
+/mnt and run \fBrecipe \-\-system \-\-root /mnt recover\fR. \-\-json prints root,
+recovered (none, done, undone, finished, abandoned), operation and message.
 .TP
 .B download RECIPE
 The download step only: fetch the recipe's sources and the pins for this system
@@ -522,6 +564,14 @@ ldconfig \-X \-i \-r ROOT, only for a root with usr/lib64/ld-linux-x86-64.so.2 a
 etc/ld.so.conf (never on a musl root); a failure is reported the same way
 (effects.library_cache) and leaves the change written.
 .TP
+.B --no-space-check
+With --system: write the change even when the files it copies (not those moved
+on the root's filesystem), the account files and the receipt, with a 5% reserve
+of the filesystem, do not fit in the free space of the root's filesystem.
+Without it such a change is refused before anything is written: "This change
+needs 1.6 GiB free on /, and 0.9 GiB is free. Free some space, or run again with
+--no-space-check."
+.TP
 .B --package-root DIR
 Package generations, installed receipts and active profile symlink. Defaults to
 /var/lib/recipe for root or XDG_DATA_HOME/recipe for an ordinary user.
@@ -600,10 +650,22 @@ Lower NEEDS.storage_max_objects (default declaration 16384); it bounds the membe
 count of the archive taken out of the instance.
 .TP
 .B --storage-max-bytes N
-Lower the declared writable data cap within effective memory. There is no storage
-limit inside a run: the cap bounds the archive taken out of the instance (an
-output over it fails the run after the fact), and a watchdog cancels a run whose
+Lower the declared writable data cap within effective memory. It bounds the
+archive taken out of the instance (an output over it fails the run after the
+fact); the limit inside a run is --work-max-bytes. A watchdog cancels a run whose
 host disk drops below max(2 GiB, 5 percent) free.
+.TP
+.B --work-max-bytes SIZE
+The size of a Ginux run's work space, everything it writes into its root, as
+bytes or with K, M, G or T (512M, 32G); 256 MiB to 1 TiB. It replaces
+NEEDS.work_max_bytes (default 16 GiB) for this run and may raise it. A run that
+fills it fails in the storage category. On a host without overlay mounts the run
+is not capped and Recipe says so once.
+.TP
+.B --work-overcommit
+Start the run even when its work space does not fit in the free space beside the
+work spaces of the runs already going; without it such a run is refused with the
+free space left.
 .TP
 .B --network-host HOST:PORT
 Select a subset of NEEDS.network; repeatable, at most eight. An absent network
@@ -749,7 +811,8 @@ recipe cleanup ./tool.rhai --input source=./offline-source \
 Prepared tools, image libraries and required runtime operations must be present.
 Network grants are per port on the shared host network: they do not isolate
 addresses or virtual hosts, and a program a recipe starts is not capped in
-connections or bytes. There is no storage limit inside a run. Without sudo rights
+connections or bytes. A run's writes are capped by its work space
+(--work-max-bytes), except on a host without overlay mounts. Without sudo rights
 (root or the recipe-ginux rule) nothing runs in Ginux.
 A recipe that starts no program runs on the host, confined as described in
 EXECUTION MODES; there is no network fallback outside the declared endpoints.

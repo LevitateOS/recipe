@@ -253,6 +253,38 @@ pub(crate) fn open_in_root(
     Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
 }
 
+/// Open `relative` below the directory `base`, following every link on the
+/// way as the kernel does, but never out of `base`:
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`. A
+/// step that would leave `base` (an absolute link, `..` above it, a link to
+/// a folder that leads out, another filesystem) fails with `EXDEV`; a
+/// dangling link with `ENOENT`; a loop with `ELOOP`. For a tree whose links
+/// must stay inside it (a package's output).
+pub(crate) fn open_beneath(
+    base: &Path,
+    relative: &str,
+    flags: libc::c_int,
+) -> std::io::Result<OwnedFd> {
+    let dir = open_dir(base)?;
+    let name = cstring(relative.as_bytes())?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
 /// The target of the link an `O_PATH | O_NOFOLLOW` descriptor names.
 pub(crate) fn read_link_fd(link: BorrowedFd<'_>) -> std::io::Result<PathBuf> {
     let mut buffer = vec![0u8; libc::PATH_MAX as usize];

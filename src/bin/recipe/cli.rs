@@ -6,6 +6,30 @@ fn defaults() -> levitate_recipe::ExecutionOptions {
     levitate_recipe::ExecutionOptions::default()
 }
 
+/// A size in bytes: a plain number, or one with K, M, G or T (binary units,
+/// an optional trailing B or iB: 32G, 512MiB).
+fn parse_size(text: &str) -> Result<u64, String> {
+    let upper = text.trim().to_ascii_uppercase();
+    let bare = upper
+        .strip_suffix("IB")
+        .or_else(|| upper.strip_suffix('B'))
+        .unwrap_or(&upper);
+    let (digits, shift) = match bare.chars().last() {
+        Some('K') => (&bare[..bare.len() - 1], 10),
+        Some('M') => (&bare[..bare.len() - 1], 20),
+        Some('G') => (&bare[..bare.len() - 1], 30),
+        Some('T') => (&bare[..bare.len() - 1], 40),
+        _ => (bare, 0),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(1u64 << shift))
+        .ok_or_else(|| {
+            format!("{text:?} is not a size: give bytes, or a number with K, M, G or T (32G)")
+        })
+}
+
 #[derive(Parser)]
 #[command(name = "recipe")]
 #[command(about = "Local-first package manager using Rhai recipes")]
@@ -48,6 +72,10 @@ pub(crate) struct Cli {
     /// With --system: do not run the root's effects recipe (usr/lib/recipe/effects.rhai) after the change; for a caller that runs it itself once at the end.
     #[arg(long, requires = "system", help_heading = "Installed software")]
     pub(crate) no_effects: bool,
+
+    /// With --system: write the change even when the free space on the root's filesystem, less a 5% reserve, is smaller than what the change stages beside the old files (the copied files, the account files and the receipt).
+    #[arg(long, requires = "system", help_heading = "Installed software")]
+    pub(crate) no_space_check: bool,
 
     /// Logical build destination and lock (default: stable destination under the state directory).
     #[arg(short, long, global = true)]
@@ -101,6 +129,14 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     #[arg(help_heading = "Resource limits")]
     pub(crate) storage_max_bytes: Option<u64>,
+    /// Set the work space of each Ginux run (everything it writes into its root), overriding NEEDS.work_max_bytes and the 16 GiB default: bytes, or a number with K, M, G or T (32G). From 256M to 1T.
+    #[arg(long, global = true, value_name = "SIZE", value_parser = parse_size)]
+    #[arg(help_heading = "Resource limits")]
+    pub(crate) work_max_bytes: Option<u64>,
+    /// Start a Ginux run even when the work spaces of the runs already going leave too little free space for its own (the free-space watchdog still stops a run when the disk fills).
+    #[arg(long, global = true)]
+    #[arg(help_heading = "Resource limits")]
+    pub(crate) work_overcommit: bool,
 
     /// Intersect each recipe’s NEEDS.network with these HOST:PORT endpoints (repeatable).
     #[arg(long = "network-host", global = true, value_name = "HOST:PORT")]
@@ -372,6 +408,16 @@ pub(crate) enum Commands {
         after_help = "Examples:\n  recipe --system check-libraries\n  recipe --system check-libraries --json\n  recipe --system --root /mnt check-libraries\n\nFor every installed package but the base (and the reserved effects and\nprevious-kernel entries), reads each 64-bit ELF file it installed and lists the\nDT_NEEDED libraries that resolve nowhere in the root: not in the file's own\nRUNPATH or RPATH ($ORIGIN included), not in the loader paths (etc/ld.so.conf and\nits includes, etc/ld-musl-<arch>.path) and not in lib64, usr/lib64, lib, usr/lib\nor usr/local/lib. An OS release that moves the base to a newer branch can leave\nsuch programs behind; the way forward of each is to remove it and install it\nagain, which builds it against the root's libraries. --json prints\n{\"schema_version\": 1, \"broken\": [{\"package\", \"file\", \"missing\", \"way_forward\"}]}.\nThe exit status is 0 whether or not something is broken. 'recipe --system\ninstalled' shows the same findings."
     )]
     CheckLibraries,
+
+    /// With --system: undo or finish a system change that was interrupted (a power cut, a crash)
+    #[command(
+        after_help = "Examples:\n  recipe --system recover\n  recipe --system recover --abandon\n  recipe --system --root /mnt recover\n\nA system change stages every new file beside its final path, then puts them in\nplace by renames; its journal, usr/lib/recipe/change.json in the root, says\nhow far it got. A change cut off while staging is undone (nothing of it was in\nplace); one cut off while committing is finished. Every install, update,\nremove and apply-release does this first, too; reports ('installed', 'state')\nonly say that a change is running or was interrupted.\n\nWhen a path holds neither the old nor the new version, nothing more is changed\nand the message says so: --abandon then deletes the journal and the staged\nfiles and keeps the root as it is, with the receipt as it was before the\nchange; running the change again takes the files already in place as done.\n\nA mutable root that no longer boots: boot the install medium, mount the root\nand run 'recipe --system --root /mnt recover'."
+    )]
+    Recover {
+        /// Keep the root as it is: delete the journal and the staged files, and leave the receipt as it was before the change.
+        #[arg(long)]
+        abandon: bool,
+    },
 
     /// Show what a recipe declares, read without running it
     #[command(

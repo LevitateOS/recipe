@@ -21,10 +21,32 @@ The retired downstream `ginux launch` had owned storage and a mediated network.
 The public lifecycle has neither. These are the owner's accepted trade for
 running on Ginux's public workflow, and they are real:
 
-- **There is no storage limit inside a run.** The instance root is a directory
-  tree on the host file system that holds Ginux's state root
-  (`/var/lib/recipe/ginux`). A recipe can fill that file system while it runs.
-  What remains: the archive taken out of the instance
+- **Storage inside a run is capped by the fork's helper, not by upstream
+  Ginux.** Fixed in the fork's working tree (design 09, REC-20 and REC-14),
+  not yet run on a host. The helper gives each instance an overlay root: the
+  image's prepared base, shared and read-only, under a writable layer on the
+  instance's own sparse ext4 image (`work.img`), loop-mounted `nosuid`. Its
+  size is `NEEDS.work_max_bytes`, or `--work-max-bytes`, default 16 GiB
+  (256 MiB to 1 TiB). A run that writes more gets "no space left on device"
+  inside its own work space, never on the state root's file system, and
+  Recipe reports it in the `storage` category: "the run's work space (16 GiB)
+  is full. Raise NEEDS.work_max_bytes in the recipe, or run again with
+  --work-max-bytes 32G." A layer that runs out of inodes counts as full too
+  (the message then says it has no free inodes left). When the free space
+  clamped the work image below its cap (see below), the message says so and
+  asks to free space on the disk that holds Ginux's state instead, since a
+  larger cap would not help. Before it creates a work image the helper checks it
+  fits beside the work images of the runs already going (free space less
+  1 GiB); when it does not, the run is refused with the free space and the way
+  forward (wait, free space, or `--work-overcommit`), and when only part of
+  the cap fits (at least 256 MiB) the work image is made smaller with a
+  one-line notice. **Fallback:** on a host without overlay or loop-device
+  support the helper prints `storage is not capped on this host: overlay
+  mounts are not available (REASON)`, Recipe passes that line on once, and
+  the run's root is a full expanded copy with no storage limit, as before:
+  the bounds below are then all there is. The cap's default of 16 GiB waits
+  for the D2 measurement (the largest work tree of the catalog's builds).
+  What else holds: the archive taken out of the instance
   (`ginux extract --max-bytes/--max-members`) is bounded by the recipe's
   `NEEDS.storage_max_bytes` and `storage_max_objects`, and an output over them
   fails the run with the storage message **after the fact**; and Recipe's own
@@ -61,9 +83,13 @@ running on Ginux's public workflow, and they are real:
 - **No privileges without an administrator.** Every privileged step is the
   Ginux helper run as root behind Recipe's guard through `sudo`; see
   "Privileges" below.
-- **Per-run cost.** On a file system without reflinks every run expands the
-  whole image (about 1.3 GB), re-owns it, then copies inputs in and outputs out.
-  Whether this is acceptable for OS builds is to be measured in verification.
+- **Per-run cost.** With overlay roots the image is expanded and re-owned once
+  per image (the prepared base); each run creates and formats a sparse work
+  image and mounts it, then copies inputs in and outputs out
+  (`RECIPE_TIMING=1` prints how long `ginux import` and `ginux delete` took).
+  In the fallback, on a file system without reflinks every run expands the
+  whole image (about 1.3 GB) and re-owns it. Whether this is acceptable for OS
+  builds is to be measured in verification.
 - **Seven operations of the old catalog are not in catalog 2:** `lstat`,
   `readv`, `pipe`, `nanosleep`, `sendfile`, `link` and `rt_sigpending` were added
   by the downstream catalog 1002. Whether the native path refuses them for
@@ -76,7 +102,7 @@ running on Ginux's public workflow, and they are real:
 | Memory | `NEEDS.memory_mib` becomes the instance's per-process address-space bound (`[resources] memory_mib`); it is not a combined process-tree RSS or host budget. |
 | CPU | Requested jobs (`[resources] vcpus`) select real CPUs by affinity. This is not virtual topology, CPU-time or usage accounting. The per-instance deadline (`NEEDS.timeout_secs`) is separate and enforced by Recipe, which signals the run's process group. |
 | Identity | The workload runs as virtual uid/gid 1000 (`[access]`); on the host the root-launched workload drops to uid 65534. Programs that look at uid 0 or at the host's accounts see Ginux's view, not Linux's. |
-| Files | Explicit inputs are copies owned by the workload's own host identity (every workload of every user runs as host uid 65534, see below), so file ownership protects nothing: the workload owns its inputs and may change their modes as far as the kernel is concerned. What keeps a recipe from changing them is two things together: the inputs are injected without write bits (files `mode & ~0222 | 0444`, directories 0555), so a plain write fails, and `[contract.filesystem] deny = ["/inputs"]` makes the native runtime refuse, with EPERM, the calls that would undo that or write anyway (write opens, creation, rename, link, unlink and mode changes whose path lies under `/inputs`). `write`/`create` are not enforced by path. The deny is a check of the path strings the runtime reads from the workload at each call, not a kernel barrier: it resolves symlinks itself, including the final one (so unlinking a symlink in `/work` that points into `/inputs` is refused too), it refuses any covered call whose path it cannot resolve (512 bytes or more after joining the working directory, more than 16 symlinks), and a hostile workload that rewrites a path string from a sibling thread between the check and the kernel's use of it can get past it. It stops ordinary recipes and build tools from changing their inputs; it does not fully prevent writes by a workload that sets out to defeat it. `/etc/hosts` is always present (`localhost` and the pinned names) and the image must not contain it. Archive modification times use whole seconds. Target UID/GID, modes, links and capabilities/xattrs use the separate validated [target metadata contract](target-metadata.md). |
+| Files | Explicit inputs are copies injected into `/inputs` with `inject --seal`: after the injection, which runs as the workload's host identity (uid 65534), the image tool, as root, gives `/inputs` and everything in it to `0:0` with no write bits (files keep their owner's read and execute bits for everyone, so `0644` becomes `0444` and `0755` becomes `0555`). What the seal guarantees is about the things inside `/inputs`: the workload cannot write, `chmod`, rename or remove any file or folder in it, through any path that reaches them, `/proc/self/fd` included; the kernel refuses it (EACCES or EPERM). `[contract.filesystem] deny = ["/inputs"]` stays as a second layer: the native runtime refuses, with EPERM, the calls whose path lies under `/inputs` (write opens, creation, rename, link, unlink and mode changes), by a check of the path strings it reads at each call, not a kernel barrier. What the seal does not cover: the instance root `/` is owned by uid 65534, the workload's own identity, so the seal alone does not stop it from moving `/inputs` as a whole aside and putting another folder at that path (the path deny refuses that rename; the sealed files keep their content wherever they are). `/etc/hosts` is always present (`localhost` and the pinned names) and the image must not contain it. Archive modification times use whole seconds. Target UID/GID, modes, links and capabilities/xattrs use the separate validated [target metadata contract](target-metadata.md). |
 | Network | See above. The coordinator resolves declared hostnames once into a bounded hostname map and numeric TCP endpoints; the granted ports are derived from them. Authority covers a port, not DNS names, TLS/HTTP identities or URL paths. Redirect destinations also need declarations. |
 | Publication | Consumers require a clean `exited` outcome from `ginux status`, a successful worker result inside the extracted `/work`, and a validated archive. A final path's existence alone is insufficient. Published generations retain coordinator ownership and private directory permissions. |
 
@@ -144,37 +170,53 @@ workloads are another matter, see the third item below.
 This is the remaining exposure; it is stated here, not hidden. The guard is not
 a guarantee that the passwordless path is harmless to the host.
 
-- **Image unpacking runs as root and follows symlinks (R13, R14).** The code
-  that unpacks and prepares a trusted image runs as root: the fork's
-  `ginux-oci` `apply_whiteout` and `remove_path` (R13, whiteout symlink
-  traversal) and the helper's `prepare_root` (R14, symlink following inside the
-  image). A hostile image could delete or overwrite host files; an independent
-  review showed that a symlink `h -> /` plus a whiteout for `h/...` deletes
-  `/`. The guard's allowlist keeps untrusted images away from the passwordless
-  path, but root callers and the OS builder still pass images through that
-  code. These are bugs in upstream's code and are not fixed; next step: fix in
-  the fork, report upstream.
-- **Every user's workload is the same host uid (R15).** Workloads run as host
-  uid 65534 whoever started them. Workloads of different users can signal each
+- **Image unpacking as root (R13, R14): fixed in the fork's working tree, not
+  yet run.** R13 (the whiteout symlink traversal in `ginux-oci`
+  `apply_whiteout` and `remove_path`, where a symlink `h -> /` plus a whiteout
+  for `h/...` deleted `/`) and R14 (the helper's shell `prepare_root`, which
+  followed symlinks inside the image) are fixed in the fork: a whiteout refuses
+  a symbolic link in any parent component (`safe_whiteout_dir`) and removes a
+  link without following it, and the root preparation is
+  now `ginux-image prepare-root`, a descriptor walk that refuses a link where a
+  directory is needed (exit 65) and never follows one. The scripts
+  `tools/ginux/scripts/test-prepare-root-symlinks.sh` and
+  `test-overlay-root.sh` check it as root; neither has been run yet. Upstream
+  still has both bugs; the prepare-root change is to be offered upstream. The
+  guard's allowlist still keeps untrusted images away from the passwordless
+  path.
+- **Every user's workload is the same host uid (R15). Deferred.** Workloads
+  run as host uid 65534 whoever started them; a uid per instance needs Ginux
+  to allocate host uids, which is an upstream question, not a Recipe change. Workloads of different users can signal each
   other's `inject-tree`/`export-tree` processes (which stalls the instance
   lock), and a workload that defeats Ginux's mediation could reach other users'
   running workloads.
-- **No per-user caps.** There are no per-uid instance, disk or cache caps. The
-  free-space watchdog and the byte and extract bounds are enforced by Recipe on
-  the client side, so a member who calls the guard directly bypasses them; one
-  member's builds can fill the shared disk.
+- **No per-user caps. Deferred.** There are no per-uid instance or cache
+  caps. Each run's disk use is capped by its work image (above), and the guard
+  re-renders `work_max_bytes` within 256 MiB to 1 TiB, so a member who calls
+  the guard directly is held to that per run; but a member can start many
+  runs, each with `--work-overcommit`, and so still fill the shared disk.
+  The extract bounds are Recipe's, on the client side.
 - **A passwordless sandbox for every group member.** Any member of the rule's
   group can create, start and delete Recipe-shaped instances from trusted
   images as root-launched, uid-65534 workloads without a password, including
   the network grants Recipe's contract allows (any address on a granted port;
-  see "Network" above). A recipe the member writes can run any program in the
+  see "Network" above; per-host grants are deferred to Ginux, and
+  `recipe info` and the install confirmation say which ports a recipe's
+  programs can reach). A recipe the member writes can run any program in the
   image.
 - **Kernel and runtime attack surface.** The workload runs under Ginux's native
   runtime, not in a virtual machine. A flaw in the runtime, the helper or the
   kernel it uses is reachable by every member of the group.
-- **Shared state root.** The image cache and base roots under
-  `/var/lib/recipe/ginux` are shared by all users and no public verb deletes an
-  imported image.
+- **Shared state root.** The image cache, prepared bases and pristine roots
+  under `/var/lib/recipe/ginux` are shared by all users and no public verb
+  deletes an imported image. The guard runs the helper's `prune --keep` before
+  each import, which removes the prepared trees of images no longer in the
+  allowlist when no instance uses them.
+- **Leftover instances are swept.** The guard records each instance's owner
+  (the Recipe process, by pid and start time); the helper deletes an instance
+  whose owner is gone before its next verb, so a killed Recipe does not leave
+  a mounted work image behind. After a reboot nothing is mounted; such an
+  instance is refused by `start` and removed by `delete`.
 - **Names and timing are visible.** Instance names carry the uid and the pid of
   the recipe process and the state root lists them; an instance's existence,
   not its files or console output, is visible to other users.
@@ -222,9 +264,13 @@ prepare unavailable dependency products.
 Everything a run keeps on disk after it (downloads, unpacked sources, the work
 folder, a result not installed) is deleted after a successful install unless the
 keep option is on; see [recipe-format.md](recipe-format.md), section 6.5. While
-it runs, the work folder is the instance's own and unbounded (above). The
+it runs, the work folder is the instance's own and bounded by its work image
+(`NEEDS.work_max_bytes`, above), except on a host where the helper falls back
+to an uncapped root. The
 imported compiler image and base roots live in the root-owned state root and are
 not freed by `recipe runtime remove` or `recipe remove`: no public Ginux verb
 deletes an image (risk R10 of the design), so `recipe runtime status` reports
-them as `system_bytes` and an administrator removes
-`/var/lib/recipe/ginux` to reclaim them.
+them, with the prepared bases (`cache/prepared`) and pristine roots
+(`cache/roots`) as far as the caller can read them, as `system_bytes`. The
+prepared trees of images no longer allowed are pruned before each run; an
+administrator removes `/var/lib/recipe/ginux` to reclaim the rest.

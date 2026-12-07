@@ -24,6 +24,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::ffi::OsStr;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -39,8 +40,9 @@ const STATUS_DEADLINE: Duration = Duration::from_secs(60);
 const STOP_DEADLINE: Duration = Duration::from_secs(120);
 /// `delete` removes a whole root, which can be a large tree.
 const DELETE_DEADLINE: Duration = Duration::from_secs(1800);
-/// `import` expands the image into a fresh root (a full copy without
-/// reflinks), then `chown`s it.
+/// `import` mounts an overlay over the cached prepared image, and the first
+/// import of an image (or every import on a host without overlay mounts)
+/// expands and re-owns the whole image.
 const CREATE_DEADLINE: Duration = Duration::from_secs(3600);
 const IMPORT_IMAGE_DEADLINE: Duration = Duration::from_secs(3600);
 const DIAGNOSE_DEADLINE: Duration = Duration::from_secs(60);
@@ -57,6 +59,8 @@ pub(crate) mod exit {
     pub const RUNNING: i32 = 73;
     pub const CHANGED: i32 = 75;
     pub const BOUND: i32 = 76;
+    /// `import`: not enough free space for another run's work space.
+    pub const TEMPFAIL: i32 = 75;
 }
 
 /// The `ginux` CLI and the roots Recipe's instances live under.
@@ -242,13 +246,54 @@ impl Ginux {
     /// replaces the config of a stopped instance of that name and refuses
     /// (73) only a running one, which a fresh name never is.
     pub(crate) fn create(&self, name: &str, config: &Path) -> Result<()> {
+        // Without the compiled image tool the helper would prepare the root
+        // with its older shell walk (upstream's test fallback, which follows
+        // links the image carries). Recipe never runs on that: it refuses
+        // here, before the helper is asked. Through the guard the helper runs
+        // with a cleared environment, so it uses the installed path; only a
+        // root caller's own helper sees its GINUX_IMAGE_TOOL.
+        let image_tool = if self.helper == crate::runtime::guard_helper() {
+            None
+        } else {
+            root_override("GINUX_IMAGE_TOOL")
+        }
+        .unwrap_or_else(|| PathBuf::from(crate::runtime::GINUX_IMAGE_TOOL));
+        let usable = std::fs::metadata(&image_tool)
+            .is_ok_and(|md| md.is_file() && md.permissions().mode() & 0o111 != 0);
+        if !usable {
+            bail!(Category::Startup.error(format!(
+                "the compiled Ginux image tool is not installed at {}: Ginux would prepare the \
+                 instance root without its symlink-safe checks, so Recipe does not start the run. \
+                 Install it with Recipe's runtime (`sudo recipe runtime stage ...`, or the \
+                 ginux-image of the Recipe package), then run again",
+                image_tool.display()
+            )));
+        }
+        let started = Instant::now();
         let call = self.call(
             &[OsStr::new("import"), OsStr::new(name), config.as_os_str()],
             CREATE_DEADLINE,
             false,
         )?;
+        timing(&format!("ginux import {name}"), started);
+        // The helper's one-line notices (the run is not capped on this host,
+        // or its work space was clamped) reach the user once per process.
+        static NOTICED: std::sync::Once = std::sync::Once::new();
+        let stderr = String::from_utf8_lossy(&call.stderr);
+        for line in stderr.lines() {
+            if line.starts_with("storage is not capped on this host") {
+                NOTICED.call_once(|| crate::diagnostics::diag!("recipe: {line}"));
+            } else if line.starts_with("the run's work space is ") {
+                crate::diagnostics::diag!("recipe: {line}");
+            }
+        }
         match call.code {
             Some(0) => Ok(()),
+            // The helper refuses a run whose work space does not fit beside
+            // the runs already going (its message gives the way forward).
+            Some(exit::TEMPFAIL) => bail!(
+                Category::Storage.error(format!("ginux import {name} failed: {}", call.message()))
+            ),
             Some(exit::RUNNING) => bail!(Category::Startup.error(format!(
                 "ginux import {name} failed: an instance of that name is running ({}); \
                  Recipe's instance names are fresh per run, so another process uses it: \
@@ -261,12 +306,17 @@ impl Ginux {
         }
     }
 
-    /// `ginux inject NAME --input TAR --into / --max-bytes B --max-members M
-    /// --max-path 4096`.
+    /// `ginux inject NAME --input TAR --into PATH --max-bytes B --max-members M
+    /// --max-path 4096 [--seal]`. With `seal` the injected tree (and `PATH`)
+    /// becomes root's without write bits, so the workload cannot change it
+    /// whatever path it uses.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn inject(
         &self,
         name: &str,
         input: &Path,
+        into: &str,
+        seal: bool,
         max_bytes: u64,
         max_members: u64,
         deadline: Duration,
@@ -276,24 +326,24 @@ impl Ginux {
             max_members.to_string(),
             MAX_PATH.to_string(),
         );
-        self.call(
-            &[
-                OsStr::new("inject"),
-                OsStr::new(name),
-                OsStr::new("--input"),
-                input.as_os_str(),
-                OsStr::new("--into"),
-                OsStr::new("/"),
-                OsStr::new("--max-bytes"),
-                OsStr::new(&bytes),
-                OsStr::new("--max-members"),
-                OsStr::new(&members),
-                OsStr::new("--max-path"),
-                OsStr::new(&path),
-            ],
-            deadline,
-            true,
-        )
+        let mut arguments = vec![
+            OsStr::new("inject"),
+            OsStr::new(name),
+            OsStr::new("--input"),
+            input.as_os_str(),
+            OsStr::new("--into"),
+            OsStr::new(into),
+            OsStr::new("--max-bytes"),
+            OsStr::new(&bytes),
+            OsStr::new("--max-members"),
+            OsStr::new(&members),
+            OsStr::new("--max-path"),
+            OsStr::new(&path),
+        ];
+        if seal {
+            arguments.push(OsStr::new("--seal"));
+        }
+        self.call(&arguments, deadline, true)
     }
 
     /// The `ginux start NAME --wait --stream-console --full-audit` command:
@@ -433,6 +483,13 @@ impl Ginux {
     /// once more; one that is already gone (66) is fine. Never cancelled:
     /// cleanup must run after an interruption too.
     pub(crate) fn delete(&self, name: &str) -> Result<()> {
+        let started = Instant::now();
+        let deleted = self.delete_now(name);
+        timing(&format!("ginux delete {name}"), started);
+        deleted
+    }
+
+    fn delete_now(&self, name: &str) -> Result<()> {
         for attempt in 0..2 {
             let call = self.call(
                 &[OsStr::new("delete"), OsStr::new(name)],
@@ -705,6 +762,45 @@ pub(crate) struct Status {
     pub running: bool,
     /// None before the first start and while running.
     pub outcome: Option<OutcomeRecord>,
+    /// The instance's work layer, when it has one mounted (an overlay root).
+    pub work: Option<WorkSpace>,
+}
+
+/// An instance's capped work layer: its size, the cap its config asked for
+/// (larger when the free space of the state filesystem clamped it), and the
+/// bytes and inodes still free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkSpace {
+    pub max_bytes: u64,
+    pub requested_bytes: u64,
+    pub free_bytes: u64,
+    pub free_inodes: u64,
+}
+
+impl WorkSpace {
+    /// Free space below which a failed run is taken as one that filled its
+    /// work space: ext4 keeps a few blocks it never hands out.
+    const FULL_SLACK: u64 = 8 << 20;
+    /// Free inodes below which the layer counts as full: a run that makes
+    /// many small files runs out of inodes before it runs out of blocks.
+    const FULL_INODES: u64 = 16;
+
+    /// Out of blocks or out of inodes.
+    pub(crate) fn full(&self) -> bool {
+        self.free_bytes < Self::FULL_SLACK.max(self.max_bytes / 1000)
+            || self.free_inodes < Self::FULL_INODES
+    }
+
+    /// The free space of the disk, not the cap, set the layer's size.
+    pub(crate) fn clamped(&self) -> bool {
+        self.max_bytes < self.requested_bytes
+    }
+
+    /// The layer ran out of inodes while it still had blocks.
+    pub(crate) fn out_of_inodes(&self) -> bool {
+        self.free_inodes < Self::FULL_INODES
+    }
 }
 
 #[derive(Deserialize)]
@@ -719,6 +815,7 @@ struct StatusWire {
     #[serde(rename = "pid")]
     _pid: Option<u64>,
     outcome: Option<OutcomeWire>,
+    work: Option<WorkSpace>,
     #[serde(rename = "paths")]
     _paths: serde_json::Value,
 }
@@ -774,7 +871,21 @@ impl Status {
                 )));
             }
         };
-        Ok(Self { running, outcome })
+        Ok(Self {
+            running,
+            outcome,
+            work: wire.work,
+        })
+    }
+}
+
+/// With `RECIPE_TIMING` set, say how long `what` took.
+fn timing(what: &str, since: Instant) {
+    if std::env::var_os("RECIPE_TIMING").is_some() {
+        crate::diagnostics::diag!(
+            "recipe: timing: {what} took {:.1} s",
+            since.elapsed().as_secs_f64()
+        );
     }
 }
 

@@ -12,7 +12,7 @@ Read these instead of copies here; each fact has one home:
 | For | Read |
 | --- | --- |
 | Running recipes, environment (`RECIPE_GINUX`, `RECIPE_IMAGE`, `RECIPE_IMAGE_LAYOUT`, `RECIPE_GINUX_STATE_ROOT`, `RECIPE_WORKER_BIN`; the old `GINUX_BIN`/`GINUX_ROOT*` are refused), privileges (root, or the `recipe-ginux` sudoers rule, which names only the guard), options, state and logs | `README.md`, `docs/man/recipe.1` |
-| What the public lifecycle does not provide (no storage limit in a run, per-port network grants) | `docs/runtime-limits.md` |
+| What the public lifecycle does not provide (per-port network grants, one host uid for every workload; storage is capped per run, with a fallback) | `docs/runtime-limits.md` |
 | The Ginux cutover: design, status, what is unverified | `docs/ginux-cutover-design.md` (fixed record), `docs/ginux-public-lifecycle-migration.md` section 6 |
 | Writing recipes: API 1 declarations, functions, constants, steps and states, interruption and restarting, `deps`/`build_deps`, `extends` | `WRITING_RECIPES.md`, `docs/man/recipe-recipe.5`; the full contract is `docs/recipe-format.md` |
 | Helper catalog | `HELPERS_AUDIT.md`, `docs/man/recipe-helpers.7` (registration: `src/helpers/mod.rs`) |
@@ -64,7 +64,8 @@ Read these instead of copies here; each fact has one home:
   helper's other verbs are root), add a second runtime or keep an old spelling of an environment variable (the
   old `GINUX_BIN`, `GINUX_ROOT`, `GINUX_ROOTFS`, `GINUX_MINIMAL_ROOT[FS]` stop
   Recipe with the name of their replacement). The limits Ginux's public
-  lifecycle does not give (storage inside a run, per-destination network) are
+  lifecycle does not give (per-destination network, a host uid per workload;
+  storage inside a run is capped only where overlay and loop mounts work) are
   accepted regressions and are written down in `docs/runtime-limits.md`: never
   claim them in code, error text or docs.
 - The domain layout (`/inputs`, `/work`, `/out`) is defined

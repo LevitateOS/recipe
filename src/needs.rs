@@ -60,6 +60,12 @@ pub struct Needs {
     /// ([`crate::runtime::Image`]).
     #[serde(default, skip_serializing_if = "crate::runtime::Image::is_full")]
     pub runtime: crate::runtime::Image,
+    /// `NEEDS.work_max_bytes`: the work space a Ginux run of the recipe may
+    /// write into its root (256 MiB to 1 TiB); None takes
+    /// [`crate::options::DEFAULT_WORK_MAX_BYTES`]. `--work-max-bytes`
+    /// overrides it for one run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_max_bytes: Option<u64>,
     /// For a recipe with `PACKAGES`: each pins section's C library (`glibc`,
     /// `musl`, `any`) to the bytes and number of its packages
     /// (docs/recipe-format.md, section 2.7, decision 9). Read from the pins
@@ -120,6 +126,7 @@ struct LiteralNeeds {
     timeout_secs: Option<u64>,
     network_max_bytes: Option<u64>,
     runtime: Option<String>,
+    work_max_bytes: Option<u64>,
 }
 
 /// Explicit caller restrictions. None uses the recipe's declaration; an empty
@@ -209,6 +216,12 @@ impl Needs {
                 "NEEDS.runtime is \"minimal\" (the small image of a shell, coreutils, findutils, sed and grep) or left out (the full compiler image), not {other:?}"
             ),
         };
+        if let Some(bytes) = raw.work_max_bytes {
+            ensure!(
+                crate::options::WORK_MAX_BYTES.contains(&bytes),
+                "NEEDS.work_max_bytes is the run's work space in bytes, from 268435456 (256 MiB) to 1099511627776 (1 TiB), not {bytes}"
+            );
+        }
         let needs = Self {
             inputs,
             defines,
@@ -222,6 +235,7 @@ impl Needs {
             timeout_secs: raw.timeout_secs.unwrap_or(defaults.timeout_secs),
             network_max_bytes: raw.network_max_bytes.unwrap_or(defaults.network_max_bytes),
             runtime,
+            work_max_bytes: raw.work_max_bytes,
             pins: BTreeMap::new(),
             source_files: BTreeMap::new(),
         };
@@ -305,6 +319,8 @@ impl Needs {
         if let Some(bytes) = resolved.storage_max_bytes {
             lower("storage_max_bytes", Some(bytes), declared_bytes)?;
         }
+        // An override, not a narrowing: the caller may raise the work space.
+        resolved.work_max_bytes = execution.work_max_bytes.or(self.work_max_bytes);
         resolved.network_hosts = if let Some(requested) = &narrowing.network {
             let mut endpoints = BTreeSet::new();
             for endpoint in requested {

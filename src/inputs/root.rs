@@ -17,28 +17,46 @@ use super::{InputKind, PreparedInvocation, StagedInput};
 const MAX_WORKER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// What [`inject_archive`] wrote: the worker's SHA-256 as it was appended
-/// (the caller compares it with the digest the run's identity used), the
-/// archive's size in bytes, and its member count, GNU long-name records
-/// included (the bounds `ginux inject` is given).
+/// (the caller compares it with the digest the run's identity used) and the
+/// size of each of the two archives.
 #[derive(Debug, Clone)]
 pub(crate) struct Injected {
     pub worker_digest: String,
+    /// The archive injected sealed into `/inputs`.
+    pub inputs: ArchiveSize,
+    /// The archive injected into `/`: the writable folders, `etc/hosts` and
+    /// the kept files the run starts from.
+    pub root: ArchiveSize,
+}
+
+/// An archive's size in bytes and its member count, GNU long-name records
+/// included (the bounds `ginux inject` is given).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArchiveSize {
     pub bytes: u64,
     pub members: u64,
 }
 
-/// Write the one archive a fresh Ginux instance receives before it starts
-/// (`ginux inject NAME --input ARCHIVE --into /`): an uncompressed GNU tar
-/// of directories, regular files and symlinks only, names relative to the
-/// instance root without a leading `./`, every name once, parents first.
+/// Write the two archives a fresh Ginux instance receives before it starts.
+/// Each is an uncompressed GNU tar of directories, regular files and
+/// symlinks only, names relative to the directory it is injected into
+/// without a leading `./`, every name once, parents first.
 ///
-/// - `inputs/`: every staged input (directories 0555, files with their mode
-///   without write bits plus read for everyone, a hard link as a copy of its
-///   target, symlinks
-///   last), the input-modes manifest, the request file, the worker (0555);
-/// - `inputs/.recipe-offline-cache/sha256/<hex>`: the offline cache's files
-///   for the recipe's declared pins (`SOURCES` downloads and `PACKAGES`), when
-///   there is a cache; `request.cache` is set here accordingly;
+/// `inputs_destination`, injected with `ginux inject NAME --input ARCHIVE
+/// --into /inputs --seal`, so that afterwards `/inputs` and all of it belong
+/// to root without write bits and the workload can change none of it:
+///
+/// - every staged input (directories 0555, files with their mode without
+///   write bits plus read for everyone, a hard link as a copy of its target,
+///   symlinks last), the input-modes manifest, the request file, the worker
+///   (0555);
+/// - `.recipe-offline-cache/sha256/<hex>`: the offline cache's files for the
+///   recipe's declared pins (`SOURCES` downloads and `PACKAGES`), when there
+///   is a cache; `request.cache` is set here accordingly.
+///
+/// `destination`, injected with `--into /` and not sealed, since the
+/// workload writes there:
+///
 /// - `work/`, `work/build/`, `work/tools/`, `work/tmp/`, `out/` (0755);
 /// - `etc/hosts` (0444): localhost and the pinned network names;
 /// - the kept files the run starts from: each member of `restore` (a tar of
@@ -46,12 +64,13 @@ pub(crate) struct Injected {
 ///   as copies; without `restore`, the target view the inputs seed
 ///   ([`seed_target`]).
 ///
-/// `destination` must not exist. The request is encoded after the cache is
+/// Neither destination may exist. The request is encoded after the cache is
 /// decided, so it is complete when this returns.
 pub(crate) fn inject_archive(
     invocation: &PreparedInvocation,
     request: &mut crate::worker::records::WorkerRequest,
     restore: Option<&Path>,
+    inputs_destination: &Path,
     destination: &Path,
 ) -> Result<Injected> {
     if std::env::consts::OS != "linux" || std::env::consts::ARCH != "x86_64" {
@@ -60,15 +79,20 @@ pub(crate) fn inject_archive(
     let cached = offline_payloads(invocation)?;
     request.cache = (!cached.is_empty()).then(|| crate::domain::OFFLINE_CACHE.to_owned());
 
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .with_context(|| format!("cannot create {}", destination.display()))?;
-    let mut archive = Archive::new(std::io::BufWriter::with_capacity(1 << 20, file));
-    let inputs = crate::domain::INPUTS.trim_start_matches('/');
-    archive.dir(inputs, 0o555)?;
-    let input_name = |name: &str| format!("{inputs}/{name}");
+    let create = |path: &Path| -> Result<Archive<std::io::BufWriter<File>>> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        Ok(Archive::new(std::io::BufWriter::with_capacity(
+            1 << 20,
+            file,
+        )))
+    };
+    let mut archive = create(inputs_destination)?;
+    // Names inside `/inputs`, where this archive is injected.
+    let input_name = |name: &str| name.to_owned();
 
     for (index, input) in invocation.inputs.iter().enumerate() {
         crate::cancellation::check()?;
@@ -139,7 +163,9 @@ pub(crate) fn inject_archive(
         size,
         &mut worker,
     )?;
+    let inputs = archive.finish()?;
 
+    let mut archive = create(destination)?;
     // Owned by the workload once injected, so 0755 suffices.
     for directory in crate::domain::WRITABLE_DIRS {
         archive.dir(directory.trim_start_matches('/'), 0o755)?;
@@ -161,15 +187,11 @@ pub(crate) fn inject_archive(
         }
     }
 
-    let members = archive.members;
-    let mut writer = archive.builder.into_inner()?;
-    writer.flush()?;
-    let file = writer.into_inner().map_err(|error| error.into_error())?;
-    let bytes = file.metadata()?.len();
+    let root = archive.finish()?;
     Ok(Injected {
         worker_digest,
-        bytes,
-        members,
+        inputs,
+        root,
     })
 }
 
@@ -231,6 +253,20 @@ struct Archive<W: Write> {
     names: HashSet<String>,
     directories: HashSet<String>,
     members: u64,
+}
+
+impl Archive<std::io::BufWriter<File>> {
+    /// End the archive and flush it to its file; its size and member count.
+    fn finish(self) -> Result<ArchiveSize> {
+        let members = self.members;
+        let mut writer = self.builder.into_inner()?;
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|error| error.into_error())?;
+        Ok(ArchiveSize {
+            bytes: file.metadata()?.len(),
+            members,
+        })
+    }
 }
 
 impl<W: Write> Archive<W> {

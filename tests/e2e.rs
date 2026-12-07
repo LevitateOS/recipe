@@ -2,6 +2,16 @@
 //!
 //! These tests run the actual CLI binary and verify behavior.
 //!
+//! # Build
+//!
+//! Build the suite with the `test-hooks` feature: `cargo test --features
+//! test-hooks --test e2e`. The binary under test then has the hooks the
+//! `system_journal` cases stop a system change with
+//! (`RECIPE_TEST_ABORT_AT`, `RECIPE_TEST_FREE_BYTES`); without the feature
+//! those cases fail and say so. The shipped binary is built without it.
+//! `system_journal` needs no Ginux, no image and no sudo (its header has its
+//! preconditions).
+//!
 //! # Preconditions (Ginux suites)
 //!
 //! Every case that goes through `recipe_command` runs a recipe in a real
@@ -104,9 +114,20 @@ fn run_recipe(args: &[&str], recipes: &Path) -> std::process::Output {
 /// recipes spell domain paths such as `/out` literally). Host runs are
 /// covered by [`host_command`].
 fn recipe_command(recipes: &Path) -> Command {
+    recipe_command_with_work(recipes, E2E_WORK_MAX_BYTES)
+}
+
+/// The work space of each fixture run: small, like test-public-lifecycle.py,
+/// because the helper reserves every running instance's work cap against the
+/// free space and cases run side by side (the 16 GiB default would refuse
+/// them on an ordinary disk).
+const E2E_WORK_MAX_BYTES: &str = "256M";
+
+/// [`recipe_command`] with a work space of `work` (`--work-max-bytes`).
+fn recipe_command_with_work(recipes: &Path, work: &str) -> Command {
     let mut command = host_command(recipes);
     ginux_env(&mut command);
-    command.args(["--execution", "ginux"]);
+    command.args(["--execution", "ginux", "--work-max-bytes", work]);
     command
 }
 
@@ -397,6 +418,8 @@ mod invocation;
 mod kernel_acquisition;
 #[path = "e2e/kernel_recipes.rs"]
 mod kernel_recipes;
+#[path = "e2e/packages_links.rs"]
+mod packages_links;
 #[path = "e2e/preseed_recipes.rs"]
 mod preseed_recipes;
 #[path = "e2e/process.rs"]
@@ -443,3 +466,8 @@ mod needs;
 
 #[path = "e2e/mirror.rs"]
 mod mirror;
+
+#[path = "e2e/receipt_migration.rs"]
+mod receipt_migration;
+#[path = "e2e/system_journal.rs"]
+mod system_journal;

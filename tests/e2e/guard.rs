@@ -307,6 +307,24 @@ fn the_guard_accepts_the_config_recipe_renders_and_refuses_each_widening_of_it()
         "assignments",
         "assignments = [\"null\", \"random\", \"urandom\", \"kvm\"]",
     );
+    // The work space: within 256 MiB to 1 TiB, and overcommit only as `true`.
+    let work_huge = set_line(
+        &config,
+        "[storage]",
+        "work_max_bytes",
+        "work_max_bytes = 2199023255552",
+    );
+    let work_tiny = set_line(
+        &config,
+        "[storage]",
+        "work_max_bytes",
+        "work_max_bytes = 1048576",
+    );
+    let work_overcommit_false = mutate(
+        &config,
+        "\n[storage]\n",
+        "\n[storage]\nwork_overcommit = false\n",
+    );
     let no_audit = set_line(&config, "[audit]", "enabled", "enabled = false");
     let keep_running = set_line(&config, "[failure]", "policy", "policy = \"restart\"");
     let shared_without_grant = mutate(&config, "backend = \"none\"", "backend = \"shared\"");
@@ -345,6 +363,9 @@ fn the_guard_accepts_the_config_recipe_renders_and_refuses_each_widening_of_it()
         ("no-input-deny", &no_input_deny),
         ("other-deny", &other_deny),
         ("storage", &storage),
+        ("work-over-1-tib", &work_huge),
+        ("work-under-256-mib", &work_tiny),
+        ("work-overcommit-false", &work_overcommit_false),
         ("device", &device),
         ("audit-off", &no_audit),
         ("failure-policy", &keep_running),

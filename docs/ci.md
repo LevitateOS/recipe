@@ -50,7 +50,7 @@ Build without running unit harnesses:
 
 ```sh
 mkdir -p .artifacts/managed-ci
-cargo test --release --test e2e --test library_backend --test image_producer \
+cargo test --release --features test-hooks --test e2e --test library_backend --test image_producer \
   --no-run --message-format=json > .artifacts/managed-ci/build.json
 sudo python3 scripts/managed-integration.py \
   --build-json .artifacts/managed-ci/build.json \

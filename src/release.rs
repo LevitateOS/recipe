@@ -975,11 +975,29 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// The record's schema; it lives under the shared `/var`, so both roots
+    /// of an A/B pair read it (the two-release rule, REQUIREMENTS.md).
+    pub const SCHEMA: u32 = 1;
+    const KIND: crate::schema::Kind<'static> = crate::schema::Kind {
+        what: "record of an interrupted update",
+        field: "schema",
+        current: Self::SCHEMA,
+        newest: Self::SCHEMA,
+        oldest: Self::SCHEMA,
+        migrations: &[],
+        newer: "Finish the update with the Recipe of the root that started it (boot that root), or delete the record to start the update again from its first step.",
+        older: "Delete the record to start the update again from its first step.",
+    };
+
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
-                format!("{} is not a record of an update", path.display())
-            })?)),
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Some(
+                crate::schema::read::<Self>(&text, &Self::KIND)
+                    .with_context(|| {
+                        format!("{} is not a usable record of an update", path.display())
+                    })?
+                    .value,
+            )),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }

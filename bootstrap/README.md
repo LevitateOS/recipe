@@ -209,13 +209,16 @@ dated 2026-10-01:
 - [Matching musl standard library](https://static.rust-lang.org/dist/2026-10-01/rust-std-1.99.0-x86_64-unknown-linux-musl.tar.gz)
 
 The original eight compiler/acquisition RPM pins were checked against the publisher's SHA256 fields in
-[Rocky BaseOS primary metadata](https://download.rockylinux.org/pub/rocky/10/BaseOS/x86_64/os/repodata/76f4ee35ec89a1cfdbced3af0f0b24291d362b374e381e802107923509b34d51-primary.xml.gz)
-and [Rocky AppStream primary metadata](https://download.rockylinux.org/pub/rocky/10/AppStream/x86_64/os/repodata/56c5886e36a7d3a5536d1b5cea97be8740edb537bd15ff7bd7db2e46aac7e582-primary.xml.gz)
-on 2026-11-06. Each metadata filename is its compressed SHA256, verified against
+Rocky 10 BaseOS primary metadata `76f4ee35ec89a1cfdbced3af0f0b24291d362b374e381e802107923509b34d51-primary.xml.gz`
+and AppStream primary metadata `56c5886e36a7d3a5536d1b5cea97be8740edb537bd15ff7bd7db2e46aac7e582-primary.xml.gz`
+on 2026-11-06. Rocky replaced those two metadata snapshots later in the 10.2
+cycle, and neither `download.rockylinux.org/pub/rocky/10` nor the 10.2 vault
+serves them now (checked 2026-12-07); the 2026-11-08 check below covers the same
+pins. Each metadata filename is its compressed SHA256, verified against
 `repomd.xml`; this is repository-metadata verification, not an RPM-signature claim.
 The twelve existing pins were freshly checked against official BaseOS/AppStream
 metadata on 2026-11-08. The five Diffutils/pkgconf pins were checked against
-[official BaseOS primary metadata](https://download.rockylinux.org/pub/rocky/10/BaseOS/x86_64/os/repodata/289dc9ca5dad8347c010b1fa65b78b94d3014156cc4457883e140bd190fddd0e-primary.xml.gz)
+[official BaseOS primary metadata](https://dl.rockylinux.org/vault/rocky/10.2/BaseOS/x86_64/os/repodata/289dc9ca5dad8347c010b1fa65b78b94d3014156cc4457883e140bd190fddd0e-primary.xml.gz)
 on 2026-11-10, with its compressed SHA256 verified against `repomd.xml`. Their
 exact URLs are below. Repository updates can remove versioned URLs. Retain
 verified publisher inputs for reproduction;

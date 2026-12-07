@@ -24,6 +24,43 @@ const PACKAGES: &str = ".packages";
 const RECEIPT: &str = ".installed.json";
 const MAX_RECEIPT: u64 = 8 * 1024 * 1024;
 
+/// The schema this Recipe writes into a new store's receipt. It reads
+/// schema 2 as well and writes a store back in the schema it found it in
+/// (the two-release rule, REQUIREMENTS.md "Record schemas"): a store found
+/// at schema 2 stays schema 2 and may hold package symlinks; a store at
+/// schema 1, or a new one, stays schema 1 and refuses them.
+const STORE_SCHEMA: u32 = 1;
+/// The first store schema whose receipt records links.
+const LINK_SCHEMA: u32 = 2;
+
+/// The user store receipt (`.installed.json`) as [`crate::schema::read`]
+/// knows it. The in-memory model is schema 2's (a file is a
+/// [`PackageFile`]); a schema 1 record is lifted into it by [`lift_v1`] after
+/// the read, because `current` (what a new store gets) is still 1. The next
+/// release sets `current` to 2 and moves [`lift_v1`] into `migrations`.
+pub const RECEIPT_KIND: crate::schema::Kind<'static> = crate::schema::Kind {
+    what: "installed package receipt",
+    field: "schema_version",
+    current: STORE_SCHEMA,
+    newest: LINK_SCHEMA,
+    oldest: 1,
+    migrations: &[],
+    newer: "On an A/B system, boot the root whose Recipe wrote it, or run 'recab copy' to make the other root a copy of this one; on any other system, install the Recipe release that wrote it (or a newer one) again.",
+    older: "No Recipe release writes such a receipt. Move the package folder aside and install the packages again with 'recipe install NAME'.",
+};
+
+/// The PATH folders a package's command can hide a system one in, in the
+/// order `PATH` has them on LevitateOS, AcornOS and the hosts Recipe supports
+/// (`data/profile.sh` puts the profiles before them).
+pub const SYSTEM_BIN: [&str; 6] = [
+    "usr/local/sbin",
+    "usr/local/bin",
+    "usr/sbin",
+    "usr/bin",
+    "sbin",
+    "bin",
+];
+
 mod history;
 pub use history::HistoryEntry;
 
@@ -34,7 +71,7 @@ pub struct InstalledPackage {
     pub name: String,
     pub version: String,
     pub recipe: PathBuf,
-    pub files: Vec<String>,
+    pub files: Vec<PackageFile>,
     /// For a recipe fetched from a remote source: the source's name and the
     /// commit the recipe file was fetched at. `sha256` is the recipe file's
     /// SHA-256, for every recipe.
@@ -62,6 +99,43 @@ pub struct InstalledPackage {
     pub state_key: Option<String>,
 }
 
+/// One file of an installed package: its path in the package and, for a
+/// symbolic link (receipt schema 2), the link's relative target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// A package's command that comes before a system command of the same name
+/// on `PATH` (`hidden` is that command's full path). Nothing is refused for
+/// it; Recipe tells the user once, when it activates the package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Hidden {
+    pub package: String,
+    pub command: String,
+    pub hidden: String,
+}
+
+impl Hidden {
+    /// The line told to the user. `remove` is the command that removes the
+    /// package (`recipe remove`, `recipe --system remove`).
+    pub fn notice(&self, remove: &str) -> String {
+        format!(
+            "{}'s '{}' now comes before {} on your PATH. Run {} for the system one, or '{remove} {}'.",
+            self.package, self.command, self.hidden, self.hidden, self.package
+        )
+    }
+
+    /// The machine event for a front end.
+    pub fn event(&self) -> serde_json::Value {
+        serde_json::json!({"event": "shadows", "package": self.package,
+            "command": self.command, "hidden": self.hidden})
+    }
+}
+
 /// What the store holds on disk.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Storage {
@@ -78,6 +152,9 @@ struct Receipt {
 
 struct Active {
     target: Option<PathBuf>,
+    /// The receipt schema the store was found in (a new store: [`STORE_SCHEMA`]);
+    /// the next generation is written in it.
+    schema: u32,
     packages: BTreeMap<String, InstalledPackage>,
 }
 
@@ -134,7 +211,8 @@ impl PackageStore {
                 .context("missing active generation")?,
         );
         let payload = generation.join(PACKAGES).join(name);
-        for file in &package.files {
+        for entry in &package.files {
+            let file = entry.path.as_str();
             let relative = Path::new(file);
             let bases: &[&PathBuf] = if private(file) {
                 &[&payload]
@@ -154,11 +232,20 @@ impl PackageStore {
             }
             let metadata = fs::symlink_metadata(payload.join(relative))
                 .with_context(|| format!("installed package file is missing: {file}"))?;
-            ensure!(
-                metadata.is_file() && metadata.mode() & 0o6000 == 0,
-                "installed package file is not a regular unprivileged file: {file}"
-            );
-            if file.starts_with("bin/") {
+            if let Some(link) = &entry.link {
+                ensure!(
+                    metadata.file_type().is_symlink()
+                        && fs::read_link(payload.join(relative))? == Path::new(link),
+                    "installed package link was changed: {file} (the receipt records {file} -> {link})"
+                );
+                check_link(&payload, file, Path::new(link))?;
+            } else {
+                ensure!(
+                    metadata.is_file() && metadata.mode() & 0o6000 == 0,
+                    "installed package file is not a regular unprivileged file: {file}"
+                );
+            }
+            if entry.link.is_none() && file.starts_with("bin/") {
                 ensure!(
                     metadata.mode() & 0o111 != 0,
                     "installed command is not executable: {file}"
@@ -209,11 +296,16 @@ impl PackageStore {
         let mut packages = active.packages.clone();
         copy_existing(&root, &active, pending.path(), Some(name))?;
         let destination = pending.path().join(PACKAGES).join(name);
-        let files = copy_package(package_output, &destination, Placing::Move)?;
+        let files = copy_package(
+            package_output,
+            &destination,
+            Placing::Move,
+            active.schema >= LINK_SCHEMA,
+        )?;
         ensure!(!files.is_empty(), "package {name} has no installable files");
         let mut size_bytes = 0;
         for file in &files {
-            size_bytes += fs::symlink_metadata(destination.join(file))?.len();
+            size_bytes += fs::symlink_metadata(destination.join(&file.path))?.len();
         }
         let installed_recipe = recipe.clone();
         let installed = InstalledPackage {
@@ -239,7 +331,13 @@ impl PackageStore {
             .get(name)
             .map(|before| before.version.clone());
         packages.insert(name.to_owned(), installed.clone());
-        finish_generation(&root, pending, packages, active.target.as_deref())?;
+        finish_generation(
+            &root,
+            pending,
+            packages,
+            active.schema,
+            active.target.as_deref(),
+        )?;
         history::record(
             &root,
             HistoryEntry::new(
@@ -266,7 +364,13 @@ impl PackageStore {
             .with_context(|| format!("package {name} is not installed"))?;
         let pending = new_generation(&root)?;
         copy_existing(&root, &active, pending.path(), Some(name))?;
-        finish_generation(&root, pending, packages, active.target.as_deref())?;
+        finish_generation(
+            &root,
+            pending,
+            packages,
+            active.schema,
+            active.target.as_deref(),
+        )?;
         history::record(
             &root,
             HistoryEntry::new(
@@ -294,6 +398,19 @@ impl PackageStore {
             storage.active_bytes = generation_bytes(&self.root.join(target))?;
         }
         Ok(storage)
+    }
+
+    /// The commands of `package` that come before a system command of the
+    /// same name on this computer's `PATH` (section 7 of the root-safety
+    /// design): the names in its `bin/` against [`SYSTEM_BIN`] of `/`.
+    pub fn hidden(&self, package: &InstalledPackage) -> Vec<Hidden> {
+        let commands: Vec<(String, String)> = package
+            .files
+            .iter()
+            .filter_map(|file| file.path.strip_prefix("bin/"))
+            .map(|command| (package.name.clone(), command.to_owned()))
+            .collect();
+        hidden_commands(Path::new("/"), &commands)
     }
 
     fn lock(&self) -> Result<(PathBuf, File)> {
@@ -461,6 +578,7 @@ fn read_active_checked(root: &Path, directory: fn(&Path) -> Result<()>) -> Resul
     let Some(target) = profile_target(root)? else {
         return Ok(Active {
             target: None,
+            schema: STORE_SCHEMA,
             packages: BTreeMap::new(),
         });
     };
@@ -468,6 +586,7 @@ fn read_active_checked(root: &Path, directory: fn(&Path) -> Result<()>) -> Resul
     let receipt = read_receipt(&root.join(&target), directory)?;
     Ok(Active {
         target: Some(target),
+        schema: receipt.schema_version,
         packages: receipt.packages,
     })
 }
@@ -484,23 +603,85 @@ fn read_receipt(generation: &Path, directory: fn(&Path) -> Result<()>) -> Result
         bytes.len() as u64 <= MAX_RECEIPT,
         "installed package receipt is too large"
     );
-    let receipt: Receipt =
-        serde_json::from_slice(&bytes).context("invalid installed package receipt")?;
-    ensure!(
-        receipt.schema_version == 1,
-        "unsupported installed package receipt version"
-    );
+    let text = std::str::from_utf8(&bytes).context("invalid installed package receipt")?;
+    let read = crate::schema::read::<serde_json::Value>(text, &RECEIPT_KIND)
+        .context("invalid installed package receipt")?;
+    let value = if read.found < LINK_SCHEMA {
+        lift_v1(read.value)?
+    } else {
+        read.value
+    };
+    let receipt: Receipt = serde_json::from_value(value)
+        .with_context(|| format!("invalid installed package receipt (schema {})", read.found))?;
     for (name, package) in &receipt.packages {
         valid_name(name)?;
         ensure!(&package.name == name, "installed package name mismatch");
         let mut seen = BTreeSet::new();
-        for path in &package.files {
+        for file in &package.files {
+            let path = &file.path;
             valid_file(path)?;
             ensure!(seen.insert(path), "duplicate installed package path {path}");
+            if let Some(link) = &file.link {
+                valid_link_text(path, link)?;
+            }
         }
         directory(&generation.join(PACKAGES).join(name))?;
     }
     Ok(receipt)
+}
+
+/// Receipt schema 1 to the schema 2 model: every file, a string, becomes
+/// `{"path": s}`. The number stays 1, so the store is written back as
+/// schema 1 ([`lower_v1`]).
+fn lift_v1(mut value: serde_json::Value) -> Result<serde_json::Value> {
+    if let Some(packages) = value
+        .get_mut("packages")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for package in packages.values_mut() {
+            if let Some(files) = package
+                .get_mut("files")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for file in files.iter_mut() {
+                    let path = file
+                        .as_str()
+                        .context(
+                            "a file of an installed package receipt of schema 1 is not a string",
+                        )?
+                        .to_owned();
+                    *file = serde_json::json!({ "path": path });
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// The schema 2 model back to schema 1, for a store found at schema 1: every
+/// file is its path. Such a store never holds a link (they are refused).
+fn lower_v1(mut value: serde_json::Value) -> Result<serde_json::Value> {
+    if let Some(packages) = value
+        .get_mut("packages")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for package in packages.values_mut() {
+            if let Some(files) = package
+                .get_mut("files")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for file in files.iter_mut() {
+                    ensure!(
+                        file.get("link").is_none(),
+                        "a package link reached a store of receipt schema 1, which records no links: {file}"
+                    );
+                    let path = file["path"].clone();
+                    *file = path;
+                }
+            }
+        }
+    }
+    Ok(value)
 }
 
 fn now_seconds() -> u64 {
@@ -607,7 +788,12 @@ fn copy_existing(root: &Path, active: &Active, pending: &Path, omit: Option<&str
             .join(PACKAGES)
             .join(name);
         let destination = pending.join(PACKAGES).join(name);
-        let files = copy_package(&source, &destination, Placing::Link)?;
+        let files = copy_package(
+            &source,
+            &destination,
+            Placing::Link,
+            active.schema >= LINK_SCHEMA,
+        )?;
         ensure!(
             files == package.files,
             "installed files no longer match the receipt for {name}"
@@ -619,18 +805,83 @@ fn copy_existing(root: &Path, active: &Active, pending: &Path, omit: Option<&str
 /// How [`copy_package`] places each file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placing {
-    /// From the active generation: hard links to its immutable files.
+    /// From the active generation: hard links to its immutable files, and
+    /// its symlinks made again (`symlinkat`).
     Link,
     /// From a publication: moved (renamed) into the generation, read-only;
-    /// copied where the two are on different filesystems.
+    /// copied (a link made again) where the two are on different filesystems.
     Move,
 }
 
-/// Package outputs deliberately expose a small install surface. No symlink,
-/// device, special permission, arbitrary host path or activation script crosses
-/// this boundary, and no program in the publication is executed here. Every
-/// entry is checked before the first file is placed.
-fn copy_package(source: &Path, destination: &Path, placing: Placing) -> Result<Vec<String>> {
+/// The way forward told with every refused package symlink.
+const LINK_WAY: &str = "Make the recipe write a relative link whose target is inside the package (bin/, share/ or lib/; a program and its files go under lib/NAME/), or copy the target in place of the link.";
+
+/// The text of a link target a receipt may record: relative, printable, at
+/// most 4096 bytes.
+fn valid_link_text(relative: &str, target: &str) -> Result<()> {
+    ensure!(
+        !target.is_empty()
+            && target.len() <= 4096
+            && !target.contains('\0')
+            && !target.chars().any(char::is_control),
+        "package symlink {relative} has an empty or unprintable target. {LINK_WAY}"
+    );
+    ensure!(
+        !Path::new(target).is_absolute(),
+        "package symlink {relative} -> {target} is absolute; a link in a package is relative and stays inside it. {LINK_WAY}"
+    );
+    Ok(())
+}
+
+/// Check the link `relative` (a path in the package folder `package`) to
+/// `target` by the rules of docs/recipe-format.md ("Package symlinks"): the
+/// target is relative, and the kernel, following every link on the way,
+/// resolves it inside the package (`openat2` with `RESOLVE_BENEATH`, so
+/// `lib/up -> ..` cannot be climbed through) to a regular file or a folder;
+/// a command's link leads to an executable regular file. Returns the target
+/// as the receipt records it.
+fn check_link(package: &Path, relative: &str, target: &Path) -> Result<String> {
+    let text = target.to_str().with_context(|| {
+        format!("package symlink {relative} has a target that is not UTF-8. {LINK_WAY}")
+    })?;
+    valid_link_text(relative, text)?;
+    let resolved = crate::fsx::open_beneath(package, relative, libc::O_PATH).map_err(|error| {
+        let what = match error.raw_os_error() {
+            Some(libc::EXDEV) => "leads out of the package".to_owned(),
+            Some(libc::ENOENT) | Some(libc::ENOTDIR) => {
+                "is dangling: its target is not in the package".to_owned()
+            }
+            Some(libc::ELOOP) => "loops: it leads back to itself through links".to_owned(),
+            _ => format!("cannot be followed inside the package: {error}"),
+        };
+        anyhow::anyhow!("package symlink {relative} -> {text} {what}. {LINK_WAY}")
+    })?;
+    let metadata = File::from(resolved).metadata()?;
+    ensure!(
+        metadata.is_file() || metadata.is_dir(),
+        "package symlink {relative} -> {text} leads to something that is neither a regular file nor a folder. {LINK_WAY}"
+    );
+    if relative.starts_with("bin/") {
+        ensure!(
+            metadata.is_file() && metadata.mode() & 0o111 != 0,
+            "package command {relative} -> {text} does not lead to an executable regular file. Point it at the program (it may be under lib/), or make that program executable."
+        );
+    }
+    Ok(text.to_owned())
+}
+
+/// Package outputs deliberately expose a small install surface. No device,
+/// special permission, arbitrary host path or activation script crosses this
+/// boundary, and no program in the publication is executed here. A symlink
+/// crosses only with `links` (a store of receipt schema 2) and only by
+/// [`check_link`]'s rules. Every entry is checked before the first file is
+/// placed, and every placed link again in the new generation.
+fn copy_package(
+    source: &Path,
+    destination: &Path,
+    placing: Placing,
+    links: bool,
+) -> Result<Vec<PackageFile>> {
     let metadata = fs::symlink_metadata(source)?;
     ensure!(metadata.is_dir(), "package output is not a real directory");
     ensure!(
@@ -651,21 +902,34 @@ fn copy_package(source: &Path, destination: &Path, placing: Placing) -> Result<V
             .context("package paths must be UTF-8")?
             .to_owned();
         let metadata = fs::symlink_metadata(entry.path())?;
-        ensure!(
-            metadata.mode() & 0o6000 == 0,
-            "package has setuid/setgid permissions: {relative_text}"
-        );
-        ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "package symlinks and special files are unsupported: {relative_text}"
-        );
         let first = relative.components().next().context("empty package path")?;
         ensure!(
             first.as_os_str() == "bin"
                 || first.as_os_str() == "share"
                 || first.as_os_str() == "lib",
-            "unsupported package directory: {relative_text}"
+            "unsupported package directory: {relative_text} (a package has bin/, share/ and lib/ only; a program and its files go under lib/NAME/)"
         );
+        let link = if metadata.file_type().is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            if !links {
+                bail!(
+                    "package symlink {relative_text} -> {}: this package folder's receipt is schema 1, which records no links, so this Recipe does not place them. Make the recipe copy the target in place of the link, or put a small launcher script in bin/ that runs it; the next Recipe release allows relative links inside packages.",
+                    target.display()
+                );
+            }
+            valid_file(&relative_text)?;
+            Some(check_link(source, &relative_text, &target)?)
+        } else {
+            ensure!(
+                metadata.mode() & 0o6000 == 0,
+                "package has setuid/setgid permissions: {relative_text}"
+            );
+            ensure!(
+                metadata.is_dir() || metadata.is_file(),
+                "package special files are unsupported: {relative_text}"
+            );
+            None
+        };
         if metadata.is_dir() {
             ensure!(
                 relative
@@ -673,7 +937,7 @@ fn copy_package(source: &Path, destination: &Path, placing: Placing) -> Result<V
                     .all(|c| matches!(c, Component::Normal(_))),
                 "invalid package directory"
             );
-        } else {
+        } else if link.is_none() {
             valid_file(&relative_text)?;
             if first.as_os_str() == "bin" {
                 ensure!(
@@ -682,14 +946,40 @@ fn copy_package(source: &Path, destination: &Path, placing: Placing) -> Result<V
                 );
             }
         }
-        entries.push((entry.into_path(), relative, relative_text, metadata));
+        entries.push((entry.into_path(), relative, relative_text, metadata, link));
     }
     create_directory(destination)?;
     let mut files = Vec::new();
     let mut placed = Vec::new();
-    for (path, relative, relative_text, metadata) in entries {
+    for (path, relative, relative_text, metadata, link) in entries {
         crate::cancellation::check()?;
         let output = destination.join(&relative);
+        if let Some(target) = &link {
+            match placing {
+                Placing::Link => symlink(target, &output)?,
+                Placing::Move => match fs::rename(&path, &output) {
+                    Ok(()) => {}
+                    Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                        symlink(target, &output)?;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("cannot move {relative_text} into the store")
+                        });
+                    }
+                },
+            }
+            ensure!(
+                fs::symlink_metadata(&output)?.file_type().is_symlink()
+                    && fs::read_link(&output)? == Path::new(target),
+                "package link changed during activation: {relative_text}"
+            );
+            files.push(PackageFile {
+                path: relative_text,
+                link: link.clone(),
+            });
+            continue;
+        }
         if metadata.is_dir() {
             create_directory(&output)?;
             continue;
@@ -733,7 +1023,10 @@ fn copy_package(source: &Path, destination: &Path, placing: Placing) -> Result<V
                 }
             },
         }
-        files.push(relative_text);
+        files.push(PackageFile {
+            path: relative_text,
+            link: None,
+        });
     }
     // Placed files get their read-only mode and are durable before the
     // generation's directories are synced and its profile is switched
@@ -746,7 +1039,14 @@ fn copy_package(source: &Path, destination: &Path, placing: Placing) -> Result<V
             .map(|(path, mode)| (path.as_path(), Some(*mode)))
             .collect::<Vec<_>>(),
     )?;
-    files.sort();
+    // The links again, in the generation as it now stands: what the kernel
+    // resolves there is what the profile exposes.
+    for file in &files {
+        if let Some(target) = &file.link {
+            check_link(destination, &file.path, Path::new(target))?;
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
@@ -754,14 +1054,36 @@ fn finish_generation(
     root: &Path,
     pending: tempfile::TempDir,
     packages: BTreeMap<String, InstalledPackage>,
+    schema: u32,
     previous: Option<&Path>,
 ) -> Result<()> {
     let mut owners = BTreeMap::<&str, &str>::new();
     for (name, package) in &packages {
-        for file in package.files.iter().filter(|file| !private(file)) {
-            if let Some(other) = owners.insert(file, name) {
-                bail!("package file conflict: {file} is provided by both {other} and {name}");
+        for file in package.files.iter().filter(|file| !private(&file.path)) {
+            if let Some(other) = owners.insert(&file.path, name) {
+                bail!(
+                    "package file conflict: {} is provided by both {other} and {name}",
+                    file.path
+                );
             }
+        }
+    }
+    // A package link to a folder is one entry of the profile: nothing of
+    // another package may be exposed below it (the profile's folders would
+    // be made through the link, inside that package).
+    for (file, name) in &owners {
+        for ancestor in Path::new(file).ancestors().skip(1) {
+            if let Some(other) = ancestor.to_str().and_then(|a| owners.get(a)) {
+                bail!(
+                    "package file conflict: {file} of {name} is below {}, a link of {other}",
+                    ancestor.display()
+                );
+            }
+        }
+    }
+    for (name, package) in &packages {
+        for file in package.files.iter().filter(|file| !private(&file.path)) {
+            let file = file.path.as_str();
             let destination = pending.path().join(file);
             let parent = destination.parent().context("package file has no parent")?;
             fs::DirBuilder::new()
@@ -775,10 +1097,16 @@ fn finish_generation(
             })?;
         }
     }
-    let receipt = serde_json::to_vec(&Receipt {
-        schema_version: 1,
+    // Written back in the schema the store was found in (the two-release
+    // rule): never schema 2 into a store that was schema 1.
+    let mut receipt = serde_json::to_value(&Receipt {
+        schema_version: schema,
         packages,
     })?;
+    if schema < LINK_SCHEMA {
+        receipt = lower_v1(receipt)?;
+    }
+    let receipt = serde_json::to_vec(&receipt)?;
     ensure!(
         receipt.len() as u64 <= MAX_RECEIPT,
         "installed package receipt is too large"
@@ -844,6 +1172,92 @@ fn finish_generation(
         delete_generation(root, &root.join(previous));
     }
     Ok(())
+}
+
+/// The commands of `commands` (package, command name) a system `PATH` folder
+/// of the root `root` also holds (names only), each with the first such
+/// folder in `PATH` order. The folders are resolved inside `root`, and one
+/// folder reached by two names (`/bin -> usr/bin`) is looked at once, by its
+/// own name rather than a link's. Folders that are missing or unreadable are
+/// skipped: this only informs.
+pub fn hidden_commands(root: &Path, commands: &[(String, String)]) -> Vec<Hidden> {
+    use std::os::fd::AsRawFd;
+    if commands.is_empty() {
+        return Vec::new();
+    }
+    // (dev, ino) -> (name, whether that name is a link, descriptor)
+    let mut folders: Vec<((u64, u64), &str, bool, std::os::fd::OwnedFd)> = Vec::new();
+    for folder in SYSTEM_BIN {
+        let Ok(fd) = crate::fsx::open_in_root(root, folder, libc::O_PATH | libc::O_DIRECTORY)
+        else {
+            continue;
+        };
+        let Ok(metadata) = fd.try_clone().map(File::from).and_then(|f| f.metadata()) else {
+            continue;
+        };
+        let is_link = crate::fsx::open_in_root(root, folder, libc::O_PATH | libc::O_NOFOLLOW)
+            .ok()
+            .and_then(|fd| File::from(fd).metadata().ok())
+            .is_some_and(|m| m.file_type().is_symlink());
+        let key = (metadata.dev(), metadata.ino());
+        match folders.iter_mut().find(|(k, ..)| *k == key) {
+            Some(seen) => {
+                if seen.2 && !is_link {
+                    seen.1 = folder;
+                    seen.2 = false;
+                }
+            }
+            None => folders.push((key, folder, is_link, fd)),
+        }
+    }
+    let mut found = Vec::new();
+    for (package, command) in commands {
+        let Ok(name) = CString::new(command.as_bytes()) else {
+            continue;
+        };
+        for (_, folder, _, fd) in &folders {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let present = unsafe {
+                libc::fstatat(
+                    fd.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut stat,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == 0;
+            if present {
+                found.push(Hidden {
+                    package: package.clone(),
+                    command: command.clone(),
+                    hidden: format!("/{folder}/{command}"),
+                });
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The commands a system change exposes in the system profile of `root`
+/// (`files`: the root-relative paths it writes, per package) that hide a
+/// system command. Only on a root whose PATH has the system profile: one
+/// with the immutable-system marker `data/profile.sh` reads.
+pub fn hidden_in_system_profile<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<Hidden> {
+    if crate::fsx::open_in_root(root, "usr/lib/recab/immutable", libc::O_PATH).is_err() {
+        return Vec::new();
+    }
+    let bin = format!("{}/bin/", crate::system::PROFILE);
+    let commands: Vec<(String, String)> = files
+        .into_iter()
+        .filter_map(|(package, path)| {
+            let command = path.strip_prefix(&bin)?;
+            (!command.contains('/')).then(|| (package.to_owned(), command.to_owned()))
+        })
+        .collect();
+    hidden_commands(root, &commands)
 }
 
 fn profile_link_target(name: &str, file: &str) -> PathBuf {

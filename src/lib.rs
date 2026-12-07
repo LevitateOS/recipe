@@ -70,6 +70,7 @@ pub mod release;
 mod retained;
 /// Installed runtime defaults shared with OS packaging.
 pub mod runtime;
+pub mod schema;
 pub mod sources;
 /// The state of a program and the material Recipe keeps for it.
 pub mod state;

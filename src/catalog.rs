@@ -54,6 +54,29 @@ pub fn entry_of(declaration: &crate::needs::Declaration) -> serde_json::Value {
     })
 }
 
+/// What a program a recipe starts in Ginux can reach, in words, or None
+/// when `NEEDS.network` is empty. Ginux grants a connection by port, not by
+/// host (`docs/runtime-limits.md`), so `NEEDS.network = ["go.dev:443"]` lets
+/// the program reach any address on TCP port 443; `recipe info` and the
+/// install confirmation say so.
+pub fn network_note(network: &[String]) -> Option<String> {
+    let ports: std::collections::BTreeSet<u16> = network
+        .iter()
+        .filter_map(|endpoint| endpoint.rsplit_once(':')?.1.parse().ok())
+        .collect();
+    let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+    let (last, rest) = ports.split_last()?;
+    let named = if rest.is_empty() {
+        format!("port {last}")
+    } else {
+        format!("ports {} and {last}", rest.join(", "))
+    };
+    Some(format!(
+        "Programs this recipe starts can reach any address on TCP {named}, not only the hosts \
+         in NEEDS.network: Ginux grants network access by port."
+    ))
+}
+
 /// What `recipe` declares about its C library (`ABOUT.libc`,
 /// `ABOUT.libc_carried`); None when it declares none, meaning any.
 pub fn declared_libc(

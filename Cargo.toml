@@ -27,6 +27,14 @@ path = "src/bin/recipe-image.rs"
 name = "recipe-ginux-guard"
 path = "src/bin/recipe-ginux-guard.rs"
 
+[features]
+# Test-only hooks of the e2e suite (tests/e2e/system_journal.rs):
+# RECIPE_TEST_ABORT_AT=staging:N|committing:N ends the process after the Nth
+# step of a journalled system change, RECIPE_TEST_FREE_BYTES=N stands for the
+# free space. Never in a shipped binary; the e2e suite is built with
+# `cargo test --features test-hooks`.
+test-hooks = []
+
 [dependencies]
 # Pinned exactly: `internals` APIs are version-sensitive. Users: `//! extends:` merging
 # (AST `+=`, src/core/executor.rs), setup/hook evaluation via GlobalRuntimeState/Caches and

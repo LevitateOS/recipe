@@ -50,7 +50,7 @@ pub(crate) fn execute(command: &RuntimeCommands, cli: &Cli) -> Result<()> {
                 );
                 if image.system_bytes > 0 {
                     println!(
-                        "The {} bytes of images imported into Ginux's cache under {} stay: Ginux has no command that deletes an imported image.",
+                        "The {} bytes of images imported into Ginux's cache under {} stay: Ginux has no command that deletes an imported image. The prepared trees of images Recipe no longer allows are removed before the next run.",
                         image.system_bytes,
                         runtime::state_root().unwrap_or_else(|_| runtime::STATE_ROOT.into())
                     );

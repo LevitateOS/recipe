@@ -35,7 +35,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.99.0'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Load tracked runtime inputs
@@ -55,7 +55,7 @@ jobs:
               for name, value in pins.items():
                   output.write(f'{name}={value}\n')
           PYTHON
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ env.GINUX_REPOSITORY }}
           ref: ${{ env.GINUX_SOURCE_SHA }}
@@ -104,10 +104,12 @@ jobs:
             --input-root .artifacts/managed-ci/inputs \
             --output .artifacts/managed-ci/image
       - name: Lint all integration targets
-        run: cargo clippy --locked --lib --bins --test e2e --test library_backend --test image_producer -- -D warnings
+        run: cargo clippy --locked --features test-hooks --lib --bins --test e2e --test library_backend --test image_producer -- -D warnings
       - name: Build CLI, matching worker and all integration targets
         run: |
-          cargo test --locked --release --test e2e --test library_backend --test image_producer --no-run --message-format=json > .artifacts/managed-ci/build.json
+          # test-hooks: the system_journal cases stop a system change with it
+          # (tests/e2e.rs); the shipped binary is built without it.
+          cargo test --locked --release --features test-hooks --test e2e --test library_backend --test image_producer --no-run --message-format=json > .artifacts/managed-ci/build.json
       - name: Run complete standalone managed catalogs
         run: |
           sudo python3 scripts/managed-integration.py \
@@ -116,7 +118,7 @@ jobs:
             --ginux-source "$GINUX_SOURCE_SHA" \
             --image .artifacts/managed-ci/image/image.oci.tar --image-digest "$RECIPE_IMAGE_DIGEST" \
             --output .artifacts/managed-ci/results
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: managed-integration-receipts

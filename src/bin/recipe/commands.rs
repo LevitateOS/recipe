@@ -87,6 +87,9 @@ pub(crate) fn execute(mut cli: Cli) -> Result<()> {
         Commands::CheckLibraries => anyhow::bail!(
             "check-libraries reads a system root: recipe --system check-libraries (or --system --root DIR for a root that is not running)"
         ),
+        Commands::Recover { .. } => anyhow::bail!(
+            "recover finishes or undoes an interrupted system change: recipe --system recover (or --system --root DIR for a root that is not running)"
+        ),
         _ => {}
     }
     let changed = cli
@@ -120,6 +123,8 @@ fn run(cli: Cli) -> Result<()> {
     execution.progress_file = cli.progress_file.clone();
     execution.exact_identity = cli.exact_identity || levitate_recipe::identity::exact_from_env()?;
     execution.execution = cli.execution;
+    execution.work_max_bytes = cli.work_max_bytes;
+    execution.work_overcommit = cli.work_overcommit;
     execution.narrowing = levitate_recipe::needs::Narrowing {
         timeout_secs: cli.timeout_secs,
         memory_mib: cli.memory_mib,
@@ -320,6 +325,7 @@ fn run(cli: Cli) -> Result<()> {
                     &key,
                     result,
                     None,
+                    list_json || machine_events,
                 )
             };
             let mut result = engine.install_activating(
@@ -396,6 +402,7 @@ fn run(cli: Cli) -> Result<()> {
                     &key,
                     result,
                     Some(&installed.name),
+                    list_json || machine_events,
                 )
             };
             let mut result = engine.install_activating(&recipe_path, Some(&activate))?;
@@ -798,7 +805,10 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Runtime { .. } => unreachable!("handled before the engine is set up"),
-        Commands::ApplyRelease { .. } | Commands::RecordBase { .. } | Commands::CheckLibraries => {
+        Commands::ApplyRelease { .. }
+        | Commands::RecordBase { .. }
+        | Commands::CheckLibraries
+        | Commands::Recover { .. } => {
             unreachable!("system commands are handled by the system route")
         }
         Commands::Hash { file } => {
@@ -1082,6 +1092,7 @@ fn installed_json(
     for package in store.list()? {
         let on_disk = held_beside(&package.recipe, options).unwrap_or_default();
         let mut entry = serde_json::to_value(&package)?;
+        entry["hidden"] = hidden_json(&store.hidden(&package));
         entry["state"] = State::Installed.as_str().into();
         entry["keep"] = levitate_recipe::state::keep(options.state_dir, &package.name)?.into();
         entry["on_disk"] = serde_json::to_value(on_disk)?;
@@ -1096,6 +1107,15 @@ fn installed_json(
         "packages": packages,
         "profile": store.profile_path(),
     }))
+}
+
+/// The system commands a package's commands come before on PATH, for
+/// `installed --json` and `list --json`: `[{"command", "hidden"}]`.
+fn hidden_json(hidden: &[levitate_recipe::packages::Hidden]) -> serde_json::Value {
+    hidden
+        .iter()
+        .map(|found| serde_json::json!({"command": found.command, "hidden": found.hidden}))
+        .collect()
 }
 
 /// The destination a run of `recipe` with these options uses.
@@ -1204,8 +1224,9 @@ fn activate_package(
     key: &str,
     result: &mut serde_json::Value,
     updating: Option<&str>,
+    events: bool,
 ) -> Result<()> {
-    let activated = activate_published(store, recipe, search, key, result, updating);
+    let activated = activate_published(store, recipe, search, key, result, updating, events);
     if activated.is_err()
         && let Some(output) = result["outputs"]["package"].as_str()
         && let Some(publication) = Path::new(output).parent()
@@ -1232,6 +1253,7 @@ fn activate_published(
     key: &str,
     result: &mut serde_json::Value,
     updating: Option<&str>,
+    events: bool,
 ) -> Result<()> {
     let output = result
         .get("outputs")
@@ -1300,8 +1322,18 @@ fn activate_published(
         .into_owned()
         .into();
     let profile = store.profile_path();
+    // A command of the package that comes before a system one on PATH is
+    // told once, now (nothing is refused for it).
+    let hidden = store.hidden(&installed);
+    for found in &hidden {
+        if events {
+            eprintln!("{}", found.event());
+        } else {
+            eprintln!("{}", found.notice("recipe remove"));
+        }
+    }
     result["activation"] = serde_json::json!({"name": installed.name, "version": installed.version,
-        "profile": profile, "bin": profile.join("bin")});
+        "profile": profile, "bin": profile.join("bin"), "hidden": hidden});
     let bin = profile.join("bin");
     if !std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|p| p == bin))
     {
@@ -2110,6 +2142,11 @@ fn list_recipes(
         };
         recipe["state"] = state.as_str().into();
         recipe["installed_version"] = receipt.map(|package| package.version.clone()).into();
+        recipe["hidden"] = hidden_json(
+            &receipt
+                .map(|package| store.hidden(package))
+                .unwrap_or_default(),
+        );
         recipe["keep"] = recipe["name"]
             .as_str()
             .is_some_and(|name| keeping.contains(name))
@@ -2147,14 +2184,26 @@ fn list_recipes(
     }
     for recipe in &recipes {
         let source = recipe["source"].as_str().unwrap_or_default();
+        // The column of system commands an installed package hides on PATH.
+        let hides: Vec<String> = recipe["hidden"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|found| found["hidden"].as_str().map(str::to_owned))
+            .collect();
         println!(
-            "  {} {}{}",
+            "  {} {}{}{}",
             recipe["name"].as_str().unwrap_or("?").bold(),
             recipe["version"].as_str().unwrap_or("?").cyan(),
             if source == sources::LOCAL {
                 String::new()
             } else {
                 format!("  {}", source.dimmed())
+            },
+            if hides.is_empty() {
+                String::new()
+            } else {
+                format!("  hides {}", hides.join(", ")).yellow().to_string()
             }
         );
     }
@@ -2294,8 +2343,15 @@ fn show_info(recipe_path: &Path, search_path: Option<&Path>, json: bool) -> Resu
     use owo_colors::OwoColorize;
 
     let declaration = levitate_recipe::needs::declaration(recipe_path, search_path)?;
+    // Only a recipe that starts programs runs them in Ginux, where the
+    // network grant is by port.
+    let network_note = levitate_recipe::execution::eligibility(recipe_path, search_path)
+        .ok()
+        .filter(|eligibility| eligibility.blocker.is_some())
+        .and_then(|_| levitate_recipe::catalog::network_note(&declaration.needs.network));
     if json {
-        let entry = levitate_recipe::catalog::entry_of(&declaration);
+        let mut entry = levitate_recipe::catalog::entry_of(&declaration);
+        entry["network_note"] = serde_json::json!(network_note);
         writeln!(std::io::stdout(), "{}", serde_json::to_string(&entry)?)?;
         return Ok(());
     }
@@ -2482,6 +2538,9 @@ fn show_info(recipe_path: &Path, search_path: Option<&Path>, json: bool) -> Resu
             Some(blocker) => format!("in Ginux (it {blocker})"),
         };
         row("Runs:", &runs);
+    }
+    if let Some(note) = &network_note {
+        row("Network:", note);
     }
 
     Ok(())

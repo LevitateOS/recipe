@@ -119,7 +119,10 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock.
   Reports take neither by waiting and skip settling when one is busy. Writes
   into the other root are bracketed by `recab other-check` and `recab
-  other-written` (also after a failed write), both given the lock.
+  other-written` (also after a failed write), both given the lock. recab's
+  refusal by the write rule (exit 21, the running root is not the boot default
+  yet) stops a change with recab's text and exit 21; a report skips settling,
+  prints that the running root is not the boot default yet, and still reports.
 - Without `recab.immutable` the system has one root and no recab: `--system`
   means root's own package root and Recipe does not look for an other root.
 - `recipe --system check-libraries [--json]` reads, for every installed package
@@ -139,6 +142,39 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   at boot and writes `/var/lib/recupdate/after-update.json`. `installed` (plain
   and A/B) never runs the check: it shows that file's findings when they are
   for the installed serial (`broken_libraries` in JSON, `null` otherwise).
+
+## Record schemas
+
+- Every record Recipe keeps with a schema number is read through
+  `src/schema.rs`: the system receipt (`usr/lib/recipe/system.json`, schema 2
+  since 1.0), the user store receipt (schema 1; this release also reads 2),
+  the A/B record (`other-root.json`, schema 1), the apply-release record
+  (`apply-release.json`, schema 1) and the change journal
+  (`usr/lib/recipe/change.json`, schema 1).
+- An older record, down to the schema of the oldest supported release, is
+  migrated on read by pure JSON steps from N to N+1, then read strictly
+  (unknown fields are refused). A record older than that gives the reinstall
+  message. A record newer than this Recipe reads is refused with the facts and
+  the way forward (on A/B: boot the root that wrote it, or `recab copy`;
+  elsewhere: `recupdate apply`), never with the reinstall message.
+- A read never rewrites a record. A record is written back only when a change
+  writes it anyway, in the schema it was found in, or in the current schema
+  when it was migrated from an older one.
+- **Schema-bump rule.** A commit that bumps a record's schema adds, in the same
+  commit, the migration, a fixture of the old schema (real records, such as
+  `tests/fixtures/receipts/levitate-1.0.json` and `acorn-1.0.json` from the
+  published 1.0 images) and an e2e case that reads it
+  (`tests/e2e/receipt_migration.rs`, `packages_links.rs`).
+- **Two-release rule.** A bump from N to N+1 ships in two releases. Release K
+  carries the full N+1 model: it reads N and N+1 and writes every record back
+  in the schema it found (N stays N, N+1 stays N+1), so it needs no
+  down-conversion and refuses nothing. Release K+1 writes N+1 for every record
+  it changes. The rule holds for the system receipt and for every record under
+  `/var` or `$HOME`: recab shares `/var` and `/home` between the two roots, so
+  after a fallback boot the older root's Recipe reads what the newer one wrote.
+  A person who skips release K and falls back from K+1 to 1.0 meets 1.0's own
+  message; the release notes of K+1 say so and give `recab copy` as the way
+  forward.
 
 ## Acquisition
 
