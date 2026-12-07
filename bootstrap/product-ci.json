@@ -3,7 +3,7 @@
   "ginux_repository": "LevitateOS/ginux",
   "ginux_revision": "2dfc377b14cce4f48ad6834113152e6b5ed6f2f8",
   "image_manifest": "ginux-acquisition-image.json",
-  "image_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "image_digest": "39aa16d2ae8ec236362c7ecd40f4fe51072747ccd4c2369a9c4f6c032ff68310",
   "rocky_signing_key": {
     "url": "https://download.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-10",
     "sha256": "be8c4f070b696e64d8ce40e59a95a57e8b5c776f0015c2fd64e14b896622bdb4",
