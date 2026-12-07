@@ -141,7 +141,7 @@ pub fn prepare_invocation(
     let invocation_id = invocation_id(&discovered.recipe_stem)?;
     let env = allowlisted_env(&invocation_id)?;
 
-    let network = network::NetworkPolicy::resolve(options)?;
+    let network = network::NetworkPolicy::resolve(options, ginux.is_some())?;
     let ginux = ginux
         .map(|ginux| -> Result<_> {
             let config = InstanceConfig::for_invocation(

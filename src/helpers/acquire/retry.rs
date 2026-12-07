@@ -4,7 +4,16 @@
 //! fetch, which calls them) and the metadata fetches run their attempt through
 //! [`retrying`]. A failure that is transient by nature is tried again after a
 //! short, growing pause; an answer (a 404, a wrong checksum, a refused host, a
-//! size limit, an interruption) ends the run at once.
+//! size limit, an interruption) ends the attempt at once.
+//!
+//! A pinned download (`download`, `download_exact`) then asks why it failed
+//! ([`retrying_download`]): a failure that means the file is no longer where
+//! the pin says ([`Failure::Moved`]: an HTTP error answer, a connection, TLS
+//! or name failure after the retries, a declared host that did not resolve,
+//! a redirect to a host the recipe did not declare, bytes that do not match
+//! the pin) falls over to the mirrors (`crate::mirrors`); anything else (an
+//! interruption, a local write error, the run's byte cap, a URL whose own
+//! host the recipe did not declare) ends the run.
 //!
 //! Transient: a name lookup that failed, a connection refused, reset or timed
 //! out, a TLS handshake or a body cut off, HTTP 408, 425, 429, 500, 502, 503
@@ -29,6 +38,17 @@ pub(super) enum Fail {
     /// Worth another attempt; the message is the reason.
     Transient(String),
     /// An answer: the run fails now with this error.
+    Fatal(Box<EvalAltResult>),
+    /// An answer that means the file is not where the URL says (gone,
+    /// moved or replaced); the reason, as one line.
+    Moved(String),
+}
+
+/// Why a pinned download failed, after the retries.
+pub(super) enum Failure {
+    /// The file is not where the URL says: a mirror may still have it.
+    Moved(String),
+    /// Anything else: the run fails with this error.
     Fatal(Box<EvalAltResult>),
 }
 
@@ -56,6 +76,16 @@ pub(super) fn call_failure(prefix: &str, error: ureq::Error) -> Fail {
     if source_io(&error).is_some_and(super::net::is_limit) {
         return Fail::Fatal(super::net::limit_reached(&message).into());
     }
+    // The resolver's refusals: a redirect to an undeclared host or a
+    // declared host that did not resolve means the file moved; a URL whose
+    // own host is undeclared is the recipe's error.
+    if let Some(moved) = source_io(&error).and_then(super::net::refusal) {
+        return if moved {
+            Fail::Moved(message)
+        } else {
+            Fail::Fatal(message.into())
+        };
+    }
     let transient = match &error {
         ureq::Error::Status(code, _) => matches!(code, 408 | 425 | 429 | 500 | 502 | 503 | 504),
         ureq::Error::Transport(transport) => match transport.kind() {
@@ -72,10 +102,36 @@ pub(super) fn call_failure(prefix: &str, error: ureq::Error) -> Fail {
         },
     };
     if transient {
-        Fail::Transient(message)
-    } else {
-        Fail::Fatal(message.into())
+        return Fail::Transient(message);
     }
+    match &error {
+        // Any other HTTP error answer: the file is not served there.
+        ureq::Error::Status(code, response) => Fail::Moved(format!(
+            "{message} ({} answered {code} {})",
+            describe_host(response.get_url()),
+            response.status_text()
+        )),
+        // A malformed URL is the recipe's error.
+        ureq::Error::Transport(transport)
+            if matches!(
+                transport.kind(),
+                ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme
+            ) =>
+        {
+            Fail::Fatal(message.into())
+        }
+        // A TLS failure, a refused plain-http redirect, too many redirects:
+        // the upstream no longer serves the file as pinned.
+        ureq::Error::Transport(_) => Fail::Moved(message),
+    }
+}
+
+/// The host of a URL, for a reason line.
+fn describe_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "the server".to_owned())
 }
 
 /// Classify a failed read of a response body; the byte limit, a full disk
@@ -131,17 +187,32 @@ fn source_io(error: &ureq::Error) -> Option<&std::io::Error> {
 /// path only).
 pub(super) fn retrying<T>(
     url: &str,
-    mut attempt: impl FnMut() -> Result<T, Fail>,
+    attempt: impl FnMut() -> Result<T, Fail>,
 ) -> Result<T, Box<EvalAltResult>> {
+    retrying_download(url, attempt).map_err(|failure| match failure {
+        Failure::Moved(reason) => reason.into(),
+        Failure::Fatal(error) => error,
+    })
+}
+
+/// [`retrying`], telling a failure that means the file moved (after the
+/// retries of a transient one) from one that ends the run.
+pub(super) fn retrying_download<T>(
+    url: &str,
+    mut attempt: impl FnMut() -> Result<T, Fail>,
+) -> Result<T, Failure> {
     let target = describe(url);
     let mut number = 1;
     loop {
-        interrupted()?;
+        interrupted().map_err(Failure::Fatal)?;
         match attempt() {
             Ok(value) => return Ok(value),
-            Err(Fail::Fatal(error)) => return Err(error),
+            Err(Fail::Fatal(error)) => return Err(Failure::Fatal(error)),
+            Err(Fail::Moved(reason)) => return Err(Failure::Moved(reason)),
             Err(Fail::Transient(reason)) if number == ATTEMPTS => {
-                return Err(format!("{reason} (gave up after {ATTEMPTS} attempts)").into());
+                return Err(Failure::Moved(format!(
+                    "{reason} (gave up after {ATTEMPTS} attempts)"
+                )));
             }
             Err(Fail::Transient(reason)) => {
                 let pause = PAUSES[number - 1];
@@ -149,7 +220,7 @@ pub(super) fn retrying<T>(
                 output::warning(&format!(
                     "{target}: {reason}; attempt {number} of {ATTEMPTS} in {pause} s"
                 ));
-                pause_for(Duration::from_secs(pause))?;
+                pause_for(Duration::from_secs(pause)).map_err(Failure::Fatal)?;
             }
         }
     }

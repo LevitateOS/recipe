@@ -103,14 +103,59 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   system-scope command Recipe finds the changes neither root holds and writes
   exactly that system part again, never the whole install and never "for me"
   software. Until it has, that part is reported as not done.
+- On that route, with `shared` in `/run/recab/settings`, owners resolve to the
+  ids of the running `/etc`, and every account a change adds is written to the
+  running `/etc` (at apply time, under `/etc/.pwd.lock` and then all four
+  `FILE+` files created exclusively in the order group, gshadow, passwd,
+  shadow, which BusyBox honours instead of `.pwd.lock`; a `FILE+` that stays
+  for 3 seconds is refused with the ones made removed; the ids are checked
+  again after both locks) and
+  to the other root's own account files, with the same name and an id free in
+  both. Otherwise only the other root's own files get it, and Recipe says so.
+  Known risk: BusyBox reads the old file before it takes `FILE+`, so a BusyBox
+  `passwd` that read it just before Recipe's rename writes back its copy
+  without Recipe's new line; the next system change adds the account again.
+- Lock order on that route: `/run/lock/recab.lock` (inherited through
+  `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock.
+  Reports take neither by waiting and skip settling when one is busy. Writes
+  into the other root are bracketed by `recab other-check` and `recab
+  other-written` (also after a failed write), both given the lock.
 - Without `recab.immutable` the system has one root and no recab: `--system`
   means root's own package root and Recipe does not look for an other root.
+- `recipe --system check-libraries [--json]` reads, for every installed package
+  but `base`, `system-effects` and `previous-kernel`, each 64-bit ELF file it
+  installed and lists the `DT_NEEDED` names that resolve nowhere in the root
+  (the file's `RUNPATH`/`RPATH` with `$ORIGIN`, the file's own folder, the
+  package's folders that hold a file of that name, `etc/ld.so.conf` and its
+  includes, `etc/ld-musl-<arch>.path`, then `lib64`, `usr/lib64`, `lib`,
+  `usr/lib`, `usr/local/lib`; every path followed inside the root). Of each
+  file it reads only the ELF header, program headers, dynamic section and
+  string table, runs nothing, takes no lock and exits 0 whatever it finds.
+  `--json` prints `{"schema_version": 1, "broken": [{"package", "file",
+  "missing", "way_forward"}]}`; the way forward is `recipe --system remove NAME
+  && recipe --system install NAME`, or for a release group (its recipe is in
+  the base's release recipes) "the next release fixes this; reinstalling the
+  same pins changes nothing". `recupdate after-update` runs it once per release
+  at boot and writes `/var/lib/recupdate/after-update.json`. `installed` (plain
+  and A/B) never runs the check: it shows that file's findings when they are
+  for the installed serial (`broken_libraries` in JSON, `null` otherwise).
 
 ## Acquisition
 
 - Payload downloads require recipe-owned full SHA256 pins and checked staging
   before replacement. Resume validates range/response identity. Failed/truncated
   or wrong-digest responses preserve valid previous destinations.
+- A pinned download is taken from the offline cache, then the pinned URL, then
+  the mirrors (`RECIPE_MIRRORS`, at most 2; by default the LevitateOS mirror,
+  `<base>/sha256-<hh>/<hex>`), in that order. A mirror is tried only after a
+  failure that means the file moved; its bytes are checked against the pin, so
+  a mirror adds no trust. Mirror endpoints are Recipe's own, outside
+  `NEEDS.network` and its 8 endpoints, used only by a recipe with a network
+  need, and part of no saved-state identity. In a host run the worker's
+  network rule lets only the mirror download path reach them. A Ginux run's
+  shared network admits any address on a granted port, so a Ginux run uses a
+  mirror only when every port it needs is one `NEEDS.network` already
+  declares; the mirror never opens a port for recipe code.
 - Git acquisition uses an exact destination and full 40/64-hex commit, validating
   the origin and resulting tree. Imported local repositories remain explicit.
 - Network access is off unless NEEDS declares bounded outbound TCP endpoints;

@@ -128,7 +128,7 @@ pub(super) fn target_root(dir: Option<PathBuf>) -> impl Fn() -> Option<PathBuf> 
 /// Which root is booted and where the other one is mounted.
 pub(super) fn roots() -> Result<Roots> {
     let bin = std::env::var_os("RECIPE_RECAB_BIN").unwrap_or_else(|| "recab".into());
-    let out = Command::new(&bin)
+    let out = super::recab_lock::recab()
         .args(["status", "--json"])
         .output()
         .with_context(|| {
@@ -466,16 +466,49 @@ pub(super) fn tell(plan: &system::Plan, created: &[(String, system::Account)]) {
             );
         }
     }
+    // In shared mode the accounts are this computer's (the running /etc),
+    // and the root's own account files get them too.
+    let shared = plan.running_accounts.as_ref();
     for (package, account) in created {
+        let place = match shared {
+            None => String::new(),
+            Some(r)
+                if r.both
+                    .contains(&format!("{}:{}", account.kind, account.name)) =>
+            {
+                format!(
+                    " in this computer's settings and in root {}'s own account files",
+                    r.root_name
+                )
+            }
+            Some(r) => format!(
+                " in this computer's settings (root {}'s own account files have it already)",
+                r.root_name
+            ),
+        };
         match &account.group {
             Some(group) => eprintln!(
-                "Added user {} to group {group} ({}) for {package}.",
+                "Added user {} to group {group} ({}) for {package}{place}.",
                 account.name, account.id
             ),
             None => eprintln!(
-                "Created {} {} ({}) for {package}.",
+                "Created {} {} ({}) for {package}{place}.",
                 account.kind, account.name, account.id
             ),
+        }
+    }
+    if let Some(r) = shared {
+        for account in &r.own_only {
+            match &account.group {
+                Some(group) => eprintln!(
+                    "Added user {} to group {group} in root {}'s own account files, as in this computer's settings.",
+                    account.name, r.root_name
+                ),
+                None => eprintln!(
+                    "Added {} {} ({}), which this computer's settings have, to root {}'s own account files.",
+                    account.kind, account.name, account.id, r.root_name
+                ),
+            }
         }
     }
 }
@@ -622,6 +655,7 @@ fn write_produced(
     let mut plan = timed("accounts, observe, reconcile", || {
         system::plan(root, old, &mut payloads, None)
     })?;
+    super::recab_lock::before_write()?;
     timed("apply", || system::apply(root, &payloads, &plan))?;
     let seeded = timed("seeds", || system::seed(state_root, &payloads))?;
     if !seeded.is_empty() {
@@ -678,6 +712,7 @@ fn remove_from(root: &Path, name: &str, old: Receipt) -> Result<Written> {
     );
     let mut plan = system::plan(root, &old, &mut [], Some(&name))?;
     let had_session = has_session(root);
+    super::recab_lock::before_write()?;
     system::apply(root, &[], &plan)?;
     tell(&plan, &[]);
     if had_session && !has_session(root) {
@@ -928,7 +963,14 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
             Commands::List => return Ok(false),
             Commands::ApplyRelease { folder } => {
                 let folder = folder.clone();
+                // Into the other root of an A/B system: recab's lock first,
+                // then the change lock, and the marks around the writes.
+                let ab = cli.root.is_none() && immutable();
+                if ab {
+                    super::recab_lock::recab_lock(true)?;
+                }
                 let _change = change_lock(cli, true)?;
+                let _marks = ab.then(super::recab_lock::WriteMarks::new);
                 super::release_route::apply_release(cli, &folder)?;
                 return Ok(true);
             }
@@ -936,6 +978,30 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
                 let release = release.clone();
                 let _change = change_lock(cli, true)?;
                 super::release_route::record_base(cli, &release)?;
+                return Ok(true);
+            }
+            Commands::CheckLibraries => {
+                // Reads only: no lock, no recab. The root the programs run in: --root, else the
+                // running root.
+                let root = cli.root.clone().unwrap_or_else(|| {
+                    std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from)
+                });
+                let receipt = system::read_receipt(&root)?;
+                let report = levitate_recipe::libraries::check(&root, &receipt);
+                let text = if report.broken.is_empty() {
+                    format!(
+                        "Every installed program in {} finds the libraries it needs.",
+                        root.display()
+                    )
+                } else {
+                    report
+                        .broken
+                        .iter()
+                        .map(|b| b.message())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                finish(cli, serde_json::to_value(&report)?, text)?;
                 return Ok(true);
             }
             Commands::Install {
@@ -980,11 +1046,15 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
         command.context("--system supports install, update, remove, installed and state")?;
     // A change waits for the one running; a report (installed, state) never
     // waits: it takes the lock only to settle the other root below, and
-    // skips that while a change runs.
+    // skips that while a change runs. On the A/B route recab's lock comes
+    // first, always (`recab_lock`): a change waits for a copy or update.
     let reporting = matches!(cli.command, Commands::Installed | Commands::State { .. });
     let _change = if reporting {
         None
     } else {
+        if ab && cli.root.is_none() {
+            super::recab_lock::recab_lock(true)?;
+        }
         change_lock(cli, true)?
     };
     if let Some(dir) = cli.root.clone() {
@@ -1001,20 +1071,32 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
         return Ok(true);
     }
     let roots = roots()?;
-    // Settling writes the other root and the record: only under the lock,
-    // and a report skips it while a change holds the lock. A caller that
-    // cannot open the lock (it lies beside its own record, under its own
-    // package root) settles as it always did: its record is that caller's,
-    // and without one there is nothing to settle.
+    // Settling writes the other root and the record: only under the locks,
+    // and a report skips it while recab (copy or update) or a change holds
+    // one; recab's lock is tried first. A caller that cannot open a lock (it
+    // lies beside its own record, under its own package root; recab's under
+    // /run/lock) settles as it always did: its record is that caller's, and
+    // without one there is nothing to settle.
     let (_report_lock, busy) = if reporting {
-        match change_lock(cli, false) {
-            Ok(Some(lock)) => (Some(lock), false),
-            Ok(None) => (None, true),
-            Err(_) => (None, false),
+        if !super::recab_lock::recab_lock(false).unwrap_or(true) {
+            (None, true)
+        } else {
+            match change_lock(cli, false) {
+                Ok(Some(lock)) => (Some(lock), false),
+                Ok(None) => {
+                    super::recab_lock::release();
+                    (None, true)
+                }
+                Err(_) => (None, false),
+            }
         }
     } else {
         (None, false)
     };
+    // Accounts go into this computer's settings and the other root's own
+    // files; recab hears of the writes into the other root.
+    system::share_accounts(&roots.booted, &roots.other_name);
+    let _marks = super::recab_lock::WriteMarks::new();
     let failed = if busy {
         eprintln!(
             "A system change is running; this reports the roots as they are now, without first writing again what a copy wiped from the other root."
@@ -1340,9 +1422,15 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
             if text.ends_with('\n') {
                 text.pop();
             }
+            // The library check's findings for the installed release, as `recupdate
+            // after-update` recorded them (only `check-libraries` runs the check).
+            let broken = levitate_recipe::libraries::recorded(&root);
+            for entry in broken.iter().flatten() {
+                text.push_str(&format!("\n{}", entry.message()));
+            }
             return finish(
                 cli,
-                serde_json::json!({"root": root, "packages": summary(&receipt, &root)}),
+                serde_json::json!({"root": root, "packages": summary(&receipt, &root), "broken_libraries": broken}),
                 text,
             );
         }
@@ -1659,6 +1747,7 @@ fn apply_effects(
     payloads[0].package.name = EFFECTS_PACKAGE.into();
     payloads[0].package.dependencies.clear();
     let plan = system::plan(root, held, &mut payloads, None)?;
+    super::recab_lock::before_write()?;
     system::apply(root, &payloads, &plan)?;
     let files = plan
         .receipt
@@ -1690,10 +1779,16 @@ fn report(cli: &Cli, roots: &Roots, booted: &Receipt, failed: &[(String, String)
             "\nNot done yet: {package} was in the other root and is gone; writing it again failed: {why}\n"
         ));
     }
+    // The running root's library check for its release, as `recupdate after-update` recorded
+    // it (only `check-libraries` runs the check).
+    let broken = levitate_recipe::libraries::recorded(&roots.booted);
+    for entry in broken.iter().flatten() {
+        text.push_str(&format!("\n{}", entry.message()));
+    }
     finish(
         cli,
         serde_json::json!({
-            "booted": {"root": roots.booted_name, "packages": summary(booted, &roots.booted)},
+            "booted": {"root": roots.booted_name, "packages": summary(booted, &roots.booted), "broken_libraries": broken},
             "other": {"root": roots.other_name, "mount": roots.other, "packages": summary(&other, &roots.other)},
             "not_done": pending_json(failed),
         }),

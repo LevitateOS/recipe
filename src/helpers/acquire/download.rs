@@ -22,7 +22,7 @@ use super::super::confine;
 use super::super::internal::fs_utils;
 use super::super::internal::hash::{self, HashAlgorithm};
 use super::super::internal::progress::Spinner;
-use super::retry::{Fail, call_failure, read_failure, retrying};
+use super::retry::{Fail, Failure, call_failure, read_failure, retrying, retrying_download};
 
 /// Acquire a complete payload at an explicit path, checking SHA256 before
 /// atomically replacing any existing file. Resume preserves the old prefix on
@@ -50,13 +50,138 @@ pub fn download(
     if from_cache(path, sha256)? {
         return Ok(dest.to_owned());
     }
-    retrying(url, || {
+    let upstream = retrying_download(url, || {
         if resume {
             resume_impl(url, dest, sha256)
         } else {
             download_impl(url, dest, sha256)
         }
-    })
+    });
+    from_mirrors(url, dest, sha256, None, upstream)
+}
+
+/// After the pinned URL failed: when the failure means the file moved
+/// (`super::retry::Failure::Moved`), try each mirror (`crate::mirrors`) in
+/// order, with the same staged write, SHA-256 check and retries. Bytes a
+/// mirror serves that do not match are discarded and the next mirror is
+/// tried. When every source fails, the error lists each attempt and the way
+/// forward.
+fn from_mirrors(
+    url: &str,
+    dest: &str,
+    sha256: &str,
+    size: Option<i64>,
+    upstream: Result<String, Failure>,
+) -> Result<String, Box<EvalAltResult>> {
+    let upstream_reason = match upstream {
+        Ok(value) => return Ok(value),
+        Err(Failure::Fatal(error)) => return Err(error),
+        Err(Failure::Moved(reason)) => reason,
+    };
+    let mut tried = vec![(url.to_owned(), upstream_reason.clone())];
+    for base in crate::mirrors::worker() {
+        let address = crate::mirrors::object_url(base, sha256);
+        let attempt = retrying_download(&address, || mirror_impl(&address, dest, sha256, size));
+        match attempt {
+            Ok(_) => {
+                let named = if crate::mirrors::DEFAULT.contains(&base.as_str()) {
+                    "the LevitateOS mirror"
+                } else {
+                    "the mirror"
+                };
+                output::detail(&format!(
+                    "{} from {named} {} ({upstream_reason})",
+                    Path::new(dest)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                    crate::mirrors::host_of(base),
+                ));
+                return Ok(dest.to_owned());
+            }
+            Err(Failure::Fatal(error)) => return Err(error),
+            Err(Failure::Moved(reason)) => tried.push((address, reason)),
+        }
+    }
+    Err(all_failed(dest, sha256, &tried).into())
+}
+
+/// The error of a pinned download no source could serve: what was tried,
+/// what happened, and the way forward.
+fn all_failed(dest: &str, sha256: &str, tried: &[(String, String)]) -> String {
+    let hex = sha256.to_ascii_lowercase();
+    let name = Path::new(dest)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut text = format!("downloading the pinned file {name} failed.\n");
+    for (index, (address, reason)) in tried.iter().enumerate() {
+        let label = if index == 0 { "Tried: " } else { "       " };
+        text.push_str(&format!("{label}{address} -> {reason}\n"));
+    }
+    let mirrors = if tried.len() > 1 {
+        "and no mirror holds it"
+    } else if crate::mirrors::worker().is_empty() {
+        "and this run had no mirror to try (RECIPE_MIRRORS is empty, or the mirror's name did \
+         not resolve)"
+    } else {
+        "and no mirror holds it"
+    };
+    // A declared host that did not resolve when the run started was never
+    // asked: its upstream could not be reached, which says nothing about
+    // whether it still serves the file.
+    let upstream = if tried
+        .first()
+        .is_some_and(|(_, reason)| reason.contains(super::net::UNRESOLVED))
+    {
+        "was not fetched: the upstream host could not be reached"
+    } else {
+        "is no longer served by its upstream as pinned"
+    };
+    text.push_str(&format!(
+        "The file with SHA-256 {hex} {upstream}, {mirrors}. \
+         The way forward: `recipe refresh` and try again (a newer recipe may pin a current \
+         build); on a system release, the next release re-pins its groups; or put the file in a \
+         folder as sha256/{hex} and run with RECIPE_CACHE_DIR=<folder>. Report it at \
+         https://github.com/LevitateOS/LevitateOS/issues with this text."
+    ));
+    text
+}
+
+/// One attempt at a mirror: a complete download, through the mirror
+/// endpoints only (a redirect may reach only the mirrors' hosts).
+fn mirror_impl(address: &str, dest: &str, sha256: &str, size: Option<i64>) -> Result<u64, Fail> {
+    let builder = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .https_only(address.starts_with("https://"))
+        .redirects(5)
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(300))
+        .timeout_write(Duration::from_secs(300))
+        .timeout(Duration::from_secs(300));
+    let Some(builder) = super::net::mirror_agent(builder) else {
+        return Err(Fail::Moved(
+            "no network rule is installed for the mirror".into(),
+        ));
+    };
+    let response = super::net::call(
+        builder
+            .build()
+            .get(address)
+            .set("Accept-Encoding", "identity"),
+        None,
+    )
+    .map_err(|e| call_failure("mirror download failed", e))?;
+    let path = Path::new(dest);
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    match size {
+        Some(size) => {
+            exact_response(response, dest, sha256, size)?;
+            Ok(size as u64)
+        }
+        None => save_response(response, path, &filename, sha256),
+    }
 }
 
 /// Note the digest of a download just published, so a recipe's check of it
@@ -231,11 +356,10 @@ fn save_response(
     sha256: &str,
 ) -> Result<u64, Fail> {
     if response.status() != 200 {
-        return Err(format!(
+        return Err(Fail::Moved(format!(
             "expected complete HTTP response (200), received {}",
             response.status()
-        )
-        .into());
+        )));
     }
     identity_encoding(&response)?;
     let total = content_length(&response)?;
@@ -294,7 +418,7 @@ fn save_response_with_prefix(
                 .checked_add(bytes_read as u64)
                 .ok_or("download length overflow")?;
             if expected_total.is_some_and(|total| total_bytes > total) {
-                return Err("download exceeds declared length".into());
+                return Err(Fail::Moved("download exceeds declared length".into()));
             }
             file.file()
                 .write_all(&buffer[..bytes_read])
@@ -311,7 +435,9 @@ fn save_response_with_prefix(
                 "download ended before the declared length".into(),
             ));
         }
-        hash::verify_file_hash(file.path(), sha256, HashAlgorithm::Sha256)?;
+        // Bytes that do not match the pin: the server replaced the file.
+        hash::verify_file_hash(file.path(), sha256, HashAlgorithm::Sha256)
+            .map_err(|error| Fail::Moved(error.to_string()))?;
         file.file()
             .sync_all()
             .map_err(|e| format!("cannot flush download: {}", e))?;
@@ -401,7 +527,7 @@ pub fn download_exact(
     if from_cache(Path::new(dest), sha256)? {
         return Ok(dest.to_owned());
     }
-    retrying(url, || {
+    let upstream = retrying_download(url, || {
         exact_response(
             request(url)?
                 .call()
@@ -410,8 +536,13 @@ pub fn download_exact(
             sha256,
             size,
         )
-    })
+    });
+    from_mirrors(url, dest, sha256, Some(size), upstream)
 }
+/// The project's own prebuilt artifacts (`LevitateOS/prebuilt`, the
+/// builder's `prebuilt-fetch.rhai`), restricted to granted URL prefixes on
+/// purpose. It gets no mirror (`crate::mirrors`): these artifacts are not
+/// pinned inputs and the mirror does not hold them.
 pub fn download_exact_scoped(
     url: &str,
     dest: &str,
@@ -441,11 +572,16 @@ fn exact_response(
     }
     super::verify::validate_sha256(sha256)?;
     if response.status() != 200 {
-        return Err("complete download requires HTTP 200".into());
+        return Err(Fail::Moved(format!(
+            "complete download requires HTTP 200, received {}",
+            response.status()
+        )));
     }
     identity_encoding(&response)?;
     if content_length(&response)?.is_some_and(|n| n != size as u64) {
-        return Err("download Content-Length differs from signed size".into());
+        return Err(Fail::Moved(
+            "download Content-Length differs from signed size".into(),
+        ));
     }
     let path = Path::new(dest);
     save_response_with_prefix(

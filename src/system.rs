@@ -669,6 +669,10 @@ pub struct Plan {
     /// The root's new account files, when the change creates accounts.
     #[serde(default)]
     pub accounts: Option<accounts::Files>,
+    /// In shared mode ([`share_accounts`]): the accounts written into this
+    /// computer's account files (the running `/etc`) at apply time.
+    #[serde(default)]
+    pub running_accounts: Option<RunningAccounts>,
     /// `NAME.recipe-new` files an earlier update wrote that this change no
     /// longer needs, with the digest they were written with: removed when
     /// still unchanged.
@@ -909,6 +913,7 @@ pub fn reconcile(
         beside,
         dirs: dirs.into_iter().collect(),
         accounts: None,
+        running_accounts: None,
         stale_new,
         untouched,
     })
@@ -934,13 +939,601 @@ pub(crate) fn account_files(root: &Path) -> Result<accounts::Files> {
 
 const ACCOUNT_FILES: [&str; 4] = ["etc/passwd", "etc/group", "etc/shadow", "etc/gshadow"];
 
+/// Where a change's accounts go when it writes into the other root of a
+/// running A/B system. Set once per run by [`share_accounts`]; anything else
+/// (`--root DIR`, a one-root system) keeps [`AccountsMode::Own`].
+#[derive(Clone)]
+enum AccountsMode {
+    /// The root's own account files only.
+    Own,
+    /// This computer's account files (the running `/etc`, the settings the
+    /// roots share) and the root's own, with the same names and ids.
+    Shared { running: PathBuf, root_name: String },
+    /// An A/B system whose `/etc` is not shared at this boot (`temporary`,
+    /// `locked`, or not recorded): the root's own account files only, said
+    /// once when an account is added.
+    OwnAtThisBoot { word: String, root_name: String },
+}
+
+static ACCOUNTS_MODE: std::sync::Mutex<AccountsMode> = std::sync::Mutex::new(AccountsMode::Own);
+static OWN_ROOT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn accounts_mode() -> AccountsMode {
+    ACCOUNTS_MODE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Called once by a run that writes into root `root_name`, the other root of
+/// the running A/B system whose root is `running`. When the first line of
+/// `running`'s `/run/recab/settings` is `shared`, the computer's account
+/// files are the running `/etc` (an overlay over the booted root, writable):
+/// owners in the other root get the ids their names have there, and an
+/// account the change needs goes into both those files and the other root's
+/// own, with the same name and id. Otherwise the root's own files are used,
+/// as for any root.
+pub fn share_accounts(running: &Path, root_name: &str) {
+    let settings = fs::read_to_string(running.join("run/recab/settings")).unwrap_or_default();
+    let word = settings
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let mode = if word == "shared" {
+        AccountsMode::Shared {
+            running: running.to_path_buf(),
+            root_name: root_name.to_owned(),
+        }
+    } else {
+        AccountsMode::OwnAtThisBoot {
+            word: if word.is_empty() {
+                "not set up".into()
+            } else {
+                word
+            },
+            root_name: root_name.to_owned(),
+        }
+    };
+    *ACCOUNTS_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+/// The running root whose `/etc` holds this computer's account files, in
+/// shared mode ([`share_accounts`]).
+pub fn shared_accounts_root() -> Option<PathBuf> {
+    match accounts_mode() {
+        AccountsMode::Shared { running, .. } => Some(running),
+        _ => None,
+    }
+}
+
+/// What resolving a change's owners decided about accounts.
+#[derive(Default)]
+pub struct Resolved {
+    /// The root's own new account files, when they change.
+    pub files: Option<accounts::Files>,
+    /// In shared mode, what goes into this computer's account files.
+    pub running: Option<RunningAccounts>,
+}
+
+/// The accounts a change adds to this computer's account files (the running
+/// `/etc`) in shared mode, written at apply time ([`apply`]).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RunningAccounts {
+    /// The running root.
+    pub root: PathBuf,
+    /// The other root's name, for messages.
+    pub root_name: String,
+    /// sysusers.d lines with explicit ids: applied to the files as they are
+    /// at apply time, so the ids are the ones the plan gave the owners.
+    pub lines: Vec<String>,
+    /// `kind:name` of the accounts created here that also went into the
+    /// root's own account files.
+    pub both: BTreeSet<String>,
+    /// Accounts this computer's settings had that were added to the root's
+    /// own account files, with the id they have there.
+    pub own_only: Vec<Account>,
+}
+
+/// One word of a sysusers.d line, quoted when it must be.
+fn sysusers_word(value: &str) -> String {
+    if value.is_empty() {
+        "''".into()
+    } else if !value.contains([' ', '\t', '\'', '"']) {
+        value.into()
+    } else if !value.contains('\'') {
+        format!("'{value}'")
+    } else {
+        format!("\"{}\"", value.replace('"', ""))
+    }
+}
+
+/// The fields of `name`'s line in a passwd, group or shadow file.
+fn account_line<'a>(text: &'a str, name: &str) -> Option<Vec<&'a str>> {
+    text.lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f.first() == Some(&name))
+}
+
+/// A sysusers.d line that makes `kind` (`user` or `group`) `name` as `files`
+/// has it, with id `id` (`None`: the id `files` gives it).
+fn line_from(files: &accounts::Files, kind: &str, name: &str, id: Option<&str>) -> Option<String> {
+    if kind == "group" {
+        let f = account_line(&files.group, name)?;
+        return Some(format!("g {name} {}", id.unwrap_or(f.get(2)?)));
+    }
+    let f = account_line(&files.passwd, name)?;
+    if f.len() < 7 {
+        return None;
+    }
+    let id = match id {
+        Some(id) => id.to_owned(),
+        None => {
+            let group = f[3]
+                .parse::<u32>()
+                .ok()
+                .and_then(|gid| {
+                    accounts::ids(&files.group)
+                        .into_iter()
+                        .find(|(_, g)| *g == gid)
+                        .map(|(n, _)| n)
+                })
+                .unwrap_or_else(|| f[3].to_owned());
+            format!("{}:{group}", f[2])
+        }
+    };
+    let locked = account_line(&files.shadow, name).is_some_and(|s| s.get(7) == Some(&"1"));
+    Some(format!(
+        "{} {name} {id} {} {} {}",
+        if locked { "u!" } else { "u" },
+        sysusers_word(f[4]),
+        sysusers_word(f[5]),
+        sysusers_word(f[6])
+    ))
+}
+
+/// The accounts of `lines` in shared mode: created in this computer's
+/// account files (under `running`), with ids free there and in the root's own
+/// files (the id the root's own files give a name, when it is free in this
+/// computer's), and every account the change needs (the lines' names and the
+/// owner names in `wanted`, users then groups) that the root's own files
+/// lack added to those with the same name and id. Returns this computer's
+/// files as they will be (owners resolve to them), the accounts created
+/// there by package index, the root's own new files when they change, and
+/// what apply writes into this computer's files.
+#[allow(clippy::type_complexity)]
+fn shared_accounts(
+    root: &Path,
+    running: &Path,
+    root_name: &str,
+    lines: &[(usize, String)],
+    wanted: &(BTreeSet<String>, BTreeSet<String>),
+) -> Result<(
+    accounts::Files,
+    BTreeMap<usize, Vec<Account>>,
+    Option<accounts::Files>,
+    Option<RunningAccounts>,
+)> {
+    let computer = account_files(running)?;
+    let own = account_files(root)?;
+    let (c_users, c_groups) = (
+        accounts::ids(&computer.passwd),
+        accounts::ids(&computer.group),
+    );
+    let (o_users, o_groups) = (accounts::ids(&own.passwd), accounts::ids(&own.group));
+    let declared = |kinds: &[&str], name: &str| {
+        lines.iter().any(|(_, l)| {
+            let w = accounts::words(l.trim());
+            w.len() >= 2 && kinds.contains(&w[0].as_str()) && w[1] == name
+        })
+    };
+    let mut lines = lines.to_vec();
+    // An owner the root's own files have and this computer's lack (added at
+    // a boot whose settings were not shared) is made here as the root has it.
+    for name in &wanted.1 {
+        if !c_groups.contains_key(name) && o_groups.contains_key(name) && !declared(&["g"], name) {
+            lines.push((0, format!("g {name} -")));
+        }
+    }
+    for name in &wanted.0 {
+        if !c_users.contains_key(name)
+            && o_users.contains_key(name)
+            && !declared(&["u", "u!"], name)
+            && let Some(line) = line_from(&own, "user", name, Some("-"))
+        {
+            lines.push((0, line));
+        }
+    }
+    // The id the root's own files give a name, where this computer's files
+    // have it free; those ids are not avoided, every other id they use is.
+    let mut preferred = BTreeSet::new();
+    for (_, line) in lines.iter_mut() {
+        let mut w = accounts::words(line.trim());
+        if w.len() < 2 || w.get(2).is_some_and(|id| id != "-") {
+            continue;
+        }
+        let (kind, name) = (w[0].clone(), w[1].clone());
+        let id = match kind.as_str() {
+            "g" if !c_groups.contains_key(&name) => o_groups.get(&name),
+            "u" | "u!" if !c_users.contains_key(&name) => o_users.get(&name),
+            _ => None,
+        };
+        let Some(id) = id.copied() else { continue };
+        let taken = if kind == "g" {
+            c_groups.values().any(|v| *v == id)
+        } else {
+            c_users.values().any(|v| *v == id)
+        };
+        if taken {
+            continue;
+        }
+        preferred.insert(id);
+        w.resize(w.len().max(3), String::new());
+        w[2] = id.to_string();
+        *line = w
+            .iter()
+            .enumerate()
+            .map(|(i, v)| if i < 3 { v.clone() } else { sysusers_word(v) })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let avoid: BTreeSet<u32> = o_users
+        .values()
+        .chain(o_groups.values())
+        .copied()
+        .filter(|id| !preferred.contains(id))
+        .collect();
+    let (after, created) = accounts::create_avoiding(computer.clone(), &lines, &avoid)?;
+    let (a_users, a_groups) = (accounts::ids(&after.passwd), accounts::ids(&after.group));
+    // Every account the change needs.
+    let (mut users, mut groups) = (wanted.0.clone(), wanted.1.clone());
+    for (_, line) in &lines {
+        let w = accounts::words(line.trim());
+        match w.first().map(String::as_str) {
+            Some("g") if w.len() >= 2 => {
+                groups.insert(w[1].clone());
+            }
+            Some("u" | "u!") if w.len() >= 2 => {
+                users.insert(w[1].clone());
+            }
+            Some("m") if w.len() >= 3 => {
+                users.insert(w[1].clone());
+                groups.insert(w[2].clone());
+            }
+            _ => {}
+        }
+    }
+    for user in &users {
+        if let Some(f) = account_line(&after.passwd, user)
+            && let Some(gid) = f.get(3).and_then(|g| g.parse::<u32>().ok())
+            && let Some((name, _)) = a_groups.iter().find(|(_, g)| **g == gid)
+        {
+            groups.insert(name.clone());
+        }
+    }
+    // The same names and ids in the root's own files; an id the root's own
+    // files give another name is replaced there by a free one.
+    let mut derived = Vec::new();
+    let mut moved = Vec::new();
+    for (kind, names, have, mine) in [
+        ("group", &groups, &a_groups, &o_groups),
+        ("user", &users, &a_users, &o_users),
+    ] {
+        for name in names {
+            let Some(id) = have.get(name) else { continue };
+            match mine.get(name) {
+                Some(theirs) if theirs != id => eprintln!(
+                    "recipe: warning: {kind} {name} is {id} in this computer's settings and {theirs} in root {root_name}'s own account files; the change's files get {id}."
+                ),
+                Some(_) => {}
+                None => {
+                    let other = mine.iter().find(|(_, v)| *v == id).map(|(n, _)| n.clone());
+                    let line = match &other {
+                        Some(other) => {
+                            moved.push((kind, name.clone(), *id, other.clone()));
+                            line_from(&after, kind, name, Some("-"))
+                        }
+                        None => line_from(&after, kind, name, None),
+                    };
+                    derived.extend(line.map(|l| (0, l)));
+                }
+            }
+        }
+    }
+    for (_, line) in &lines {
+        if accounts::words(line.trim())
+            .first()
+            .is_some_and(|k| k == "m")
+        {
+            derived.push((0, line.clone()));
+        }
+    }
+    let (own_after, own_created) = accounts::create(own.clone(), &derived)?;
+    let own_ids = (
+        accounts::ids(&own_after.passwd),
+        accounts::ids(&own_after.group),
+    );
+    for (kind, name, id, other) in moved {
+        let now = if kind == "user" {
+            own_ids.0.get(&name)
+        } else {
+            own_ids.1.get(&name)
+        };
+        eprintln!(
+            "recipe: warning: root {root_name}'s own account files give {id} to {other}, so {kind} {name} is {} there and {id} in this computer's settings.",
+            now.map_or_else(|| "missing".into(), u32::to_string)
+        );
+    }
+    let own_new: Vec<Account> = own_created.into_values().flatten().collect();
+    let key = |a: &Account| format!("{}:{}", a.kind, a.name);
+    let made: BTreeSet<String> = created.values().flatten().map(key).collect();
+    let mut running_lines = Vec::new();
+    for account in created.values().flatten() {
+        match account.kind.as_str() {
+            "member" => running_lines.push(format!(
+                "m {} {}",
+                account.name,
+                account.group.clone().unwrap_or_default()
+            )),
+            kind => running_lines.extend(line_from(&after, kind, &account.name, None)),
+        }
+    }
+    // Groups first: a user line names its group.
+    running_lines.sort_by_key(|l| match l.split(' ').next() {
+        Some("g") => 0,
+        Some("m") => 2,
+        _ => 1,
+    });
+    let running = RunningAccounts {
+        root: running.to_path_buf(),
+        root_name: root_name.to_owned(),
+        lines: running_lines,
+        both: own_new
+            .iter()
+            .map(key)
+            .filter(|k| made.contains(k))
+            .collect(),
+        own_only: own_new
+            .iter()
+            .filter(|a| !made.contains(&key(a)))
+            .cloned()
+            .collect(),
+    };
+    let own_files = (own_after != own).then_some(own_after);
+    Ok((after, created, own_files, Some(running)))
+}
+
+/// The account lock of the files under `etc` (`lckpwdf`): a write lock on
+/// `.pwd.lock`, tried for up to 15 seconds as glibc does. Held while the
+/// returned file is open.
+fn account_lock(etc: &Path) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = etc.join(".pwd.lock");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        let busy = matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN));
+        ensure!(busy, "cannot lock {}: {error}", path.display());
+        ensure!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "{} stayed locked for 15 seconds (passwd, useradd or another account tool is changing the accounts); nothing was written, and the same command can run again",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The account files of this computer, in the order their `<file>+` files
+/// are taken (one fixed order, so two writers that both take them all never
+/// wait on each other crosswise), with the mode a missing one is made with.
+const RUNNING_ACCOUNT_FILES: [(&str, u32); 4] = [
+    ("group", 0o644),
+    ("gshadow", 0o600),
+    ("passwd", 0o644),
+    ("shadow", 0o600),
+];
+
+/// The `<file>+` files of this computer's four account files, created
+/// exclusively and held until each is renamed over its file. Whatever is
+/// still held when this is dropped (an error, or a file that did not change)
+/// is removed.
+struct AccountPlusFiles {
+    held: Vec<(PathBuf, Option<fs::File>)>,
+}
+
+impl Drop for AccountPlusFiles {
+    fn drop(&mut self) {
+        for (path, file) in &mut self.held {
+            if file.take().is_some() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Take `<file>+` of all four account files under `etc`, in the order of
+/// [`RUNNING_ACCOUNT_FILES`], each created exclusively and waited for up to
+/// 3 seconds as BusyBox does. BusyBox (AcornOS) never takes `.pwd.lock`:
+/// its `passwd`, `adduser` and `addgroup` only create `<file>+` with
+/// `O_CREAT|O_EXCL`, write it and rename it over the file, so holding all
+/// four `+` files is what keeps them out while Recipe writes. If one cannot
+/// be taken, the ones already taken are removed and the run refuses.
+fn take_account_plus_files(etc: &Path) -> Result<AccountPlusFiles> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut taken = AccountPlusFiles { held: Vec::new() };
+    for (name, _) in RUNNING_ACCOUNT_FILES {
+        let plus = etc.join(format!("{name}+"));
+        let start = std::time::Instant::now();
+        let file = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&plus)
+            {
+                Ok(file) => break file,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && start.elapsed() < std::time::Duration::from_secs(3) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
+                    "{} exists: another program is changing accounts, or a crashed one left it. If no passwd/useradd/adduser is running, remove it and run the command again. Nothing was written to this computer's account files.",
+                    plus.display()
+                ),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("creating {}", plus.display()));
+                }
+            }
+        };
+        taken.held.push((plus, Some(file)));
+    }
+    Ok(taken)
+}
+
+/// Replace this computer's account file `path` with `text` through its held
+/// `<file>+` (`out`, at `plus`): written, flushed, given the old file's mode
+/// and owner (or `mode` for a new file), renamed over it.
+fn write_running_account_file(
+    path: &Path,
+    plus: &Path,
+    mut out: fs::File,
+    text: &str,
+    mode: u32,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let (mode, owner) = match fs::symlink_metadata(path) {
+        Ok(md) => {
+            ensure!(
+                md.is_file(),
+                "{} is not a regular file, so accounts cannot be added to it",
+                path.display()
+            );
+            (md.mode() & 0o7777, Some((md.uid(), md.gid())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (mode, None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    (|| -> Result<()> {
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        fs::set_permissions(plus, fs::Permissions::from_mode(mode))?;
+        if let Some((uid, gid)) = owner
+            && unsafe { libc::geteuid() } == 0
+        {
+            std::os::unix::fs::lchown(plus, Some(uid), Some(gid))?;
+        }
+        fs::rename(plus, path)?;
+        Ok(())
+    })()
+    .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Write the accounts of a shared-mode plan into this computer's account
+/// files, on the files as they are now. An id the plan gave a name that
+/// another account took since is refused: the change's file owners are that
+/// id.
+///
+/// Locking: first `.pwd.lock` (`lckpwdf`, which glibc and shadow-utils
+/// honour), then all four `<file>+` files ([`take_account_plus_files`],
+/// which BusyBox honours); only then are the files read, checked, written
+/// into their `+` files and renamed over. On any error the `+` files still
+/// held are removed.
+///
+/// Remaining risk: BusyBox opens and reads the old file before it takes
+/// `<file>+`. A BusyBox `passwd`/`adduser` that read a file just before
+/// Recipe renamed over it writes back its own copy, without Recipe's new
+/// line. The account is then missing from this computer's files (the other
+/// root's own files keep it); the next system change adds it again.
+fn write_running_accounts(running: &RunningAccounts) -> Result<()> {
+    if running.lines.is_empty() {
+        return Ok(());
+    }
+    let etc = confined(&running.root, "etc", false)?;
+    let _lock = account_lock(&etc)?;
+    let mut plus = take_account_plus_files(&etc)?;
+    let before = account_files(&running.root)?;
+    let (users, groups) = (accounts::ids(&before.passwd), accounts::ids(&before.group));
+    for line in &running.lines {
+        let w = accounts::words(line.trim());
+        let (kind, map) = match w.first().map(String::as_str) {
+            Some("g") => ("group", &groups),
+            Some("u" | "u!") => ("user", &users),
+            _ => continue,
+        };
+        let (Some(name), Some(id)) = (w.get(1), w.get(2)) else {
+            continue;
+        };
+        let Ok(id) = id.split(':').next().unwrap_or_default().parse::<u32>() else {
+            continue;
+        };
+        let clash = match map.get(name) {
+            Some(have) => (*have != id).then(|| format!("{kind} {name} is {have} there now")),
+            None => map
+                .iter()
+                .find(|(_, v)| **v == id)
+                .map(|(other, _)| format!("{other} has {id} there now")),
+        };
+        if let Some(clash) = clash {
+            anyhow::bail!(
+                "this computer's account files ({}) changed while the change was prepared: {clash}, and the change gives {kind} {name} the id {id}. Nothing was written; the same command plans again with the accounts as they are now.",
+                etc.display()
+            );
+        }
+    }
+    let lines: Vec<(usize, String)> = running.lines.iter().map(|l| (0, l.clone())).collect();
+    let (after, _) = accounts::create(before.clone(), &lines)?;
+    let texts = [
+        (&before.group, &after.group),
+        (&before.gshadow, &after.gshadow),
+        (&before.passwd, &after.passwd),
+        (&before.shadow, &after.shadow),
+    ];
+    for (((name, mode), (old, new)), (plus_path, held)) in RUNNING_ACCOUNT_FILES
+        .iter()
+        .zip(texts)
+        .zip(plus.held.iter_mut())
+    {
+        if old == new {
+            continue;
+        }
+        let out = held.take().context("an account file's + file is held")?;
+        let written = write_running_account_file(&etc.join(name), plus_path, out, new, *mode);
+        if written.is_err() {
+            let _ = fs::remove_file(&*plus_path);
+        }
+        written?;
+    }
+    Ok(())
+}
+
 /// Create the accounts the payloads need in the root at `root` and resolve
 /// their file owner names to that root's ids. The lines are the payloads'
 /// own `usr/lib/sysusers.d/*.conf` files (by file name, as one directory
 /// lists them), then the accounts their recipes declared. Returns the root's
 /// new account files when accounts are created; each payload's package
-/// records the accounts it created.
-pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Option<accounts::Files>> {
+/// records the accounts it created. In shared mode ([`share_accounts`]) the
+/// ids are this computer's (the running `/etc`), and the accounts go into
+/// both places ([`shared_accounts`]).
+pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Resolved> {
     let mut files_lines: Vec<(String, usize, String)> = Vec::new();
     for (index, payload) in payloads.iter().enumerate() {
         for (path, entry) in &payload.package.files {
@@ -987,11 +1580,36 @@ pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Option<ac
             .any(|e| e.user.is_some() || e.group.is_some())
     });
     if lines.is_empty() && !named {
-        return Ok(None);
+        return Ok(Resolved::default());
     }
-    let before = account_files(root)?;
-    let (after, created) = accounts::create(before.clone(), &lines)?;
-    let changed = !created.is_empty();
+    let mode = accounts_mode();
+    let (after, created, own, running) = match &mode {
+        AccountsMode::Shared { running, root_name } => {
+            let mut wanted = (BTreeSet::new(), BTreeSet::new());
+            for payload in payloads.iter() {
+                for entry in payload.package.files.values().chain(payload.seeds.values()) {
+                    wanted.0.extend(entry.user.clone());
+                    wanted.1.extend(entry.group.clone());
+                }
+            }
+            shared_accounts(root, running, root_name, &lines, &wanted)?
+        }
+        _ => {
+            let before = account_files(root)?;
+            let (after, created) = accounts::create(before.clone(), &lines)?;
+            let own = (after != before).then(|| after.clone());
+            (after, created, own, None)
+        }
+    };
+    if let AccountsMode::OwnAtThisBoot { word, root_name } = &mode
+        && created.values().any(|a| !a.is_empty())
+        && !OWN_ROOT_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!(
+            "This computer's settings in /etc are {word} at this boot, so accounts a system change adds go only into root {root_name}'s own account files; the next system change after a normal boot adds them to this computer's settings too."
+        );
+    }
+    let changed = !created.is_empty() || own.is_some();
     if changed {
         for payload in payloads.iter() {
             for name in ACCOUNT_FILES {
@@ -1036,7 +1654,14 @@ pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Option<ac
             }
         }
     }
-    Ok(changed.then_some(after))
+    Ok(Resolved {
+        files: if running.is_some() {
+            own
+        } else {
+            changed.then_some(after)
+        },
+        running,
+    })
 }
 
 /// The whole plan of a change to the root at `root`: accounts and owners,
@@ -1050,7 +1675,8 @@ pub fn plan(
     let accounts = resolve_owners(root, payloads)?;
     let observed = observe(root, old, &old.affected(payloads, remove))?;
     let mut plan = reconcile(old, payloads, remove, &observed)?;
-    plan.accounts = accounts;
+    plan.accounts = accounts.files;
+    plan.running_accounts = accounts.running;
     Ok(plan)
 }
 
@@ -1176,7 +1802,8 @@ pub fn plan_base(
     let payloads = std::slice::from_ref(&*payload);
     let observed = observe(root, &old, &old.affected(payloads, None))?;
     let mut plan = reconcile(&old, payloads, None, &observed)?;
-    plan.accounts = accounts;
+    plan.accounts = accounts.files;
+    plan.running_accounts = accounts.running;
     Ok(BasePlan {
         plan,
         adopted,
@@ -1523,6 +2150,10 @@ pub fn apply(root: &Path, payloads: &[Payload], plan: &Plan) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
         }
+    }
+    // This computer's account files first: the owners below are their ids.
+    if let Some(running) = &plan.running_accounts {
+        write_running_accounts(running)?;
     }
     if let Some(files) = &plan.accounts {
         // Group files first: a user line names its group.

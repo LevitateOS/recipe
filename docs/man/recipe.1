@@ -188,6 +188,36 @@ install and never software installed for one user, and then runs the root's
 effects and library cache once, as after any system change (a failure is a warning
 and the parts stay written). Until that succeeds the part is reported as not done.
 .PP
+Accounts on A/B: /etc is this computer's settings, shared by both roots. When the
+first line of /run/recab/settings is shared, a change into the other root gives file
+owners the ids their names have in this computer's /etc, and every account the change
+adds goes into this computer's settings (/etc) and into the other root's own account
+files, with the same name and the same id, free in both. Otherwise (temporary,
+locked or not set up) accounts go only into the other root's own files, and Recipe
+says so; the next system change after a normal boot adds them to /etc too.
+.PP
+Recipe writes this computer's account files under the account lock: first a write
+lock on /etc/.pwd.lock (waited for up to 15 seconds), which passwd, useradd and
+other glibc and shadow tools honour; then group+, gshadow+, passwd+ and shadow+ in
+/etc, each created only if it does not exist, in that order, which is what BusyBox
+passwd and adduser wait for. If one of them is still there after 3 seconds, Recipe
+removes the ones it made and stops, naming the file: another program is changing
+accounts, or a crashed one left it; if none runs, remove it and run the command
+again. Only then does Recipe read the files, check again that the names and ids are
+still free, and write each changed file through its + file, renamed over the old
+one. BusyBox reads a file before it takes its + file, so a BusyBox passwd that read
+it just before Recipe's rename can write it back without Recipe's new account; the
+next system change adds the account again.
+.PP
+Locks on A/B: a change into the other root (install, update, remove,
+apply\-release) first takes /run/lock/recab.lock, waiting for a recab copy or update
+that holds it, then Recipe's own change lock. When recab runs Recipe (recab update),
+it passes its lock in RECAB_LOCK_FD and Recipe uses that one instead of taking it
+again; Recipe passes the lock on to the recab commands it runs. Every write into the
+other root is preceded by \fBrecab other\-check\fR and followed by \fBrecab
+other\-written\fR, also after a write that failed. installed and state never wait
+for either lock.
+.PP
 With --json, --system installed prints the booted root's packages and the other
 root's, and the changes not done. On a system without recab.immutable there is one
 root, the running one, and no recab: --system writes the change into it, with its
@@ -233,6 +263,21 @@ base is refused. Without A/B, /var/lib/recipe/apply-release.json records the ste
 and the same command finishes an interrupted apply. \fBrecord\-base\fR writes base
 for an image tree at build time. base is listed by installed \-\-json only, and
 cannot be installed, updated or removed.
+.PP
+\fBcheck\-libraries\fR (with \-\-system, also \-\-root DIR) reads every installed
+package but base, system\-effects and previous\-kernel and lists each 64\-bit ELF
+file whose DT_NEEDED libraries resolve nowhere in the root: not in the file's
+RUNPATH or RPATH ($ORIGIN included), its own folder or a folder of the same
+package that holds a file of that name, not in etc/ld.so.conf and its includes
+or etc/ld\-musl\-ARCH.path, and not in lib64, usr/lib64, lib, usr/lib or
+usr/local/lib. It reads only the ELF headers, dynamic section and string table
+of each file, runs nothing, takes no lock and exits 0.
+\-\-json prints {"schema_version": 1, "broken": [{"package", "file", "missing",
+"way_forward"}]}; the way forward is \fBrecipe \-\-system remove NAME &&
+recipe \-\-system install NAME\fR, or for a release group "the next release
+fixes this". installed does not run the check: it shows the findings recupdate
+after\-update recorded in /var/lib/recupdate/after\-update.json for the
+installed release (broken_libraries in JSON).
 .SH COMMANDS
 .TP
 .B download RECIPE
@@ -669,6 +714,23 @@ goes without it). Both run as an unprivileged identity, so only files everyone m
 read are used. The cache is not an input and changes no saved-state identity.
 With a cache present, a NEEDS.network host that cannot be resolved is left out with a
 warning instead of failing the run, so an offline install needs no --no-network.
+.PP
+A pinned download tries the offline cache, then the pinned URL, then each mirror:
+BASE/sha256-HH/HEX, HH the first two hex digits. The built-in mirror is
+https://github.com/LevitateOS/mirror/releases/download (its downloads redirect to
+release-assets.githubusercontent.com or objects.githubusercontent.com).
+RECIPE_MIRRORS replaces the list: space-separated https:// base URLs (http:// only on a
+loopback address), at most 2; empty turns the mirror off. A mirror is tried only when the
+URL failed in a way that means the file moved (an HTTP error answer, a connection, TLS
+or name failure after the retries, a declared host that did not resolve, a redirect to
+an undeclared host, bytes that do not match the pin); an interruption, a local write
+error, the byte limit or an undeclared URL host ends the run. Mirror bytes are checked
+against the pin. A recipe with a network need reaches the mirror hosts in endpoints of
+their own, outside NEEDS.network; they enter no saved-state identity. A Ginux run uses a
+mirror only when every port it needs is one NEEDS.network declares (its shared network
+admits any address on a granted port), and leaves it out otherwise. A mirror host that
+cannot be resolved is left out with a warning, and with a mirror present, so is a
+declared host that cannot be resolved.
 .PP
 SIGINT/SIGTERM cancel execution and await descendant teardown without publishing
 failed work. RECIPE_OUTPUT_TIMEOUT_SECS bounds how long the worker may go without

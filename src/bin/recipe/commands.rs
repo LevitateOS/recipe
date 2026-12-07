@@ -84,6 +84,9 @@ pub(crate) fn execute(mut cli: Cli) -> Result<()> {
             "record-base writes into an image tree: recipe --system --root TREE record-base --release {}",
             release.display()
         ),
+        Commands::CheckLibraries => anyhow::bail!(
+            "check-libraries reads a system root: recipe --system check-libraries (or --system --root DIR for a root that is not running)"
+        ),
         _ => {}
     }
     let changed = cli
@@ -795,7 +798,7 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Runtime { .. } => unreachable!("handled before the engine is set up"),
-        Commands::ApplyRelease { .. } | Commands::RecordBase { .. } => {
+        Commands::ApplyRelease { .. } | Commands::RecordBase { .. } | Commands::CheckLibraries => {
             unreachable!("system commands are handled by the system route")
         }
         Commands::Hash { file } => {

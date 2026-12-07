@@ -283,15 +283,28 @@ fn names(text: &str) -> BTreeMap<u32, String> {
 /// `group` the root at `root` lacks, with the base's ids where the root has
 /// them free. An account the root has is left as it is (the users and
 /// passwords the installation made among them). A new group also gets the
-/// base's members.
+/// base's members. In shared mode ([`system::share_accounts`]) an account
+/// counts as there only when both this computer's account files and the
+/// root's own have it, and an id is free only when it is free in both.
 pub fn account_lines(root: &Path, passwd: &str, group: &str) -> Result<Vec<String>> {
     let have = system::account_files(root)?;
-    let (users, groups) = (
+    let (mut users, mut groups) = (
         crate::accounts::ids(&have.passwd),
         crate::accounts::ids(&have.group),
     );
-    let user_ids: BTreeSet<u32> = users.values().copied().collect();
-    let group_ids: BTreeSet<u32> = groups.values().copied().collect();
+    let mut user_ids: BTreeSet<u32> = users.values().copied().collect();
+    let mut group_ids: BTreeSet<u32> = groups.values().copied().collect();
+    if let Some(running) = system::shared_accounts_root() {
+        let computer = system::account_files(&running)?;
+        let (c_users, c_groups) = (
+            crate::accounts::ids(&computer.passwd),
+            crate::accounts::ids(&computer.group),
+        );
+        user_ids.extend(c_users.values().copied());
+        group_ids.extend(c_groups.values().copied());
+        users.retain(|name, _| c_users.contains_key(name));
+        groups.retain(|name, _| c_groups.contains_key(name));
+    }
     let quote = |value: &str| -> Option<String> {
         if value.is_empty() {
             Some("-".into())

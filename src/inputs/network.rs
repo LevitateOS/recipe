@@ -19,19 +19,45 @@ pub(crate) struct NetworkPolicy {
     pub host_endpoints: BTreeMap<String, Vec<String>>,
     /// Whether `NEEDS.network` declares any endpoint, resolved or not.
     declared: bool,
+    /// The mirrors whose own host resolved (`crate::mirrors`), in order.
+    pub mirror_bases: Vec<String>,
+    /// Each mirror `host:port` (the mirror hosts and GitHub's asset hosts)
+    /// to its one pinned address, in slots of their own outside the
+    /// recipe's [`crate::domain::MAX_NETWORK_ENDPOINTS`].
+    pub mirror_endpoints: BTreeMap<String, Vec<String>>,
+    /// Declared grants dropped because their name did not resolve.
+    unavailable: Vec<String>,
 }
 
 impl NetworkPolicy {
-    pub fn resolve(options: &crate::ExecutionOptions) -> Result<Self> {
+    /// `ginux_run`: the run is a Ginux instance, whose shared network admits
+    /// any address on a granted port; its mirrors are limited to the
+    /// declared ports (`resolve_mirrors`).
+    pub fn resolve(options: &crate::ExecutionOptions, ginux_run: bool) -> Result<Self> {
         if options.network_hosts.is_empty() {
             return Ok(Self {
                 max_bytes: options.network_max_bytes,
                 ..Self::default()
             });
         }
+        let declared_ports = crate::needs::contract::outbound_ports(options);
+        let (mirror_bases, mirror_endpoints, mirror_hosts) = resolve_mirrors(
+            &options.mirrors,
+            ginux_run.then_some(declared_ports.as_slice()),
+        )?;
+        // A declared host that does not resolve is dropped when the download
+        // has somewhere else to come from: the offline cache, or a mirror.
+        let fallback = if matches!(crate::offline_cache::dir(), Ok(Some(_))) {
+            Some("downloads come from the offline cache only")
+        } else if !mirror_bases.is_empty() {
+            Some("its downloads fall over to the mirror")
+        } else {
+            None
+        };
         let mut endpoints = BTreeSet::new();
         let mut candidates = BTreeMap::new();
         let mut names = BTreeMap::new();
+        let mut unavailable = Vec::new();
         for grant in &options.network_hosts {
             let mut resolved = BTreeSet::new();
             if let Ok(endpoint) = grant.parse::<SocketAddr>() {
@@ -62,13 +88,17 @@ impl NetworkPolicy {
                 }
                 let addresses = match resolve_host(host) {
                     Ok(addresses) => addresses,
-                    // With an offline cache, a host that cannot be resolved
-                    // (no network) gets no address: pinned downloads come from
-                    // the cache, and one it lacks fails naming the host.
-                    Err(error) if matches!(crate::offline_cache::dir(), Ok(Some(_))) => {
+                    // With an offline cache or a mirror, a host that cannot be
+                    // resolved (no network, or a retired domain) gets no
+                    // address: a pinned download from it comes from the cache
+                    // or falls over to the mirror, and one neither holds fails
+                    // naming the host.
+                    Err(error) if fallback.is_some() => {
                         crate::diagnostics::diag!(
-                            "recipe: network grant {grant} is not available ({error:#}); downloads come from the offline cache only"
+                            "recipe: network grant {grant} is not available ({error:#}); {}",
+                            fallback.unwrap_or_default()
                         );
+                        unavailable.push(grant.clone());
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -141,14 +171,156 @@ impl NetworkPolicy {
                 selected.iter().map(ToString::to_string).collect(),
             );
         }
+        for line in mirror_hosts {
+            hosts.insert(line);
+        }
+        let mut all = endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        for pins in mirror_endpoints.values() {
+            for pin in pins {
+                if !all.contains(pin) {
+                    all.push(pin.clone());
+                }
+            }
+        }
         Ok(Self {
-            endpoints: endpoints.iter().map(ToString::to_string).collect(),
+            endpoints: all,
             max_bytes: options.network_max_bytes,
             host_endpoints,
             hosts: hosts.into_iter().collect(),
             declared: true,
+            mirror_bases,
+            mirror_endpoints,
+            unavailable,
         })
     }
+}
+
+/// Resolve the mirror hosts (`crate::mirrors`): one address each, IPv4
+/// first. A mirror whose own host does not resolve is dropped, and so is an
+/// asset host that does not (a redirect to it then fails, and the next
+/// mirror is tried). With `ports` (a Ginux run: its shared network admits any
+/// address on a granted port), a mirror that needs a port outside `ports` is
+/// left out of the run, so the mirror never widens what recipe code can
+/// reach. Returns the mirrors that stay, each `host:port` to its address, and
+/// the `/etc/hosts` lines of the named hosts.
+#[allow(clippy::type_complexity)]
+fn resolve_mirrors(
+    list: &[String],
+    ports: Option<&[u16]>,
+) -> Result<(Vec<String>, BTreeMap<String, Vec<String>>, Vec<String>)> {
+    let mut mirrors = crate::mirrors::parse(list)?;
+    if let Some(ports) = ports {
+        mirrors.retain(|mirror| {
+            let outside = mirror
+                .endpoints()
+                .into_iter()
+                .map(|(_, port)| port)
+                .filter(|port| !ports.contains(port))
+                .collect::<BTreeSet<_>>();
+            if outside.is_empty() {
+                return true;
+            }
+            crate::diagnostics::diag!(
+                "recipe: mirror {} is not used in this run: it needs TCP port {}, which NEEDS.network does not declare, and a Ginux run opens no port for the mirror alone; downloads use upstream only",
+                mirror.base,
+                outside
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            false
+        });
+    }
+    let mut bases = Vec::new();
+    let mut pins: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut lines = Vec::new();
+    let mut failed = BTreeSet::new();
+    for mirror in &mirrors {
+        for (index, (host, port)) in mirror.endpoints().into_iter().enumerate() {
+            let key = match host.parse::<IpAddr>() {
+                Ok(address) => SocketAddr::new(address, port).to_string(),
+                Err(_) => format!("{host}:{port}"),
+            };
+            if pins.contains_key(&key) {
+                continue;
+            }
+            if failed.contains(&key) {
+                if index == 0 {
+                    break;
+                }
+                continue;
+            }
+            let address = match host.parse::<IpAddr>() {
+                Ok(address) => Ok(address),
+                Err(_) => resolve_host(&host).and_then(|addresses| {
+                    addresses
+                        .into_iter()
+                        .next()
+                        .context("mirror host has no addresses")
+                }),
+            };
+            let address = match address.and_then(|address| {
+                let endpoint = SocketAddr::new(address, port);
+                validate_endpoint(endpoint)?;
+                Ok(endpoint)
+            }) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    crate::diagnostics::diag!(
+                        "recipe: mirror {host} is not available ({error:#}); downloads use upstream only{}",
+                        if index == 0 {
+                            ""
+                        } else {
+                            " when this mirror redirects there"
+                        }
+                    );
+                    failed.insert(key);
+                    if index == 0 {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if pins.len() == crate::mirrors::MAX_MIRROR_ENDPOINTS {
+                bail!(
+                    "the mirrors need more than {} endpoints",
+                    crate::mirrors::MAX_MIRROR_ENDPOINTS
+                );
+            }
+            if host.parse::<IpAddr>().is_err() {
+                lines.push(format!("{} {host}\n", address.ip()));
+            }
+            pins.insert(key, vec![address.to_string()]);
+        }
+        let own = match mirror.host.parse::<IpAddr>() {
+            Ok(address) => SocketAddr::new(address, mirror.port).to_string(),
+            Err(_) => format!("{}:{}", mirror.host, mirror.port),
+        };
+        if pins.contains_key(&own) {
+            bases.push(mirror.base.clone());
+        }
+    }
+    // Asset hosts of a mirror that did not stay are not needed.
+    let needed = mirrors
+        .iter()
+        .filter(|mirror| bases.contains(&mirror.base))
+        .flat_map(|mirror| mirror.endpoints())
+        .map(|(host, port)| match host.parse::<IpAddr>() {
+            Ok(address) => SocketAddr::new(address, port).to_string(),
+            Err(_) => format!("{host}:{port}"),
+        })
+        .collect::<BTreeSet<_>>();
+    pins.retain(|key, _| needed.contains(key));
+    lines.retain(|line| {
+        let host = line.split_whitespace().nth(1).unwrap_or_default();
+        pins.keys()
+            .any(|key| key.rsplit_once(':').is_some_and(|(name, _)| name == host))
+    });
+    Ok((bases, pins, lines))
 }
 
 fn validate_endpoint(endpoint: SocketAddr) -> Result<()> {
@@ -216,17 +388,24 @@ impl NetworkPolicy {
         self.declared.then(|| crate::worker::records::NetworkGrant {
             pins: self.host_endpoints.clone(),
             max_bytes: self.max_bytes,
+            unavailable: self.unavailable.clone(),
+            mirror: (!self.mirror_bases.is_empty()).then(|| crate::worker::records::MirrorGrant {
+                bases: self.mirror_bases.clone(),
+                pins: self.mirror_endpoints.clone(),
+            }),
         })
     }
 
     /// The outbound grant of a Ginux run's config: the ports of the endpoints
-    /// that kept at least one pinned address. A grant that did not resolve
+    /// that kept at least one pinned address. The mirrors' pins add no port:
+    /// a Ginux run keeps only mirrors on declared ports (`resolve_mirrors`). A grant that did not resolve
     /// (an offline cache) opens no port; none resolved means backend `none`
     /// and the offline contract.
     pub(crate) fn outbound(&self) -> crate::needs::contract::Outbound {
         crate::needs::contract::Outbound::of(
             self.host_endpoints
                 .values()
+                .chain(self.mirror_endpoints.values())
                 .flatten()
                 .filter_map(|pin| pin.parse::<SocketAddr>().ok())
                 .map(|pin| pin.port()),

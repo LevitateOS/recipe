@@ -25,6 +25,10 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// How a refusal of a declared host that did not resolve at the start of the
+/// run ends; `super::download` words its summary by it.
+pub(super) const UNRESOLVED: &str = "its name did not resolve when the run started";
+
 /// What one declared endpoint saw during the run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EndpointUse {
@@ -35,6 +39,12 @@ pub struct EndpointUse {
 pub(crate) struct HostNetwork {
     /// Declared `host:port` (lowercase) → its pinned addresses.
     grants: BTreeMap<String, Vec<SocketAddr>>,
+    /// Mirror `host:port` → its pinned address (`crate::mirrors`), reached
+    /// only by [`mirror_agent`], never by a recipe's own requests.
+    mirror: BTreeMap<String, Vec<SocketAddr>>,
+    /// Declared `host:port`s that did not resolve when the run started: a
+    /// request to one fails as a file that moved (`super::retry`).
+    unavailable: std::collections::BTreeSet<String>,
     max_bytes: u64,
     used: AtomicU64,
     usage: Mutex<BTreeMap<String, EndpointUse>>,
@@ -89,17 +99,27 @@ pub(crate) fn limit_reached(what: &str) -> String {
 /// Install the run's rule: declared endpoint → pinned addresses, and the cap.
 pub(crate) fn install(
     grants: &BTreeMap<String, Vec<String>>,
+    unavailable: &[String],
+    mirror: Option<&crate::worker::records::MirrorGrant>,
     max_bytes: u64,
 ) -> anyhow::Result<()> {
-    let mut parsed = BTreeMap::new();
-    for (grant, pins) in grants {
-        let addresses = pins
-            .iter()
-            .map(|pin| pin.parse::<SocketAddr>())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| anyhow::anyhow!("invalid pinned address for {grant}: {error}"))?;
-        parsed.insert(normalize(grant), addresses);
-    }
+    let parse = |grants: &BTreeMap<String, Vec<String>>| -> anyhow::Result<BTreeMap<String, Vec<SocketAddr>>> {
+        let mut parsed = BTreeMap::new();
+        for (grant, pins) in grants {
+            let addresses = pins
+                .iter()
+                .map(|pin| pin.parse::<SocketAddr>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| anyhow::anyhow!("invalid pinned address for {grant}: {error}"))?;
+            parsed.insert(normalize(grant), addresses);
+        }
+        Ok(parsed)
+    };
+    let parsed = parse(grants)?;
+    let mirror = match mirror {
+        Some(mirror) => parse(&mirror.pins)?,
+        None => BTreeMap::new(),
+    };
     let usage = parsed
         .keys()
         .map(|grant| (grant.clone(), EndpointUse::default()))
@@ -107,6 +127,8 @@ pub(crate) fn install(
     NETWORK
         .set(HostNetwork {
             grants: parsed,
+            mirror,
+            unavailable: unavailable.iter().map(|grant| normalize(grant)).collect(),
             max_bytes,
             used: AtomicU64::new(0),
             usage: Mutex::new(usage),
@@ -134,11 +156,76 @@ fn normalize(netloc: &str) -> String {
     netloc.to_ascii_lowercase()
 }
 
+/// A refusal of the resolver. `moved` when the file is no longer where its
+/// URL says: a redirect to an undeclared endpoint, or a declared endpoint
+/// that did not resolve. Not `moved` when the URL's own endpoint is not
+/// declared (the recipe's error).
+#[derive(Debug)]
+struct Refused {
+    moved: bool,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `error` is a refusal of the resolver, and if so whether it means
+/// the file moved ([`Refused`]).
+pub(crate) fn refusal(error: &std::io::Error) -> Option<bool> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Refused>())
+        .map(|refused| refused.moved)
+}
+
 /// The hops of one request, as the resolver saw them.
 #[derive(Default)]
 struct Hops(Mutex<Vec<String>>);
 
 struct GrantResolver(Arc<Hops>);
+
+/// The resolver of a mirror request: only the mirror endpoints, unrecorded
+/// (they are Recipe's, not the recipe's declared endpoints).
+struct MirrorResolver;
+
+impl ureq::Resolver for MirrorResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let network = NETWORK
+            .get()
+            .expect("resolver exists only with a network rule");
+        network
+            .mirror
+            .get(&normalize(netloc))
+            .cloned()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{netloc} is not a mirror endpoint (mirror endpoints: {}); a mirror \
+                         download is redirected only to the hosts of the mirrors",
+                        network
+                            .mirror
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+            })
+    }
+}
+
+/// An agent builder for a mirror download (`crate::mirrors`), or None when
+/// no network rule is installed (a mirror is reached only under one).
+pub(crate) fn mirror_agent(builder: ureq::AgentBuilder) -> Option<ureq::AgentBuilder> {
+    NETWORK.get()?;
+    Some(builder.resolver(MirrorResolver))
+}
 
 impl ureq::Resolver for GrantResolver {
     fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
@@ -156,23 +243,47 @@ impl ureq::Resolver for GrantResolver {
                 }
                 Ok(addresses.clone())
             }
-            None => Err(std::io::Error::new(
+            None if network.unavailable.contains(&key) => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "network endpoint {netloc} is not declared in NEEDS.network (declared: {}); \
-                     a recipe reaches only the HOST:PORT pairs it declares",
-                    if network.grants.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        network
-                            .grants
-                            .keys()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    }
-                ),
+                Refused {
+                    moved: true,
+                    message: format!("network endpoint {netloc} is declared, but {UNRESOLVED}"),
+                },
             )),
+            None => {
+                // A hop after the first is a redirect: the file moved.
+                let redirect = self
+                    .0
+                    .0
+                    .lock()
+                    .map(|hops| !hops.is_empty())
+                    .unwrap_or(false);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    Refused {
+                        moved: redirect,
+                        message: format!(
+                            "network endpoint {netloc} is not declared in NEEDS.network \
+                             (declared: {}){}; a recipe reaches only the HOST:PORT pairs it declares",
+                            if network.grants.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                network
+                                    .grants
+                                    .keys()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            },
+                            if redirect {
+                                ", and a redirect led there"
+                            } else {
+                                ""
+                            }
+                        ),
+                    },
+                ))
+            }
         }
     }
 }

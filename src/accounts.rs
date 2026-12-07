@@ -12,7 +12,7 @@
 //! line kinds are ignored, as the builder ignores them.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One account a change created.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,8 +144,18 @@ fn shadow_line(name: &str, password: &str, locked: bool) -> String {
 /// from) name in `files`. Returns the new files and, per package index, the
 /// accounts it created.
 pub fn create(
+    files: Files,
+    lines: &[(usize, String)],
+) -> Result<(Files, BTreeMap<usize, Vec<Account>>)> {
+    create_avoiding(files, lines, &BTreeSet::new())
+}
+
+/// [`create`], where an id `-` takes none of the ids in `avoid` either (ids
+/// another set of account files uses, when the accounts go into both).
+pub fn create_avoiding(
     mut files: Files,
     lines: &[(usize, String)],
+    avoid: &BTreeSet<u32>,
 ) -> Result<(Files, BTreeMap<usize, Vec<Account>>)> {
     // `m USER GROUP` creates a user or group it names that nothing else
     // creates (as systemd-sysusers does), with `u USER -` / `g GROUP -`.
@@ -190,6 +200,11 @@ pub fn create(
     }
     let mut users = ids(&files.passwd);
     let mut groups = ids(&files.group);
+    // Ids to avoid count as taken, under names no account can have.
+    for id in avoid {
+        users.insert(format!(":avoid:{id}"), *id);
+        groups.insert(format!(":avoid:{id}"), *id);
+    }
     let mut created: BTreeMap<usize, Vec<Account>> = BTreeMap::new();
     for pass in ["g", "u"] {
         for (owner, line) in lines {

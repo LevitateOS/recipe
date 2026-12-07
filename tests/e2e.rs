@@ -356,6 +356,9 @@ fn host_command(recipes: &Path) -> Command {
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_CACHE_HOME", root.join("cache"))
+        // No mirror unless a case serves one (`e2e/mirror.rs`): a fixture
+        // never reaches the LevitateOS mirror.
+        .env("RECIPE_MIRRORS", "")
         .arg("--package-root")
         .arg(root.join("data/recipe"));
     command
@@ -437,3 +440,6 @@ mod target_metadata;
 
 #[path = "e2e/needs.rs"]
 mod needs;
+
+#[path = "e2e/mirror.rs"]
+mod mirror;

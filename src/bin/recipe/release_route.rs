@@ -93,6 +93,9 @@ fn target(cli: &Cli) -> Result<Target> {
         });
     }
     let roots = roots()?;
+    // Accounts go into this computer's settings and the other root's own
+    // account files alike (`system::share_accounts`).
+    system::share_accounts(&roots.booted, &roots.other_name);
     Ok(Target {
         root: roots.other.clone(),
         state_root: roots.booted.clone(),
@@ -180,6 +183,8 @@ impl BaseDone {
 
 /// Replace the root's `base` with the release's base tree.
 fn apply_base(folder: &Path, release: &release::Release, target: &Target) -> Result<BaseDone> {
+    // The staging folder is the first write into the root.
+    super::recab_lock::before_write()?;
     let dir = release::staging(&target.root)?;
     let result = (|| -> Result<BaseDone> {
         eprintln!("Unpacking the release's base...");
@@ -447,6 +452,7 @@ fn apply(cli: &mut Cli, folder: &Path) -> Result<()> {
     // 3. The effects, once.
     step(&mut record, "effects")?;
     step_event(cli, 4, "Rebuilding the root's caches");
+    super::recab_lock::before_write()?;
     let mut effects = effects(cli, &root, &receipt);
     // A change waiting in Recipe's A/B record for a package the release has
     // just replaced is done with: written again after a copy, it would bring

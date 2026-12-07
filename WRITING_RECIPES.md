@@ -214,7 +214,9 @@ or file and `licence*` for licence files.
 
 The download goes into Recipe's download store, named by its SHA-256, and is
 done when the file is there and matches. The offline cache (`RECIPE_CACHE_DIR`,
-`/usr/share/recipe/cache`) is used first. An archive is unpacked into its own
+`/usr/share/recipe/cache`) is used first, then the URL, then the mirror
+(`RECIPE_MIRRORS`, by default the LevitateOS mirror) when the URL no longer
+serves the pinned file (README, "Mirror"). An archive is unpacked into its own
 folder (the endings `.tgz`, `.txz`, `.tbz2` and `.tzst` count; `.tar` and `.apk`
 stay single files), an `rpm` source natively without scripts, a `git` source is
 checked out at `commit`. In `build(src, out)`, `src.NAME` is the path of the

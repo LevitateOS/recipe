@@ -26,6 +26,11 @@ pub struct ExecutionOptions {
     pub(crate) network_hosts: Vec<String>,
     /// Cumulative transmitted and received network bytes per invocation.
     pub(crate) network_max_bytes: u64,
+    /// The mirrors a pinned download falls over to (`crate::mirrors`):
+    /// base URLs, `RECIPE_MIRRORS` or the built-in LevitateOS mirror. Not
+    /// part of `NEEDS.network` and not part of any identity.
+    #[serde(default)]
+    pub mirrors: Vec<String>,
     /// Name the worker's bytes and those of the Ginux files (CLI, helper,
     /// image tool, runtime) in the retained-result identity, on top of the
     /// declared behaviour versions (`crate::identity`), so only
@@ -71,6 +76,7 @@ impl Default for ExecutionOptions {
             storage_max_bytes: None,
             network_hosts: Vec::new(),
             network_max_bytes: 8 * 1024 * 1024 * 1024,
+            mirrors: crate::mirrors::from_env(),
             exact_identity: false,
             package_prefix: None,
             host_libc: crate::clibrary::detect().libc.into(),
@@ -130,6 +136,7 @@ impl ExecutionOptions {
                 crate::domain::MAX_NETWORK_ENDPOINTS
             );
         }
+        crate::mirrors::parse(&self.mirrors)?;
         Ok(())
     }
     /// Largest export archive: the stored bytes plus tar headers per object.

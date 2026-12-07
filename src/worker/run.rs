@@ -192,10 +192,21 @@ pub fn run_worker() -> Result<()> {
             .then(|| crate::worker::records::NetworkGrant {
                 pins: Default::default(),
                 max_bytes: request.options.execution.network_max_bytes,
+                unavailable: Vec::new(),
+                mirror: None,
             })
     });
     if let Some(network) = network
-        && let Err(error) = crate::helpers::acquire::net::install(&network.pins, network.max_bytes)
+        && let Err(error) = crate::helpers::acquire::net::install(
+            &network.pins,
+            &network.unavailable,
+            network.mirror.as_ref(),
+            network.max_bytes,
+        )
+        .and_then(|()| match &network.mirror {
+            Some(mirror) => crate::mirrors::set_worker(mirror.bases.clone()),
+            None => Ok(()),
+        })
     {
         let failure = request_failure(format!("cannot install the network rule: {error:#}"));
         return write_result(result_file, &invocation_id, Err(failure));

@@ -21,6 +21,8 @@ mod cli;
 mod commands;
 #[path = "recipe/metadata.rs"]
 mod metadata;
+#[path = "recipe/recab_lock.rs"]
+mod recab_lock;
 #[path = "recipe/release_route.rs"]
 mod release_route;
 #[path = "recipe/runtime.rs"]
@@ -60,6 +62,9 @@ fn run() -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    // First, while the process has one thread and no child: a lock recab
+    // passed down (RECAB_LOCK_FD) is adopted and leaves the environment.
+    recab_lock::adopt();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

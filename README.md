@@ -74,6 +74,36 @@ store), then ends as every system change does: the root's effects and library
 cache, once, after all such parts (a failure is a warning; the parts stay
 written). Until that has succeeded, the part is reported as not done.
 
+**Accounts.** On A/B, `/etc` is this computer's settings, shared by both roots
+(an overlay over the booted root). When `/run/recab/settings` says `shared`,
+a change into the other root gives file owners the ids their names have in the
+running `/etc`, and an account it adds goes into both places with the same
+name and id: the running `/etc` and
+the other root's own `etc/` files, so that root also starts without the shared
+settings. A new id is free in both. Recipe writes the running `/etc` under the
+account lock: first `/etc/.pwd.lock` (which glibc and shadow-utils tools such as
+`passwd` and `useradd` honour), then all four `group+`, `gshadow+`, `passwd+`
+and `shadow+` files, created exclusively in that order (BusyBox's `passwd` and
+`adduser` on AcornOS take only these). If one of them exists for 3 seconds,
+Recipe removes the ones it made and stops: another program is changing
+accounts, or a crashed one left it. Only then does it read the files, check
+again that the ids are still free, and rename each new file over the old one.
+One risk remains: BusyBox reads the old file before it takes `FILE+`, so a
+BusyBox `passwd` that read it just before Recipe's rename writes back its copy
+without Recipe's new line; the next system change adds the account again. At a boot whose settings are `temporary` or
+`locked`, accounts go into the other root's own files only, and Recipe says so.
+
+**recab's lock and the marks.** recab and Recipe share `/run/lock/recab.lock`.
+A change into the other root (`install`, `update`, `remove`, `apply-release`)
+takes it first, then Recipe's change lock, and waits for a `recab copy` or
+`update` that holds it (it prints that command's line). `recab update` passes
+its lock to the Recipe it runs (`RECAB_LOCK_FD`), and Recipe passes it to the
+`recab` commands it runs. `installed` and `state` never wait: while either lock
+is busy they report without writing again what a copy wiped. Before the first
+write into the other root Recipe runs `recab other-check` (its line is shown;
+its refusal stops the change), and after the last, also after a failed write,
+`recab other-written`, so recab knows the root changed.
+
 A system without `recab.immutable` on its kernel command line has one root, the
 running one, and no recab. `--system` there writes the change into that root with
 its receipt (`/usr/lib/recipe/system.json`), with no A/B record and no call to
@@ -201,6 +231,23 @@ entries the release replaced are dropped. With `--json`, step lines
 (`{"event":"step","n":2,"of":4,"text":...}`) and `{"event":"failed","error":...}`
 precede the result object.
 
+After a release, a program installed on top of the base may need a library the
+new base no longer has (most of all after a base move, such as AcornOS from one
+Alpine branch to the next). `recipe --system check-libraries` lists them: for
+every installed package but `base`, each 64-bit ELF file whose `DT_NEEDED`
+libraries resolve nowhere in the root (its own `RUNPATH`/`RPATH`, its own folder
+and the package's folders that hold a file of that name, the loader paths of
+`etc/ld.so.conf` or `etc/ld-musl-<arch>.path`, the default folders). The way
+forward of a catalog program is `recipe --system remove NAME && recipe --system
+install NAME`, which builds it again against the root's libraries; of a release
+group (its recipe is in the base's release recipes) it is the next release,
+because reinstalling the same pins changes nothing. It reads only each file's
+ELF headers, dynamic section and string table, and runs nothing; `--json` prints
+`{"schema_version": 1, "broken": [...]}`. `recupdate after-update` runs it once
+per release at boot and writes `/var/lib/recupdate/after-update.json`;
+`installed` shows that file's findings when they are for the installed release
+(`broken_libraries` in JSON, `null` without them) and does not run the check.
+
 `RECIPE_TIMING=1` prints how long each stage of a system change and of each host
 run takes. A system change's producer outputs are moved, not copied: out of the run
 directory into publication, and from publication into the root, when the scratch
@@ -277,6 +324,41 @@ find the cache). Both run as an unprivileged identity, so only files everyone ma
 read are used. The cache is
 not an input and changes no saved-state identity. With a cache present, a `NEEDS.network` host that
 cannot be resolved is left out with a warning rather than failing the run.
+
+## Mirror
+
+A pinned download (`download`, `download_exact`, every `SOURCES` file and every
+pin) is tried in this order: the offline cache, the pinned URL (with the retries
+for transient failures), then each mirror. A mirror holds files by content, at
+`<base>/sha256-<first two hex digits>/<hex>`. The built-in mirror is the
+LevitateOS mirror, `https://github.com/LevitateOS/mirror/releases/download`
+(GitHub release assets; its downloads redirect to `release-assets.githubusercontent.com`
+or `objects.githubusercontent.com`, which the mirror grant carries).
+`RECIPE_MIRRORS` replaces the list: space-separated `https://` base URLs (or
+`http://` on a loopback address), at most 2; empty turns the mirror off.
+
+The mirror is tried only when the pinned URL failed in a way that means the file
+moved: an HTTP error answer, a connection, TLS or name failure after the retries,
+a declared host whose name did not resolve, a redirect to a host the recipe did
+not declare, or bytes that do not match the pin. An interruption, a local write
+error, the run's byte limit or a URL whose own host the recipe did not declare
+ends the run as before. Bytes a mirror serves are checked against the pin like
+any download; a mirror that serves wrong bytes is skipped for the next one. A
+mirror hit prints one line, `FILE from the LevitateOS mirror github.com (REASON)`.
+When every source fails, the error lists each URL tried with its answer, and the
+way forward.
+
+A recipe without a `NEEDS.network` need gets no mirror. With one, the mirror's
+hosts are resolved into endpoints of their own, outside the 8 the recipe may
+declare; they are not part of `NEEDS.network`, a caller's narrowing never sees
+them, and they enter no saved-state identity. In a host run only the mirror
+download path may reach them. In a Ginux run the shared network admits any
+address on a granted port, so the mirror is used only when every port it needs
+is one `NEEDS.network` already declares (443 for the LevitateOS mirror);
+otherwise it is left out of that run with a line saying so, and the mirror never
+opens a port for recipe code. A mirror host that cannot be
+resolved is left out with a warning; with a mirror present, a declared host that
+cannot be resolved is left out too, and its downloads fall over to the mirror.
 
 A download that fails the way a network does (a name lookup, a refused, reset or
 timed-out connection, a body cut off, HTTP 408, 425, 429, 500, 502, 503, 504) is

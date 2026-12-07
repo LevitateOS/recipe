@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A pinned download falls over to a mirror when its URL no longer serves the file: the offline cache, then the URL, then each mirror at `<base>/sha256-<first two hex digits>/<hex>`. The built-in mirror is the LevitateOS mirror (GitHub release assets in `LevitateOS/mirror`); `RECIPE_MIRRORS` replaces the list (at most 2, empty turns it off). The fallback follows a failure that means the file moved (an HTTP error answer, a connection, TLS or name failure after the retries, a declared host that did not resolve, a redirect to an undeclared host, bytes that do not match the pin), never an interruption, a write error, the byte limit or an undeclared URL host. Mirror endpoints are Recipe's own, outside `NEEDS.network`, and enter no saved-state identity; a Ginux run uses a mirror only on ports `NEEDS.network` already declares. With a mirror present, a declared host that cannot be resolved is left out with a warning instead of failing the run. When every source fails, the error lists each attempt and the way forward.
+
 ### Fixed
 
 - A run's network byte cap has room for more than the payload: it is the declared bytes (and a group's pins) plus 64 KiB per file (TLS handshake, HTTP headers, a redirect) plus a quarter of the payload (retries, record framing), one rule for Ginux runs, which count every byte sent and received, and host runs (`docs/recipe-format.md`, section 2.1). A package group no longer fails near the end of its pinned downloads with "Disk quota exceeded"; `SOURCES` recipes get the same allowance on top of their declared `network_max_bytes`. A transfer stopped by the cap now says that the run's network byte limit was reached, with the cap and the fields that set it.

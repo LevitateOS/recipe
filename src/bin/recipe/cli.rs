@@ -366,6 +366,13 @@ pub(crate) enum Commands {
         release: PathBuf,
     },
 
+    /// With --system: list the installed programs that need a library the root no longer has (reads files, runs nothing)
+    #[command(
+        name = "check-libraries",
+        after_help = "Examples:\n  recipe --system check-libraries\n  recipe --system check-libraries --json\n  recipe --system --root /mnt check-libraries\n\nFor every installed package but the base (and the reserved effects and\nprevious-kernel entries), reads each 64-bit ELF file it installed and lists the\nDT_NEEDED libraries that resolve nowhere in the root: not in the file's own\nRUNPATH or RPATH ($ORIGIN included), not in the loader paths (etc/ld.so.conf and\nits includes, etc/ld-musl-<arch>.path) and not in lib64, usr/lib64, lib, usr/lib\nor usr/local/lib. An OS release that moves the base to a newer branch can leave\nsuch programs behind; the way forward of each is to remove it and install it\nagain, which builds it against the root's libraries. --json prints\n{\"schema_version\": 1, \"broken\": [{\"package\", \"file\", \"missing\", \"way_forward\"}]}.\nThe exit status is 0 whether or not something is broken. 'recipe --system\ninstalled' shows the same findings."
+    )]
+    CheckLibraries,
+
     /// Show what a recipe declares, read without running it
     #[command(
         after_help = "Examples:\n  recipe info kitty\n  recipe info ./recipes/kitty.rhai --json\n\nReads the declarations (PACKAGE, SOURCES, FILES, PACKAGES with the pins file, ...)\nand refuses an old recipe form with the line to change. --json prints the entry\n'recipe list --json' gives for it."

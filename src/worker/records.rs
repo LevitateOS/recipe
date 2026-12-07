@@ -54,7 +54,10 @@ use serde::{Deserialize, Serialize};
 // progress are lines; the result names its invocation.
 // 15: the network grant is its own request field for both runtimes
 // (`network`); the offline cache of a Ginux run is a copy of the declared
-// pins.
+// pins. The optional `network.mirror` (the mirrors, `crate::mirrors`) came
+// later under 15: coordinator and worker are one binary, and the version is
+// part of every saved result's identity (`crate::identity`), which the
+// mirror must not change.
 pub const RECORDS_VERSION: u32 = 15;
 
 /// Longest line record, newline included. Derived from the record bounds
@@ -184,15 +187,47 @@ pub struct HostRun {}
 pub struct NetworkGrant {
     pub pins: std::collections::BTreeMap<String, Vec<String>>,
     pub max_bytes: u64,
+    /// Declared `HOST:PORT`s whose name did not resolve when the run
+    /// started (dropped because an offline cache or a mirror can serve their
+    /// pinned files instead).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<String>,
+    /// The mirrors a pinned download falls over to (`crate::mirrors`), when
+    /// any resolved: reached only by that fallback, never by recipe code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorGrant>,
+}
+
+/// The mirrors of a run: the bases tried in order, and each mirror
+/// `host:port` (the mirror hosts and the asset hosts their downloads
+/// redirect to) to its one pinned address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorGrant {
+    pub bases: Vec<String>,
+    pub pins: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn check_network(network: &NetworkGrant) -> Result<(), RecordError> {
-    if network.pins.len() > crate::domain::MAX_NETWORK_ENDPOINTS
+    let limit = crate::domain::MAX_NETWORK_ENDPOINTS + crate::mirrors::MAX_MIRROR_ENDPOINTS;
+    let mirror_pins = network
+        .mirror
+        .as_ref()
+        .map_or(0, |mirror| mirror.pins.len());
+    if network.pins.len() + mirror_pins > limit
         || network
             .pins
             .values()
             .any(|pins| pins.is_empty() || pins.len() > crate::domain::MAX_NETWORK_ENDPOINTS)
         || network.max_bytes == 0
+        || network.unavailable.len() > crate::domain::MAX_NETWORK_ENDPOINTS
+        || network.mirror.as_ref().is_some_and(|mirror| {
+            mirror.bases.is_empty()
+                || crate::mirrors::parse(&mirror.bases).is_err()
+                || mirror.pins.is_empty()
+                || mirror.pins.len() > crate::mirrors::MAX_MIRROR_ENDPOINTS
+                || mirror.pins.values().any(|pins| pins.len() != 1)
+        })
     {
         return Err(RecordError::invalid("invalid network grant"));
     }

@@ -131,7 +131,8 @@ impl InvocationLog {
                 None => serde_json::Value::Null,
             },
             "execution_mode": if prepared.contract.is_some() { "ginux" } else { "host" },
-            "pinned_endpoints":prepared.network.endpoints, "host_endpoints":prepared.network.host_endpoints});
+            "pinned_endpoints":prepared.network.endpoints, "host_endpoints":prepared.network.host_endpoints,
+            "mirrors":prepared.network.mirror_bases, "mirror_endpoints":prepared.network.mirror_endpoints});
         let bytes = serde_json::to_vec(&record)?;
         anyhow::ensure!(
             bytes.len() <= MAX_RESULT_BYTES as usize,

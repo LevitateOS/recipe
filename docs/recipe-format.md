@@ -296,7 +296,15 @@ How a source arrives:
 
 - The download goes into Recipe's download store, named by its SHA-256. A
   source is downloaded when its file is there and matches. The offline cache
-  (`RECIPE_CACHE_DIR`, `/usr/share/recipe/cache`) is used first, as today.
+  (`RECIPE_CACHE_DIR`, `/usr/share/recipe/cache`) is used first, then the
+  `url`, then each mirror (`RECIPE_MIRRORS`; by default the LevitateOS mirror,
+  `https://github.com/LevitateOS/mirror/releases/download`), at
+  `<base>/sha256-<first two hex digits>/<sha256>`. A mirror is tried only when
+  the URL failed in a way that means the file moved (an HTTP error answer, a
+  connection, TLS or name failure after the retries, a declared host that did
+  not resolve, a redirect to an undeclared host, bytes that do not match the
+  pin). Its bytes are checked against `sha256` like any download. The mirror
+  is not part of `NEEDS.network` and of no identity (the README, "Mirror").
 - An archive (by `format`, else by the file name's ending) is unpacked into
   its own folder. An `rpm` source is unpacked natively, without scripts, like
   `target_extract_rpm`. Anything else stays one file.
@@ -494,6 +502,8 @@ networkmanager e94d73bfaeceed7cbae6c10d7197ac7258a6b32b158117c84c2f91f32fcff92b 
   `LICENCE` is the rest of the line (it may contain spaces), `-` when not
   known. The file name is the last part of the URL. A `.i686.rpm` URL is a
   32-bit package.
+- A pin is fetched like a `SOURCES` file (section 2.4): the offline cache, the
+  URL, then the mirrors, by its SHA-256.
 
 Two things the generator writes into the recipe text today have to move,
 because it no longer edits recipes:

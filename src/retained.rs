@@ -243,6 +243,9 @@ impl Retained {
             storage_max_bytes,
             network_hosts,
             network_max_bytes,
+            // The digest pins the bytes; where they came from does not
+            // change what the saved files mean.
+            mirrors: _,
             // Presentation and deadlines do not change what the saved files
             // mean.
             machine_events: _,
