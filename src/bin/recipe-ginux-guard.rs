@@ -117,7 +117,10 @@ mod shape {
     pub const PROFILE: &str = "balanced";
     pub const BACKEND: &str = "ptrace-native";
     pub const ACCESS_ID: i64 = 1000;
-    pub const CATALOG: i64 = 2;
+    /// Ginux's configured namespace (`CONFIGURED_CATALOG_VERSION`), not the
+    /// base catalog 2: the base lacks `execveat`, `sigaltstack` and
+    /// `sched_getaffinity`, which `syscall.*` must be able to allow.
+    pub const CATALOG: i64 = 1002;
     pub const ALLOW: [&str; 9] = [
         "syscall.*",
         "filesystem.path.read",

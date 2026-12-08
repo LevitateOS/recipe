@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 pub enum RuntimeKind {
     /// Upstream's public instance lifecycle (`ginux import`, `inject`,
     /// `start --wait`, `status`, `extract`, `delete`; `crate::launch`), the
-    /// native configured runtime under catalog 2.
+    /// native configured runtime under catalog 1002.
     PublicLifecycle,
 }
 
@@ -46,23 +46,23 @@ impl RuntimeKind {
     pub const fn pins(self) -> &'static Pins {
         match self {
             // The build-base digests Ginux must report for the derived contract, with and
-            // without an outbound grant, under catalog 2. Each change is reviewed: for every
+            // without an outbound grant, under catalog 1002. Each change is reviewed: for every
             // `allow`/`deny` selector, `ginux inspect` and `ginux explain` on the two
             // declaration-only configs ([`inspection_config`]); the review is recorded here.
-            // Public-lifecycle cutover (LevitateOS/ginux 8f4d53ba): catalog 1002 → 2; the
-            // configured operations lstat, readv, pipe, nanosleep, sendfile, link and
-            // rt_sigpending are not in catalog 2; selectors unchanged; both digests change.
-            // Derived for catalog 2 against LevitateOS/ginux 5ca4e54b (docs/ginux-cutover-design.md,
-            // section 6), twice and independently with the same results: Recipe's
-            // managed-integration CI run 45298702489 (Ginux 5ca4e54b, Recipe 66d046f), whose
-            // "build-base digest changed" error reported the offline digest for 91 cases and the
-            // network digest for 9, and a by-hand render of `inspection_config` against Ginux
-            // 1dd255ac (same contract code) validated with both `ginux validate` and
-            // `instance-validate`. Port lists do not change the digest.
+            // Catalog 1002 is Ginux's configured namespace: the base catalog 2 plus
+            // `CONFIGURED_OPERATIONS` (`ginux_contract::CONFIGURED_CATALOG_VERSION`). The base
+            // catalog lacks `execveat` (322), `sigaltstack` (131) and `sched_getaffinity` (204),
+            // which a `syscall.*` allow must admit for a Rust toolchain to run its worker; 1002
+            // adds them without changing the base catalog 2 or any selector.
+            // Derived for catalog 1002 against LevitateOS/ginux 127eabd7, twice and independently
+            // with the same results: Recipe's `inspect` on a recipe without and one with
+            // `NEEDS.network`, whose "build-base digest changed" error reported the offline and
+            // network digests, and a by-hand render of `inspection_config` validated with
+            // `ginux validate`. Port lists do not change the digest.
             RuntimeKind::PublicLifecycle => &Pins {
-                catalog: 2,
-                base_digest_network: "5c382b108027c3f9c3c2aaa371f4a1f5fad3e2bd60b2a33102a878cfcf4fe12d",
-                base_digest_offline: "a52529e93a62357d55d955628eecc5e15feb91802e6f2645ace20dfde11056a9",
+                catalog: 1002,
+                base_digest_network: "e1caa1c696f8f2e6f63ae46cb65368e282aaccd000313edec2ab6a3a197514da",
+                base_digest_offline: "32f20da74ff995f4cb15990d1b57c7f8a07cba293be459fce2841f37ff78ec00",
             },
         }
     }
