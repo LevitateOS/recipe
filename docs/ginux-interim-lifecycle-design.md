@@ -293,6 +293,13 @@ fd 6 for the whole run so `start`/`delete`/`import` wait (all take the lock). Pr
    what host uid 65534 (the workload identity, helper:399-401) can read, so a resolver bug cannot
    disclose host files. Non-dumpable blocks ptrace by other 65534 processes. (Skipped when not root,
    so unit tests run unprivileged.)
+
+   *Superseded:* this identity drop was removed from `export-tree`. An instance tree is a build
+   output that mixes owners (the root, apk-installed files, workload-created files), and no single
+   unprivileged identity can read all of it, so the exporter now reads as the identity it started
+   with, root included, and only applies best-effort non-dumpable/no-new-privileges. The
+   `openat2` resolution rules and inode checks below are unchanged and still bound every lookup to
+   the tree; only the reader's uid differs. `inject-tree` keeps the drop.
 3. Every lookup is `openat2(parent_fd, name, how)` with `resolve = RESOLVE_BENEATH |
    RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`, flags
    `O_NOFOLLOW|O_CLOEXEC` plus `O_DIRECTORY|O_RDONLY` for directories or
