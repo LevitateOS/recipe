@@ -268,6 +268,7 @@ impl Run {
             pipe.map(|pipe| {
                 std::thread::Builder::new()
                     .spawn(move || drain(pipe, stream, route, keep, &tail, &over_limit))
+                    .map_err(|error| format!("{error} {}", spawn_context()))
             })
         };
         let stdout = reader(
@@ -330,7 +331,7 @@ impl Run {
         }
 
         let mut collect = |thread: Option<
-            std::io::Result<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+            Result<std::thread::JoinHandle<std::io::Result<Vec<u8>>>, String>,
         >| {
             match thread {
                 None => Vec::new(),
@@ -379,6 +380,42 @@ impl Run {
             tail,
         })
     }
+}
+
+/// The process state a thread spawn failure (`EAGAIN`) is usually attributed
+/// to, as one compact parenthetical for the error message: pid, live thread
+/// count, `RLIMIT_NPROC` soft/hard, and open descriptors. Every field is
+/// best-effort so a read failure shows `?` and never masks the spawn error.
+fn spawn_context() -> String {
+    let threads = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:"))
+                .and_then(|count| count.trim().parse::<usize>().ok())
+        });
+    let (soft, hard) = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|limits| {
+            let line = limits
+                .lines()
+                .find(|line| line.starts_with("Max processes"))?;
+            let mut fields = line["Max processes".len()..].split_whitespace();
+            Some((fields.next()?.to_owned(), fields.next()?.to_owned()))
+        })
+        .unwrap_or_else(|| ("?".to_owned(), "?".to_owned()));
+    let fds = std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|dir| dir.count());
+    let show =
+        |value: Option<usize>| value.map_or_else(|| "?".to_owned(), |value| value.to_string());
+    format!(
+        "(pid={}, threads={}, nproc={soft}/{hard}, fds={})",
+        std::process::id(),
+        show(threads),
+        show(fds),
+    )
 }
 
 fn apply_environment(command: &mut Command) {
