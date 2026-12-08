@@ -144,7 +144,9 @@ pub(crate) fn prepare_tree(
             let item = item?;
             entries += 1;
             if entries > max_entries {
-                bail!("duplicate or excessive export entries");
+                bail!(
+                    "the outputs hold more than NEEDS.storage_max_objects = {max_entries} entries"
+                );
             }
             let member = item
                 .path()
@@ -315,8 +317,14 @@ pub(crate) fn prepare(
         if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() && !kind.is_hard_link() {
             bail!("unsupported export entry kind at {path}");
         }
-        if seen.len() >= max_entries || seen.contains_key(path) {
-            bail!("duplicate or excessive export entries");
+        if seen.len() >= max_entries {
+            bail!(
+                "the export holds more than NEEDS.storage_max_objects = {max_entries} entries \
+                 (the whole archive taken out of the run counts, /work and /out)"
+            );
+        }
+        if seen.contains_key(path) {
+            bail!("duplicate export entry: {path}");
         }
         // Reject both orders of a non-directory parent/child conflict, including
         // unselected entries. Symlinks are never traversed during publication.
