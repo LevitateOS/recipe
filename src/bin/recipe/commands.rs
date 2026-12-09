@@ -67,6 +67,12 @@ fn changed_package(command: &Commands) -> Option<String> {
 }
 
 pub(crate) fn execute(mut cli: Cli) -> Result<()> {
+    // A front end that stops a change by closing its standard input
+    // (through the root helper, which cannot signal it): one watcher per
+    // process, feeding the same latch the signal handlers set.
+    if cli.stop_on_stdin_close {
+        bin_support::start_stop_on_stdin_close();
+    }
     // The runtime commands need no package root, recipes or Ginux.
     if let Commands::Runtime { command } = &cli.command {
         return runtime::execute(command, &cli);
@@ -98,8 +104,14 @@ pub(crate) fn execute(mut cli: Cli) -> Result<()> {
         .flatten();
     let result = run(cli);
     if let Some(recipe) = changed {
-        // For a front end: how the change ended, as the last event.
-        eprintln!("{}", bin_support::final_event(&recipe, &result));
+        // For a front end: how the change ended, as the last event. The
+        // write is ignored when it fails: the front end is gone, which is
+        // itself a stop, and must not panic over the failed event.
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}",
+            bin_support::final_event(&recipe, &result)
+        );
     }
     result
 }

@@ -723,6 +723,13 @@ reports (recipe, phase, what, done, total). The last event of a run is done
 refused field of a failed install is gone: the native runtime's audit lines do
 not name the denied address.
 Build progress inside a step is not reported. There is no agent event.
+.TP
+.B --stop-on-stdin-close
+Stop a changing command at its next safe point when its standard input
+closes: how a graphical front end stops a run through the root helper, which
+cannot signal it. Bytes read on standard input are reserved and thrown away.
+A stop ends the command with the cancelled failure and exit 143, as a signal
+does. Reads ignore it.
 .SH FINISHED RUN
 download, build, install, update, remove and cleanup print one result at the end
 (when stdout is a terminal, a readable summary; with --json or when piped, JSON;

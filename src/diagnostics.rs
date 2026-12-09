@@ -12,7 +12,8 @@
 //!   that must not enter the diagnostic budget. In the worker it reaches only
 //!   the supervisor log.
 //!
-//! This module depends on nothing else in the crate.
+//! This module depends on nothing else in the crate but `cancellation`,
+//! which owns the stop latch a lost front end sets.
 
 use std::io::Write;
 use std::sync::OnceLock;
@@ -49,11 +50,15 @@ pub fn write(stream: Stream, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Write one recipe line to the diagnostic stream. A failed write is not
 /// reported here: the worker sink remembers transport failures itself and
-/// refuses to report success.
+/// refuses to report success. A failed write to the process's own stderr
+/// means the front end is gone, so the stop latch is set: the change stops
+/// at its next safe point instead of running unseen.
 pub fn line(message: &str) {
     let mut bytes = message.as_bytes().to_vec();
     bytes.push(b'\n');
-    let _ = write(Stream::Recipe, &bytes);
+    if write(Stream::Recipe, &bytes).is_err() {
+        crate::cancellation::note_front_end_gone();
+    }
 }
 
 /// `format!`-style [`line`].

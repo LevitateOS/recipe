@@ -97,7 +97,7 @@ pub fn default_destination(
 /// Entry points used only by this crate's own binaries and integration tests.
 #[doc(hidden)]
 pub mod bin_support {
-    pub use crate::cancellation::{install_cli_handlers, signal};
+    pub use crate::cancellation::{install_cli_handlers, signal, start_stop_on_stdin_close};
     pub use crate::core::output::{info, warning};
     pub use crate::domain::WORKER_ENTRY_ARG;
     pub use crate::helpers::internal::hash::{FileHashes, compute_all_hashes};

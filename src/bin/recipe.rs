@@ -68,7 +68,10 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            // The write is ignored when it fails: with the reader gone the
+            // stop is already recorded, and this line must not panic over it.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Error: {error:#}");
             let signal = levitate_recipe::bin_support::signal();
             std::process::ExitCode::from(if signal != 0 {
                 (128 + signal) as u8

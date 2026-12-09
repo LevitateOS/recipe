@@ -176,6 +176,15 @@ pub(crate) struct Cli {
     #[arg(help_heading = "Output")]
     pub(crate) machine_events: bool,
 
+    /// Stop a changing command at its next safe point when its standard
+    /// input closes: how a graphical front end stops a run through the root
+    /// helper, which cannot signal it. Bytes read on standard input are
+    /// reserved and thrown away. A stop ends the command with the `cancelled`
+    /// failure and exit 143, as a signal does. Reads ignore it.
+    #[arg(long, global = true)]
+    #[arg(help_heading = "Output")]
+    pub(crate) stop_on_stdin_close: bool,
+
     /// Keep this file current with the running recipe's `progress()` reports (one JSON object, replaced atomically at most once a second).
     #[arg(long, global = true, value_name = "PATH")]
     #[arg(help_heading = "Output")]
