@@ -69,7 +69,7 @@ flate2 = "1.0"
 xz2 = "0.1"
 bzip2 = "0.5"
 zstd = "0.13"
-zip = "2.2"
+zip = "9"
 
 [package.metadata.generate-rpm]
 assets = [

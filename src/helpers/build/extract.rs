@@ -308,11 +308,12 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult
             .by_index(i)
             .map_err(|e| format!("zip entry error: {}", e))?;
 
+        let raw_name = String::from_utf8_lossy(file.name_raw()).into_owned();
         let path = file
             .enclosed_name()
-            .ok_or_else(|| format!("zip contains unsafe path: {}", file.name()))?;
+            .ok_or_else(|| format!("zip contains unsafe path: {raw_name}"))?;
         if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(format!("zip contains unsafe path: {}", file.name()).into());
+            return Err(format!("zip contains unsafe path: {raw_name}").into());
         }
         let outpath = dest.join(path);
         ensure_no_symlink_components(dest, &outpath)?;
