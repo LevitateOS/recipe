@@ -76,7 +76,7 @@ pub(crate) fn execute(mut cli: Cli) -> Result<()> {
         return Ok(());
     }
     match &cli.command {
-        Commands::ApplyRelease { folder } => anyhow::bail!(
+        Commands::ApplyRelease { folder, .. } => anyhow::bail!(
             "apply-release changes a system root: recipe --system apply-release {}",
             folder.display()
         ),

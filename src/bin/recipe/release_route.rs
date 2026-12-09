@@ -5,7 +5,8 @@
 //! `--root DIR`.
 //!
 //! 1. The manifest is read and checked against the root (its os-release
-//!    `ID`, and a serial not lower than the one the root records), and both
+//!    `ID`, and a serial higher than the one the root records, or the same
+//!    one with --reinstall), and both
 //!    archives against the manifest's SHA-256, before anything changes.
 //! 2. The base: `base.tar.zst` is unpacked into a staging folder in the root
 //!    and replaces the receipt entry `base` (`levitate_recipe::release`,
@@ -246,8 +247,8 @@ fn apply_base(folder: &Path, release: &release::Release, target: &Target) -> Res
     result
 }
 
-pub(crate) fn apply_release(cli: &mut Cli, folder: &Path) -> Result<()> {
-    let result = apply(cli, folder);
+pub(crate) fn apply_release(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
+    let result = apply(cli, folder, reinstall);
     if let Err(error) = &result {
         let line = format!("{error:#}");
         event(
@@ -258,7 +259,7 @@ pub(crate) fn apply_release(cli: &mut Cli, folder: &Path) -> Result<()> {
     result
 }
 
-fn apply(cli: &mut Cli, folder: &Path) -> Result<()> {
+fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     let folder = std::fs::canonicalize(folder)
         .with_context(|| format!("the release folder {} does not exist", folder.display()))?;
     let release = release::read(&folder.join("release.json"))?;
@@ -292,14 +293,19 @@ fn apply(cli: &mut Cli, folder: &Path) -> Result<()> {
     let previous = release::installed(&root)?;
     if let Some(previous) = &previous {
         anyhow::ensure!(
-            m.serial >= previous.serial,
-            "{} runs {} {} (serial {}), which is newer than this release, {} (serial {}); releases are not applied backwards",
+            m.serial > previous.serial || (reinstall && m.serial == previous.serial),
+            "{} runs {} {} (serial {}), which is not older than this release, {} (serial {}); releases are not applied backwards{}",
             target.place,
             previous.os,
             previous.version,
             previous.serial,
             m.version,
-            m.serial
+            m.serial,
+            if reinstall {
+                ""
+            } else {
+                " (pass --reinstall to apply the installed release again)"
+            },
         );
     }
     let receipt = system::read_receipt(&root)?;

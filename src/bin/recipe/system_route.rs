@@ -1016,8 +1016,9 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
                 recover_command(cli, *abandon)?;
                 return Ok(true);
             }
-            Commands::ApplyRelease { folder } => {
+            Commands::ApplyRelease { folder, reinstall } => {
                 let folder = folder.clone();
+                let reinstall = *reinstall;
                 // Into the other root of an A/B system: recab's lock first,
                 // then the change lock, and the marks around the writes.
                 let ab = cli.root.is_none() && immutable();
@@ -1026,7 +1027,7 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
                 }
                 let _change = change_lock(cli, true)?;
                 let _marks = ab.then(super::recab_lock::WriteMarks::new);
-                super::release_route::apply_release(cli, &folder)?;
+                super::release_route::apply_release(cli, &folder, reinstall)?;
                 return Ok(true);
             }
             Commands::RecordBase { release } => {
@@ -1991,7 +1992,7 @@ fn operation_of(cli: &Cli) -> String {
         Commands::Install { recipe, more, .. } => format!("install {}", names(recipe, more)),
         Commands::Update { recipe, .. } => format!("update {}", recipe.display()),
         Commands::Remove { recipe, .. } => format!("remove {}", recipe.display()),
-        Commands::ApplyRelease { folder } => format!("apply-release {}", folder.display()),
+        Commands::ApplyRelease { folder, .. } => format!("apply-release {}", folder.display()),
         Commands::RecordBase { release } => format!("record-base --release {}", release.display()),
         // A report writes the other root of an A/B system again after a
         // copy wiped what Recipe had written there.

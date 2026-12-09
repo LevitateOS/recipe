@@ -389,6 +389,10 @@ pub(crate) enum Commands {
     ApplyRelease {
         /// The fetched release folder.
         folder: PathBuf,
+        /// Apply the release even when it is the installed one (by default the
+        /// installed serial is refused).
+        #[arg(long)]
+        reinstall: bool,
     },
 
     /// With --system --root TREE: record TREE's base tree as the receipt entry `base` (image builders)
