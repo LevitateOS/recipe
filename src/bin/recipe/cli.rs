@@ -400,13 +400,13 @@ pub(crate) enum Commands {
     /// With --system: apply a fetched system release to a root (its base, then its group recipes, then the root's effects)
     #[command(
         name = "apply-release",
-        after_help = "Examples:\n  recipe --system apply-release /var/cache/recupdate/7\n  recipe --system --root /mnt apply-release ./levitateos-7\n\nThe folder holds release.json, base.tar.zst and recipes.tar.zst as 'recupdate\nfetch' leaves them; the signature is checked by the caller, the archives'\nSHA-256 here. The root's entry `base` becomes the release's base tree (files the\nrelease drops are removed, configuration the administrator changed under /etc is\nkept with the new version beside it as NAME.recipe-new, the machine's own files\nand accounts stay), every package the root holds that the release has a recipe\nfor is installed from the release's revision of it, and the effects run once.\nOn an A/B system the other root is written; on a system without A/B, the\nrunning root (an interrupted run is finished by running it again)."
+        after_help = "Examples:\n  recipe --system apply-release /var/cache/recupdate/7\n  recipe --system --root /mnt apply-release ./levitateos-7\n\nThe folder holds release.json, base.tar.zst and recipes.tar.zst as 'recupdate\nfetch' leaves them; the signature is checked by the caller, the archives'\nSHA-256 here. The root's entry `base` becomes the release's base tree (files the\nrelease drops are removed, configuration the administrator changed under /etc is\nkept with the new version beside it as NAME.recipe-new, the machine's own files\nand accounts stay), every package the root holds that the release has a recipe\nfor is installed from the release's revision of it, and the effects run once.\nOn an A/B system the other root is written; on a system without A/B, the\nrunning root (an interrupted run is finished by running it again). The installed\nrelease is taken again, and finished, while 'recipe --system release-state' says\nit is not complete."
     )]
     ApplyRelease {
         /// The fetched release folder.
         folder: PathBuf,
-        /// Apply the release even when it is the installed one (by default the
-        /// installed serial is refused).
+        /// Apply the release even when it is installed completely (by default the
+        /// installed serial is taken only while 'release-state' says it is not complete).
         #[arg(long)]
         reinstall: bool,
     },
@@ -428,6 +428,13 @@ pub(crate) enum Commands {
         after_help = "Examples:\n  recipe --system check-libraries\n  recipe --system check-libraries --json\n  recipe --system --root /mnt check-libraries\n\nFor every installed package but the base (and the reserved effects and\nprevious-kernel entries), reads each 64-bit ELF file it installed and lists the\nDT_NEEDED libraries that resolve nowhere in the root: not in the file's own\nRUNPATH or RPATH ($ORIGIN included), not in the loader paths (etc/ld.so.conf and\nits includes, etc/ld-musl-<arch>.path) and not in lib64, usr/lib64, lib, usr/lib\nor usr/local/lib. An OS release that moves the base to a newer branch can leave\nsuch programs behind; the way forward of each is to remove it and install it\nagain, which builds it against the root's libraries. --json prints\n{\"schema_version\": 1, \"broken\": [{\"package\", \"file\", \"missing\", \"way_forward\"}]}.\nThe exit status is 0 whether or not something is broken. 'recipe --system\ninstalled' shows the same findings."
     )]
     CheckLibraries,
+
+    /// With --system: whether the system release is installed as a whole, or some programs are still the earlier release's
+    #[command(
+        name = "release-state",
+        after_help = "Examples:\n  recipe --system release-state\n  recipe --system release-state --json\n  recipe --system --root /mnt release-state\n\nThe release the root records is complete when every package installed from a\nrelease's recipes is at this release's recipe, the root's caches are rebuilt and no\napply-release of it is cut off. While it is not, apply-release takes the same\nrelease once more without --reinstall and finishes it (recupdate apply, or recab\nupdate on an A/B system, does that). Reads files only, and takes no lock.\n--json prints {\"schema_version\": 1, \"root\", \"os\", \"version\", \"serial\",\n\"unfinished\": [NAME...], \"complete\": BOOL}; unfinished names the packages still at\nan earlier release's recipe. The exit status is 0 either way."
+    )]
+    ReleaseState,
 
     /// With --system: undo or finish a system change that was interrupted (a power cut, a crash)
     #[command(

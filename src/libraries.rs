@@ -19,7 +19,8 @@
 //! [`AFTER_UPDATE_REPORT`]; `recipe --system installed` shows that file ([`recorded`]) and does
 //! not run the check. The way forward of a catalog program is removing it and installing it
 //! again, which builds it against the root's current libraries; a release group (its recipe is
-//! in the base's release recipes) is fixed by the next release instead.
+//! in the base's release recipes) is fixed by the next release instead, or by finishing the
+//! installed one while the group is still an earlier release's.
 
 use crate::system::{BASE_PACKAGE, EFFECTS_PACKAGE, PREVIOUS_KERNEL_PACKAGE, Receipt};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,9 @@ const MAX_PART: u64 = 16 * 1024 * 1024;
 /// The way forward of a release group.
 const RELEASE_GROUP_WAY: &str =
     "the next release fixes this; reinstalling the same pins changes nothing";
+/// The way forward of a release group the root still holds from an earlier release.
+const UNFINISHED_WAY: &str =
+    "this system's release is only partly installed; updating the system again finishes it";
 
 /// One installed file that needs libraries the root does not have.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -80,6 +84,8 @@ pub fn way_forward(package: &str) -> String {
 /// Check every installed package of `receipt` in `root`.
 pub fn check(root: &Path, receipt: &Receipt) -> Report {
     let folders = loader_folders(root);
+    let release = crate::sources::Release::of(root);
+    let unfinished = crate::sources::unfinished(root, receipt);
     let mut broken = Vec::new();
     for package in receipt.packages.values() {
         if [BASE_PACKAGE, EFFECTS_PACKAGE, PREVIOUS_KERNEL_PACKAGE].contains(&package.name.as_str())
@@ -99,11 +105,9 @@ pub fn check(root: &Path, receipt: &Receipt) -> Report {
                     .insert(folder.to_path_buf());
             }
         }
-        let release_group = resolve_in(
-            root,
-            &Path::new(crate::sources::RELEASE_RECIPES).join(format!("{}.rhai", package.name)),
-        )
-        .is_some_and(|found| fs::metadata(root.join(found)).is_ok_and(|m| m.is_file()));
+        let release_group = release
+            .as_ref()
+            .is_some_and(|release| release.carries(&package.name).is_some());
         for (path, entry) in &package.files {
             if entry.kind != "file" && entry.kind != "hardlink" {
                 continue;
@@ -116,7 +120,9 @@ pub fn check(root: &Path, receipt: &Receipt) -> Report {
                     package: package.name.clone(),
                     file: path.clone(),
                     missing,
-                    way_forward: if release_group {
+                    way_forward: if unfinished.contains(&package.name) {
+                        UNFINISHED_WAY.to_owned()
+                    } else if release_group {
                         RELEASE_GROUP_WAY.to_owned()
                     } else {
                         way_forward(&package.name)

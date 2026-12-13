@@ -385,9 +385,9 @@ checks both archives' size and SHA-256 against the manifest before anything chan
    (`NAME.rhai`) is installed from it; one held from the same recipe is skipped,
    one the release lacks stays and is reported. The new base is in place by then
    (step 1 wrote it, or the root had it), so the recipes are the root's own
-   `usr/lib/recipe/release-recipes/` (the same recipes as `recipes.tar.zst`): what
+   `usr/lib/recipe/system-recipes/` (the same recipes as `recipes.tar.zst`): what
    the receipt records, and the release source of every later command. Only a base
-   without that folder has `recipes.tar.zst` unpacked under
+   without release recipes has `recipes.tar.zst` unpacked under
    `/var/lib/recipe/release/SERIAL/` for the apply, removed at its end.
 3. The effects run once, and the library cache is rebuilt.
 
@@ -403,6 +403,25 @@ entries the release replaced are dropped. With `--json`, step lines
 (`{"event":"step","n":2,"of":4,"text":...}`) and `{"event":"failed","error":...}`
 precede the result object.
 
+The installed release itself is refused (`--reinstall` applies it again), except
+while it is not complete in the root: a package installed from a release's recipe is
+still of an earlier release although this one has a changed recipe for it, the root's
+caches are due, or an apply was cut off. Then the same command finishes it.
+`recipe --system release-state [--json]` says so without changing anything
+(`{"schema_version": 1, "root", "os", "version", "serial", "unfinished": [NAME...],
+"complete": BOOL}`).
+
+An update from system release 1.0 goes in two such steps. 1.0's own Recipe lost the
+set-user-ID bits of what it wrote and takes that for an administrator's edit, so it
+would stop at a group with such a file. It looks for the release's group recipes in
+`usr/lib/recipe/release-recipes/`, which every release therefore ships empty: it
+writes the base and leaves every group as it is, and the next update, run by the
+release's own Recipe, installs the groups. The base then holds that empty folder,
+which says that 1.0's Recipe wrote it: files a group still owned with other contents
+are missing from it, so the base is written once more before the groups, the files go
+over to it, and the folder goes. Until then no other change touches a group that
+waits: an install, update or removal of one is refused and names the way forward.
+
 After a release, a program installed on top of the base may need a library the
 new base no longer has (most of all after a base move, such as AcornOS from one
 Alpine branch to the next). `recipe --system check-libraries` lists them: for
@@ -413,7 +432,8 @@ and the package's folders that hold a file of that name, the loader paths of
 forward of a catalog program is `recipe --system remove NAME && recipe --system
 install NAME`, which builds it again against the root's libraries; of a release
 group (its recipe is in the base's release recipes) it is the next release,
-because reinstalling the same pins changes nothing. It reads only each file's
+because reinstalling the same pins changes nothing, or finishing the installed
+release while the group still waits for that. It reads only each file's
 ELF headers, dynamic section and string table, and runs nothing; `--json` prints
 `{"schema_version": 1, "broken": [...]}`. `recupdate after-update` runs it once
 per release at boot and writes `/var/lib/recupdate/after-update.json`;
@@ -1015,7 +1035,8 @@ existing prepared artifacts.
 - The release source, named `system`, is built in: the group recipes of the
   system release run by the root a system change targets (the other root on A/B,
   `/` without A/B, `DIR` with `--system --root DIR`), which that root carries as
-  base files in `usr/lib/recipe/release-recipes/NAME.rhai` (the builder puts them
+  base files in `usr/lib/recipe/system-recipes/NAME.rhai` (in release 1.0
+  `usr/lib/recipe/release-recipes/`; the builder puts them
   there; `apply-release` replaces them with the base). It is read from disk: no
   index, no refresh, and `source remove system` refuses. `source list` and
   `list --json` show it first, with `kind` `release`, `title` "OS-NAME VERSION"
@@ -1042,8 +1063,8 @@ existing prepared artifacts.
     `--any-system` does not lift it. A newer system release brings newer groups;
     a folder of one's own (`source add --path`, or the recipe folder) is not
     restricted.
-  - `recipe updates` never lists a package whose name the release carries: it is
-    at the release's version by definition. `--system update NAME` takes the
+  - `recipe updates` never lists a package whose name the release carries: only a
+    system update changes its version. `--system update NAME` takes the
     release's recipe; a package installed from a release's recipes that the
     current release no longer carries is reported (`"not_in_release": true`,
     `"changed": false`, exit 0) and not updated from anywhere else.

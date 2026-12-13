@@ -98,6 +98,7 @@ pub(super) fn store(cli: &Cli) -> Result<PathBuf> {
                 | Commands::State { .. }
                 | Commands::Updates { .. }
                 | Commands::History
+                | Commands::ReleaseState
                 | Commands::List
         )
     {
@@ -385,7 +386,7 @@ pub(super) fn settle(cli: &Cli, roots: &Roots, skip: Option<&str>) -> Result<Set
                             cli,
                             &site,
                             &other,
-                            recipe,
+                            &sources::recorded(recipe, &roots.other),
                             &change.producer_args,
                             Some(&change.action),
                         )
@@ -1050,6 +1051,19 @@ pub(super) fn write_into(
     args: &[String],
     action: Option<&str>,
 ) -> Result<Written> {
+    release_first(site, held, |names| {
+        // A recipe that cannot be read is the producer's to report.
+        let search = cli.recipes_path.as_deref().or(recipe.parent());
+        let nodes = levitate_recipe::needs::declarations(recipe, search).unwrap_or_default();
+        names.retain(|name| {
+            nodes.iter().any(|node| {
+                node.name() == name
+                    && node
+                        .producer_digest()
+                        .is_ok_and(|digest| digest != held.packages[name].recipe_digest)
+            })
+        });
+    })?;
     let produced = timed("produce", || {
         produce(cli, site.root, held, recipe, args, site.context)
     })?;
@@ -1076,6 +1090,28 @@ pub(super) fn write_into(
     let mut written = written?;
     written.freed += discarded;
     Ok(written)
+}
+
+/// A package that waits for its release to be finished
+/// ([`super::release_route::unfinished_by_1_0`]) changes only with that
+/// release: its update alone would take files with it that the base lacks.
+/// `change` keeps those of them the change is about.
+fn release_first(
+    site: &Site<'_>,
+    held: &Receipt,
+    change: impl FnOnce(&mut Vec<String>),
+) -> Result<()> {
+    let mut names = super::release_route::unfinished_by_1_0(site.root, held);
+    if !names.is_empty() {
+        change(&mut names);
+    }
+    anyhow::ensure!(
+        names.is_empty(),
+        "the system release in {} is only partly installed, and this would change {}, which it still has to update. Finish the release first (`recab update` on an A/B system, `recupdate apply` on one without A/B; no newer release is needed), restart, and run this again.",
+        site.place,
+        names.join(", ")
+    );
+    Ok(())
 }
 
 /// Once for each root, before its first change by a Recipe that knows of
@@ -1329,6 +1365,7 @@ fn remove_from(
         "{} keeps the modules of the kernel this system ran before its last update, which stays as the second boot entry; the next update gives them back to the base and removes them",
         system::PREVIOUS_KERNEL_PACKAGE
     );
+    release_first(site, old, |names| names.retain(|waiting| *waiting == name))?;
     repair_modes(root, old)?;
     let mut plan = system::plan(root, old, &mut [], Some(&name))?;
     let had_session = has_session(root);
@@ -1680,6 +1717,7 @@ fn with_waiting(
         let Some(recipe) = &change.recipe else {
             continue;
         };
+        let recipe = &sources::recorded(recipe, &roots.other);
         let read = || -> Result<Vec<system::Package>> {
             let search = change
                 .producer_args
@@ -1971,6 +2009,10 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
                 let release = release.clone();
                 let _change = change_lock(cli, true)?;
                 super::release_route::record_base(cli, &release)?;
+                return Ok(true);
+            }
+            Commands::ReleaseState => {
+                super::release_route::release_state(cli)?;
                 return Ok(true);
             }
             Commands::CheckLibraries => {

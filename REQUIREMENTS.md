@@ -150,10 +150,27 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   "missing", "way_forward"}]}`; the way forward is `recipe --system remove NAME
   && recipe --system install NAME`, or for a release group (its recipe is in
   the base's release recipes) "the next release fixes this; reinstalling the
-  same pins changes nothing". `recupdate after-update` runs it once per release
+  same pins changes nothing", or while that group waits for its release to be
+  finished, "this system's release is only partly installed; updating the
+  system again finishes it". `recupdate after-update` runs it once per release
   at boot and writes `/var/lib/recupdate/after-update.json`. `installed` (plain
   and A/B) never runs the check: it shows that file's findings when they are
   for the installed serial (`broken_libraries` in JSON, `null` otherwise).
+
+- `apply-release` takes a serial higher than the root's, and the root's own only
+  while that release is not complete in the root or with `--reinstall`. Complete
+  means: no package installed from a release's recipe (`release-recipes`,
+  `system-recipes`, the installer's `default-set/recipes`) whose recipe the
+  root's release carries with another content, no caches due, and on a running
+  root no `apply-release.json` of that serial. `recipe --system release-state
+  [--json]` prints it (`{"schema_version": 1, "root", "os", "version", "serial",
+  "unfinished": [NAME...], "complete": BOOL}`), reads only and exits 0.
+- A release carries its group recipes in `usr/lib/recipe/system-recipes/` and an
+  empty `usr/lib/recipe/release-recipes/`: the Recipe of release 1.0 looks there
+  and leaves every group as it is. While a base record has that empty folder and
+  packages wait, the base is written again before them, and any other change of
+  such a package is refused with the way forward. A file of the new base that a
+  package updated by the same apply owns with other contents becomes the base's.
 
 ## Record schemas
 

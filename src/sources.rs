@@ -45,7 +45,17 @@ pub const RELEASE: &str = "system";
 /// Where a root carries its release's group recipes, relative to the root.
 /// They are base files: the builder puts them there and each applied release
 /// replaces them with its own.
-pub const RELEASE_RECIPES: &str = "usr/lib/recipe/release-recipes";
+pub const RELEASE_RECIPES: &str = "usr/lib/recipe/system-recipes";
+/// Where release 1.0 carries them, and where its Recipe looks for those of
+/// the release it applies. That Recipe takes the set-user-ID bits it lost
+/// itself for an administrator's edit and stops at a group that has them, so
+/// every release ships this folder empty: 1.0's Recipe then leaves all groups
+/// as they are, and the new release's Recipe installs them
+/// ([`unfinished`]). Read only in a root without [`RELEASE_RECIPES`].
+pub const RELEASE_RECIPES_1_0: &str = "usr/lib/recipe/release-recipes";
+/// Where an install medium and the system installed from it keep the recipes
+/// of the programs the installer put in, the same recipes as the release's.
+const MEDIUM_RECIPES: &str = "usr/lib/recsetup/default-set/recipes";
 
 /// The release source of one root: its folder of group recipes, and the
 /// release it belongs to.
@@ -77,10 +87,10 @@ fn os_name(root: &Path) -> Option<String> {
 impl Release {
     /// The release source of the root at `root`, when it carries one.
     pub fn of(root: &Path) -> Option<Release> {
-        let path = root.join(RELEASE_RECIPES);
-        if !path.is_dir() {
-            return None;
-        }
+        let path = [RELEASE_RECIPES, RELEASE_RECIPES_1_0]
+            .iter()
+            .map(|folder| root.join(folder))
+            .find(|path| path.is_dir())?;
         let installed = crate::release::installed(root).ok().flatten();
         let name = os_name(root)
             .or_else(|| installed.as_ref().map(|release| release.os.clone()))
@@ -116,6 +126,45 @@ impl Release {
         let file = self.path.join(format!("{name}.rhai"));
         file.is_file().then_some(file)
     }
+
+    /// The packages of `receipt` this release has a changed recipe for.
+    pub fn changes(&self, receipt: &crate::system::Receipt) -> Vec<String> {
+        crate::release::groups(receipt)
+            .into_iter()
+            .filter(|name| {
+                self.carries(name).is_some()
+                    && !self.carries_same(name, &receipt.packages[name].recipe_digest)
+            })
+            .collect()
+    }
+}
+
+/// The packages the root at `root` still holds from an earlier release than
+/// the one its base is of: installed from a release's recipe, and the root's
+/// release has a changed recipe of that name. Empty once the release is
+/// installed as a whole. A package of a recipe of the person's own is not
+/// one, whatever its name.
+pub fn unfinished(root: &Path, receipt: &crate::system::Receipt) -> Vec<String> {
+    let Some(release) = Release::of(root) else {
+        return Vec::new();
+    };
+    let mut names = release.changes(receipt);
+    names.retain(|name| from_release(&receipt.packages[name].recipe));
+    names
+}
+
+/// A recipe file recorded earlier, as the root at `root` has it now: a
+/// release's copy is the root's current release's of that name when the
+/// recorded one is gone (each release replaces the folder of them).
+pub fn recorded(recipe: &Path, root: &Path) -> PathBuf {
+    if !recipe.is_file()
+        && from_release(recipe)
+        && let Some(name) = recipe.file_stem().and_then(|name| name.to_str())
+        && let Some(current) = Release::of(root).and_then(|release| release.carries(name))
+    {
+        return current;
+    }
+    recipe.to_owned()
 }
 
 /// Whether a catalog entry (`list --json`, or a published index) is a system
@@ -144,15 +193,17 @@ pub fn release_refusal(entry: &serde_json::Value, release: &Release) -> Option<S
 }
 
 /// Whether a recipe file is a release's copy: in a root's release recipes,
-/// or unpacked from a release's `recipes.tar.zst` by an `apply-release` of an
-/// earlier Recipe (`/var/lib/recipe/release/SERIAL/`). A package installed
-/// from another copy of the same recipe (the install medium's) is the
-/// release's too: [`installed_from_release`].
+/// among those an installer put in, or unpacked from a release's
+/// `recipes.tar.zst` by an `apply-release` (`/var/lib/recipe/release/SERIAL/`).
+/// A package installed from another copy of the same recipe is the release's
+/// too: [`installed_from_release`].
 pub fn from_release(recipe: &Path) -> bool {
     let Some(folder) = recipe.parent() else {
         return false;
     };
-    folder.ends_with(RELEASE_RECIPES)
+    [RELEASE_RECIPES, RELEASE_RECIPES_1_0, MEDIUM_RECIPES]
+        .iter()
+        .any(|copies| folder.ends_with(copies))
         || folder
             .parent()
             .is_some_and(|parent| parent.ends_with("recipe/release"))

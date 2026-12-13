@@ -1780,21 +1780,26 @@ pub struct BasePlan {
 
 /// The plan that replaces the root's `base` with `payload` (the new release's
 /// base tree, see `crate::release`). Accounts and owners as for any change,
-/// then two things only a base has: a file an interrupted apply already wrote
+/// then three things only a base has: a file an interrupted apply already wrote
 /// as the release has it (or removed as the release drops it) counts as done,
-/// so the same command finishes the job; and a file another package owns with
-/// other contents (the effects package's caches, a group's file) stays that
+/// so the same command finishes the job; a file a package of `updating` owns
+/// with other contents becomes the base's, because that package is installed
+/// from the release's recipe next and the release gives the file to its base;
+/// and a file any other package owns with other contents (the effects
+/// package's caches, a group the release does not change) stays that
 /// package's.
 ///
 /// `keep_modules` is the release of the running kernel when the root is the
 /// running one: the old base's files under `usr/lib/modules/RELEASE/` the
 /// new base does not carry move to [`PREVIOUS_KERNEL_PACKAGE`] and stay. The
 /// modules an earlier apply kept go back to the base first, so they are
-/// removed unless they are kept again.
+/// removed unless they are kept again. Writing the same release's base once
+/// more leaves them: the boot entry they belong to stays as well.
 pub fn plan_base(
     root: &Path,
     old: &Receipt,
     payload: &mut Payload,
+    updating: &[String],
     keep_modules: Option<&str>,
 ) -> Result<BasePlan> {
     ensure!(
@@ -1816,7 +1821,12 @@ pub fn plan_base(
         .files
         .retain(|path, _| crate::release::is_base_path(path));
     let mut kept_modules = 0;
-    if let Some(previous) = old.packages.remove(PREVIOUS_KERNEL_PACKAGE)
+    let same_release = old
+        .packages
+        .get(BASE_PACKAGE)
+        .is_some_and(|base| base.recipe_digest == payload.package.recipe_digest);
+    if !same_release
+        && let Some(previous) = old.packages.remove(PREVIOUS_KERNEL_PACKAGE)
         && let Some(base) = old.packages.get_mut(BASE_PACKAGE)
     {
         for (path, entry) in previous.files {
@@ -1859,6 +1869,7 @@ pub fn plan_base(
         }
     }
     let accounts = resolve_owners(root, std::slice::from_mut(payload))?;
+    take_over(&mut old, &payload.package, updating);
     let mut left_to_others = Vec::new();
     payload.package.files.retain(|path, entry| {
         if entry.kind == "dir" {
@@ -1895,6 +1906,49 @@ pub fn plan_base(
         left_to_others,
         kept_modules,
     })
+}
+
+/// In `old`, hand every file of the new `base` that a package of `updating`
+/// owns with other contents to the old base: the plan then replaces it as a
+/// file of the base, and that package's update no longer removes it.
+fn take_over(old: &mut Receipt, base: &Package, updating: &[String]) {
+    let mut taken = BTreeMap::new();
+    for name in updating {
+        let Some(package) = old.packages.get_mut(name) else {
+            continue;
+        };
+        let paths: BTreeSet<String> = package
+            .files
+            .iter()
+            .filter(|(path, entry)| {
+                base.files
+                    .get(*path)
+                    .is_some_and(|new| new.kind != "dir" && new != *entry)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        // The names of one file can end up in two packages: each is then
+        // recorded as a file of its own.
+        for (path, entry) in &mut package.files {
+            if entry.kind == "hardlink"
+                && (paths.contains(path)
+                    || entry.link.as_ref().is_some_and(|link| paths.contains(link)))
+            {
+                entry.kind = "file".into();
+                entry.link = None;
+            }
+        }
+        for path in paths {
+            if let Some(entry) = package.files.remove(&path) {
+                taken.insert(path, entry);
+            }
+        }
+    }
+    if let Some(held) = old.packages.get_mut(BASE_PACKAGE) {
+        for (path, entry) in taken {
+            held.files.entry(path).or_insert(entry);
+        }
+    }
 }
 
 /// In `old`'s copy of `incoming`'s package, take every path the root already

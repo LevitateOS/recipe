@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rhai::{Dynamic, Map};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 /// One source the download step fetched.
 pub(crate) struct FetchedSource {
@@ -143,42 +144,58 @@ pub(crate) fn download(
         .map(|section| section.packages.as_slice())
         .unwrap_or_default();
     // Pins land at their own store paths, so fetch them with a few workers
-    // instead of one TLS handshake at a time. Results are reassembled in
-    // pin order below; a failed pin no longer stops its chunk-mates, the
-    // first failure in pin order is the error reported.
-    let mut results: Vec<Option<Result<(PathBuf, bool)>>> = Vec::new();
-    results.resize_with(pins.len(), || None);
+    // instead of one TLS handshake at a time. Results are reassembled in pin
+    // order below. The first failure ends the download: without a network
+    // every further pin would wait out its own retries first.
+    let mut results: Vec<Option<(PathBuf, bool)>> = vec![None; pins.len()];
+    let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let finished = Mutex::new(done);
     if !pins.is_empty() {
         let workers = 4usize.min(pins.len());
         let chunk = pins.len().div_ceil(workers);
         std::thread::scope(|scope| {
             for (pin_chunk, result_chunk) in pins.chunks(chunk).zip(results.chunks_mut(chunk)) {
-                let store = &store;
+                let (store, failed, finished) = (&store, &failed, &finished);
                 scope.spawn(move || {
                     for (pin, slot) in pin_chunk.iter().zip(result_chunk.iter_mut()) {
-                        *slot = Some(
-                            fetch_file(store, &pin.url, &pin.sha256, pin.file()).with_context(
-                                || format!("downloading the pinned package {}", pin.name),
-                            ),
-                        );
+                        if locked(failed).is_some() {
+                            return;
+                        }
+                        match fetch_file(store, &pin.url, &pin.sha256, pin.file()) {
+                            Ok(file) => *slot = Some(file),
+                            Err(error) => {
+                                locked(failed).get_or_insert(error.context(format!(
+                                    "downloading the pinned package {}",
+                                    pin.name
+                                )));
+                                return;
+                            }
+                        }
+                        let mut finished = locked(finished);
+                        *finished += 1;
+                        output::progress_report(*finished, total, "downloads");
                     }
                 });
             }
         });
     }
+    if let Some(error) = locked(&failed).take() {
+        return Err(error);
+    }
     for (pin, result) in pins.iter().zip(results) {
-        let (path, new) = result.ok_or_else(|| {
-            anyhow::anyhow!("download of the pinned package {} was interrupted", pin.name)
-        })??;
+        let (path, new) = result
+            .with_context(|| format!("the pinned package {} was not downloaded", pin.name))?;
         fetched.fetched += usize::from(new);
         fetched.packages.push(FetchedPin {
             pin: pin.clone(),
             path,
         });
-        done += 1;
-        output::progress_report(done, total, "downloads");
     }
     Ok(fetched)
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// `url` into the store as `<sha256>/<file>`, unless a file with that
@@ -196,15 +213,6 @@ fn fetch_file(store: &Path, url: &str, sha256: &str, file: &str) -> Result<(Path
     if confine::lstat(&dest).is_ok_and(|metadata| metadata.is_file())
         && acquire::verify_sha256(text(&dest)?, sha256).is_ok()
     {
-        // Note the digest, as a fresh download does, so the unpack check
-        // does not hash the same bytes a second time this run.
-        if let Ok(found) = std::fs::File::open(&dest) {
-            crate::helpers::internal::hash::remember(
-                &found,
-                crate::helpers::internal::hash::HashAlgorithm::Sha256,
-                sha256,
-            );
-        }
         output::detail(&format!("{file} is downloaded already"));
         return Ok((dest, false));
     }

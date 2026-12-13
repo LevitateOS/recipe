@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -334,24 +335,22 @@ fn validate_endpoint(endpoint: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// Hosts this process has resolved, and when: DNS runs once per host, not
+/// once per graph node that names it. An answer is used for [`RESOLVED_FOR`]
+/// only: a build runs for hours, and a download server's addresses change in
+/// that time, as they do when a VPN or another network comes up.
+static RESOLVED: Mutex<BTreeMap<String, (Instant, BTreeSet<IpAddr>)>> = Mutex::new(BTreeMap::new());
+const RESOLVED_FOR: Duration = Duration::from_secs(60);
+
 /// NSS runs in a killable subprocess: an unavailable resolver cannot block
 /// coordinator startup indefinitely. Output goes to a private bounded-size
 /// result, avoiding pipe capacity deadlocks while the parent waits.
-/// Hosts this process has resolved: DNS runs once per host, not once per
-/// graph node that names it.
-static RESOLVED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, BTreeSet<IpAddr>>>> =
-    std::sync::OnceLock::new();
-
 fn resolve_host(host: &str) -> Result<BTreeSet<IpAddr>> {
-    let cache = || {
-        RESOLVED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
-    };
-    if let Some(addresses) = cache()
-        .lock()
-        .ok()
-        .and_then(|known| known.get(host).cloned())
+    if let Ok(known) = RESOLVED.lock()
+        && let Some((asked, addresses)) = known.get(host)
+        && asked.elapsed() < RESOLVED_FOR
     {
-        return Ok(addresses);
+        return Ok(addresses.clone());
     }
     let mut command = Command::new("/usr/bin/getent");
     command
@@ -390,8 +389,8 @@ fn resolve_host(host: &str) -> Result<BTreeSet<IpAddr>> {
     if addresses.is_empty() {
         bail!("network host {host} has no addresses");
     }
-    if let Ok(mut known) = cache().lock() {
-        known.insert(host.to_owned(), addresses.clone());
+    if let Ok(mut known) = RESOLVED.lock() {
+        known.insert(host.to_owned(), (Instant::now(), addresses.clone()));
     }
     Ok(addresses)
 }

@@ -13,10 +13,10 @@
 
 use crate::core::output;
 use rhai::EvalAltResult;
+use sha2::Digest;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use sha2::Digest;
 use std::time::Duration;
 
 use super::super::confine;
@@ -398,7 +398,8 @@ fn save_response_with_prefix(
         // Hashed while writing (resume prefix included), so the staged
         // file is not read back for verification below.
         let mut hasher = sha2::Sha256::new();
-        let mut buffer = [0u8; 1024 * 1024];
+        // On the heap: a download can run on a thread with a small stack.
+        let mut buffer = vec![0u8; 1024 * 1024];
         if let Some((mut prefix, length)) = prefix {
             while total_bytes < length {
                 let want = buffer.len().min((length - total_bytes) as usize);
@@ -460,10 +461,9 @@ fn save_response_with_prefix(
                 "downloaded bytes do not match the pinned SHA-256".into(),
             ));
         }
-        // No sync_all before publishing: the bytes are hash-pinned and
-        // re-downloadable if a crash loses them (the offline-cache path
-        // already assumes as much), and a flush per file serialises a
-        // several-hundred-file install on slow storage.
+        // No flush: whoever takes this file again checks its SHA-256 first
+        // and downloads it once more when a power loss damaged it, and a
+        // flush per file slows an install of several hundred files.
         file.persist(dest)
             .map_err(|e| format!("cannot publish download to {}: {}", dest.display(), e))?;
         remember_digest(dest, sha256);
@@ -526,8 +526,13 @@ fn fetch_response(response: ureq::Response, dest: &str, limit: i64) -> Result<St
     if size > limit as u64 || declared.is_some_and(|n| n != size) {
         return Err("metadata length differs from acquisition bound/Content-Length".into());
     }
-    // No sync_all: metadata is hash-pinned and re-fetchable, as above.
-    output.persist(path)
+    // Flushed: no pinned hash would show that a power loss cut it short.
+    output
+        .file()
+        .sync_all()
+        .map_err(|e| format!("metadata flush: {e}"))?;
+    output
+        .persist(path)
         .map_err(|e| format!("metadata publication: {e}"))?;
     Ok(dest.into())
 }

@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 /// Attempts per acquisition, the first included.
 const ATTEMPTS: usize = 4;
 /// The pause before attempt 2, 3 and 4, in seconds.
-const PAUSES: [u64; ATTEMPTS - 1] = [1, 2, 4];
+const PAUSES: [u64; ATTEMPTS - 1] = [1, 3, 9];
 
 /// Why one attempt failed.
 pub(super) enum Fail {
@@ -209,12 +209,9 @@ pub(super) fn retrying_download<T>(
             Ok(value) => return Ok(value),
             Err(Fail::Fatal(error)) => return Err(Failure::Fatal(error)),
             Err(Fail::Moved(reason)) => return Err(Failure::Moved(reason)),
-            // After the second attempt, fail over to the mirror instead of
-            // burning the remaining attempts (and pauses) on this source:
-            // the mirror paths get their own attempts from the caller.
-            Err(Fail::Transient(reason)) if number >= 2 => {
+            Err(Fail::Transient(reason)) if number == ATTEMPTS => {
                 return Err(Failure::Moved(format!(
-                    "{reason} (gave up after {number} attempts)"
+                    "{reason} (gave up after {ATTEMPTS} attempts)"
                 )));
             }
             Err(Fail::Transient(reason)) => {

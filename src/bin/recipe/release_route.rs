@@ -6,20 +6,23 @@
 //!
 //! 1. The manifest is read and checked against the root (its os-release
 //!    `ID`, and a serial higher than the one the root records, or the same
-//!    one with --reinstall), and both
+//!    one while that release is not complete in the root or with
+//!    --reinstall), and both
 //!    archives against the manifest's SHA-256, before anything changes.
 //! 2. The base: `base.tar.zst` is unpacked into a staging folder in the root
 //!    and replaces the receipt entry `base` (`levitate_recipe::release`,
 //!    `system::plan_base`). The manifest becomes the root's
-//!    `usr/lib/levitate/release.json`, a file of `base`.
+//!    `usr/lib/levitate/release.json`, a file of `base`. A base already in
+//!    the root is written again only where Recipe 1.0 wrote it: that one left
+//!    files of it to packages step 3 updates ([`sources::unfinished`]).
 //! 3. Every package the root's receipt holds (but `base` and the effects
 //!    package) that the release has a recipe for is installed from it; one the
 //!    root already holds from the same recipe is skipped, one the release has
 //!    no recipe for stays. The base is in place by now (step 2 wrote it, or
 //!    the root had it already), so the release's recipes are the root's own
-//!    `usr/lib/recipe/release-recipes/` (base files, the same recipes as
+//!    `usr/lib/recipe/system-recipes/` (base files, the same recipes as
 //!    `recipes.tar.zst`): what the receipt records, and what later commands
-//!    use as the release source. Only a base without that folder has
+//!    use as the release source. Only a base without release recipes has
 //!    `recipes.tar.zst` unpacked into `/var/lib/recipe/release/SERIAL/`
 //!    instead, for this apply, and removed at its end.
 //! 4. The root's effects run once.
@@ -32,10 +35,12 @@
 //! `/var/lib/recipe/apply-release.json` ([`release::Progress`]); running the
 //! same command again finishes an interrupted apply: a base already recorded
 //! is not applied again, base files already as the release has them count as
-//! done, and groups already at the release's recipe are skipped.
+//! done, and groups already at the release's recipe are skipped. It also
+//! finishes a release whose groups Recipe 1.0 left as they were
+//! (`sources::RELEASE_RECIPES_1_0`). [`release_state`] says what is missing.
 use anyhow::{Context, Result};
-use levitate_recipe::release;
 use levitate_recipe::system::{self, BASE_PACKAGE};
+use levitate_recipe::{release, sources};
 use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
@@ -148,6 +153,85 @@ fn step_event(cli: &Cli, n: u32, text: &str) {
     );
 }
 
+/// How much of its release a root holds.
+struct Held {
+    /// [`sources::unfinished`].
+    unfinished: Vec<String>,
+    /// Nothing of the release is left to do: no unfinished package, the caches
+    /// rebuilt, and no record of an apply of it that did not end.
+    complete: bool,
+}
+
+/// What the root at `root` holds of the release `serial`, which it records.
+/// `progress` is the record of an apply on a running root.
+fn held(root: &Path, receipt: &system::Receipt, serial: u64, progress: Option<&Path>) -> Held {
+    let unfinished = sources::unfinished(root, receipt);
+    let ended = progress.is_none_or(|path| match release::Progress::load(path) {
+        Ok(record) => record.is_none_or(|record| record.serial != serial),
+        Err(_) => false,
+    });
+    Held {
+        complete: ended && unfinished.is_empty() && !system::effects_due(root),
+        unfinished,
+    }
+}
+
+/// [`sources::unfinished`] where Recipe 1.0 wrote the root's base, which has
+/// the empty folder that kept it from the packages then. The base lacks the
+/// files these packages held with other contents, so it is written once more
+/// before any of them changes.
+pub(super) fn unfinished_by_1_0(root: &Path, receipt: &system::Receipt) -> Vec<String> {
+    if receipt
+        .packages
+        .get(BASE_PACKAGE)
+        .is_some_and(|base| base.files.contains_key(sources::RELEASE_RECIPES_1_0))
+    {
+        sources::unfinished(root, receipt)
+    } else {
+        Vec::new()
+    }
+}
+
+/// `recipe --system release-state`: whether the release the root records is
+/// installed as a whole. Reads only; the root is `--root`, else the booted one.
+pub(crate) fn release_state(cli: &Cli) -> Result<()> {
+    let root = cli.root.clone().unwrap_or_else(booted_root);
+    let Some(installed) = release::installed(&root)? else {
+        return finish(
+            cli,
+            serde_json::json!({"schema_version": 1, "root": root, "os": null, "version": null,
+                "serial": null, "unfinished": [], "complete": true}),
+            format!("{} records no system release.", root.display()),
+        );
+    };
+    let receipt = system::read_receipt(&root)?;
+    let progress = (cli.root.is_none() && !immutable())
+        .then(|| progress_path(cli))
+        .transpose()?;
+    let state = held(&root, &receipt, installed.serial, progress.as_deref());
+    let name = format!(
+        "{} {} (serial {})",
+        installed.os, installed.version, installed.serial
+    );
+    let text = if state.complete {
+        format!("{name} is installed completely.")
+    } else if state.unfinished.is_empty() {
+        format!("Installing {name} has not ended; applying the release again finishes it.")
+    } else {
+        format!(
+            "{name} is partly installed; still of the earlier release: {}. Updating the system again finishes it.",
+            state.unfinished.join(", ")
+        )
+    };
+    finish(
+        cli,
+        serde_json::json!({"schema_version": 1, "root": root, "os": installed.os,
+            "version": installed.version, "serial": installed.serial,
+            "unfinished": state.unfinished, "complete": state.complete}),
+        text,
+    )
+}
+
 fn progress_path(cli: &Cli) -> Result<PathBuf> {
     Ok(store(cli)?.join("apply-release.json"))
 }
@@ -204,13 +288,27 @@ fn apply_base(
             release::unpack_base(folder, release, &target.root, &dir)
         })?;
         let mut payload = unpacked.payload;
+        // Only a base Recipe 1.0 wrote has this folder: see
+        // `unfinished_by_1_0`.
+        payload.package.files.remove(sources::RELEASE_RECIPES_1_0);
         let old = system::read_receipt(&target.root)?;
         eprintln!("Comparing the base with what the root holds...");
         // On the running root the kernel that runs stays as the second boot
         // entry, so its modules stay with it.
         let kernel = (target.route == "running").then(running_kernel).flatten();
         let based = timed("plan base", || {
-            system::plan_base(&target.root, &old, &mut payload, kernel.as_deref())
+            // The packages this apply installs from the release's recipes
+            // next, read from the base that was just unpacked.
+            let updating = sources::Release::of(&dir)
+                .map(|release| release.changes(&old))
+                .unwrap_or_default();
+            system::plan_base(
+                &target.root,
+                &old,
+                &mut payload,
+                &updating,
+                kernel.as_deref(),
+            )
         })?;
         if based.kept_modules > 0 {
             eprintln!(
@@ -295,16 +393,27 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     // the step record is looked at.
     recover_first(cli, &target.site())?;
     // Changes waiting for the other root that a copy wiped are written
-    // first, so the release lands on top of them.
-    let not_done = match &target.ab {
-        Some(roots) => settle(cli, roots, None)?.failed,
-        None => Vec::new(),
+    // first, so the release lands on top of them. Where Recipe 1.0 wrote the
+    // base they come last: until this apply ends, what it still has to update
+    // takes no other change.
+    let wiped_last = !unfinished_by_1_0(&root, &system::read_receipt(&root)?).is_empty();
+    let settle_wiped = |cli: &Cli| -> Result<Vec<(String, String)>> {
+        let not_done = match &target.ab {
+            Some(roots) => settle(cli, roots, None)?.failed,
+            None => Vec::new(),
+        };
+        for (package, why) in &not_done {
+            eprintln!(
+                "{package} was waiting to be written into the other root and writing it again failed: {why}"
+            );
+        }
+        Ok(not_done)
     };
-    for (package, why) in &not_done {
-        eprintln!(
-            "{package} was waiting to be written into the other root and writing it again failed: {why}"
-        );
-    }
+    let mut not_done = if wiped_last {
+        Vec::new()
+    } else {
+        settle_wiped(cli)?
+    };
     let host = levitate_recipe::clibrary::detect_root(&root);
     anyhow::ensure!(
         host.os_id.as_deref() == Some(m.os.as_str()),
@@ -314,10 +423,29 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         host.os_id.as_deref().unwrap_or("of no known system"),
         host.os_found
     );
+    let receipt = system::read_receipt(&root)?;
+    let running = target.route == "running";
+    let progress = progress_path(cli)?;
     let previous = release::installed(&root)?;
     if let Some(previous) = &previous {
+        let unfinished = || {
+            let state = held(
+                &root,
+                &receipt,
+                m.serial,
+                running.then_some(progress.as_path()),
+            );
+            if !state.complete {
+                eprintln!(
+                    "{} holds {} {} in part; finishing it.",
+                    target.place, m.os, m.version
+                );
+            }
+            !state.complete
+        };
         anyhow::ensure!(
-            m.serial > previous.serial || (reinstall && m.serial == previous.serial),
+            m.serial > previous.serial
+                || (m.serial == previous.serial && (reinstall || unfinished())),
             "{} runs {} {} (serial {}), which is not older than this release, {} (serial {}); releases are not applied backwards{}",
             target.place,
             previous.os,
@@ -332,7 +460,6 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
             },
         );
     }
-    let receipt = system::read_receipt(&root)?;
     let Some(base) = receipt.packages.get(BASE_PACKAGE) else {
         anyhow::bail!(
             "{} has no entry `{BASE_PACKAGE}` in /{}: it was installed from an image made before releases could be applied, so nothing records which of its files are the release's and which were added since. Updating it is not possible; install {} {} from its ISO instead (the data in /home and /var can be kept with a backup).",
@@ -343,7 +470,6 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         );
     };
     let base_current = base.recipe_digest == release.digest;
-    let progress = progress_path(cli)?;
     let mut record = release::Progress {
         schema: release::Progress::SCHEMA,
         root: root.clone(),
@@ -354,9 +480,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         step: "base".into(),
         started_at: now(),
     };
-    if target.route == "running"
-        && let Some(earlier) = release::Progress::load(&progress)?
-    {
+    if running && let Some(earlier) = release::Progress::load(&progress)? {
         if earlier.folder == folder {
             eprintln!(
                 "Finishing the update to {} {} that was interrupted (step: {}).",
@@ -378,7 +502,6 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     step_event(cli, 1, "Checking the release's archives");
     eprintln!("Checking the release's archives...");
     timed("verify release", || release::verify(&folder, &release))?;
-    let running = target.route == "running";
     let step = |record: &mut release::Progress, step: &str| -> Result<()> {
         record.step = step.into();
         if running {
@@ -390,7 +513,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     step(&mut record, "base")?;
     step_event(cli, 2, "Replacing the base");
     repair_modes(&root, &receipt)?;
-    let base = if base_current {
+    let base = if base_current && unfinished_by_1_0(&root, &receipt).is_empty() {
         eprintln!(
             "The base of {} is {} {} already.",
             target.place, m.os, m.version
@@ -407,13 +530,12 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         levitate_recipe::fsx::make_removable(&unpacked);
         std::fs::remove_dir_all(&unpacked)?;
     }
-    let in_base = root.join(levitate_recipe::sources::RELEASE_RECIPES);
-    let recipes = if std::fs::symlink_metadata(&in_base).is_ok_and(|m| m.is_dir()) {
-        std::fs::canonicalize(&in_base)?
+    let recipes = if let Some(carried) = sources::Release::of(&root) {
+        std::fs::canonicalize(&carried.path)?
     } else {
         eprintln!(
             "The release's base has no /{}; using the recipes of {} for this apply.",
-            levitate_recipe::sources::RELEASE_RECIPES,
+            sources::RELEASE_RECIPES,
             release::RECIPES_ARCHIVE
         );
         std::fs::create_dir_all(&unpacked)?;
@@ -478,22 +600,16 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     for name in &not_in_release {
         eprintln!("{name} is not in the release's recipes; it stays as it is.");
     }
-    // 3. The effects, once.
-    step(&mut record, "effects")?;
-    step_event(cli, 4, "Rebuilding the root's caches");
-    super::recab_lock::before_write()?;
-    let mut effects = effects(cli, &root, &receipt);
     // A change waiting in Recipe's A/B record for a package the release has
     // just replaced is done with: written again after a copy, it would bring
     // back the older recipe. One the release left alone waits on, with the
     // dependencies it shares with the release as they are now.
     if target.ab.is_some() {
-        let after = effects.receipt.take().unwrap_or(receipt);
         let mut record = load_record(cli)?;
         record.changes.retain(|c| {
             c.action == "remove"
                 || c.expects.get(&c.package).is_none_or(|digest| {
-                    after
+                    receipt
                         .packages
                         .get(&c.package)
                         .is_none_or(|p| &p.recipe_digest == digest)
@@ -501,13 +617,22 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         });
         for change in &mut record.changes {
             for (name, digest) in &mut change.expects {
-                if let Some(held) = after.packages.get(name) {
+                if let Some(held) = receipt.packages.get(name) {
                     digest.clone_from(&held.recipe_digest);
                 }
             }
         }
         save_record(cli, &record)?;
     }
+    if wiped_last {
+        not_done = settle_wiped(cli)?;
+        receipt = system::read_receipt(&root)?;
+    }
+    // 3. The effects, once.
+    step(&mut record, "effects")?;
+    step_event(cli, 4, "Rebuilding the root's caches");
+    super::recab_lock::before_write()?;
+    let effects = effects(cli, &root, &receipt);
     let merged = super::system_route::Written::merge(written);
     let updated: Vec<String> = merged.expects.keys().cloned().collect();
     let done = failed.is_empty() && !effects.failed();
