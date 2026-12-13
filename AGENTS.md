@@ -6,5 +6,6 @@ These rules apply to this repository, every nested directory, and nested submodu
 - Keep development direct. Do authorized work without mandatory paperwork, decision matrices, repeated approvals, coverage targets, or process-only blockers.
 - Choose compilation, typechecking, or focused integration/CLI/boot/runtime checks when useful. No mandatory build, lint, test, or policy-audit pipeline on local commits.
 - No branches: commit and push straight to `master`/`main`, as the workspace root `AGENTS.md` says. Exact superproject pins are required only for release reproduction or preparation.
+- Never leave a dirty tree: commit and push every completed change before finishing a turn; do not stop with uncommitted edits waiting for permission to commit.
 - Fix behavior in its existing owner, preserve unrelated edits, and report failures honestly.
 - Keep runtime checks that prevent invalid artifacts or destructive operations. Do not suppress failures or fabricate success.
