@@ -436,7 +436,7 @@ fn fetch(address: &str, limit: u64) -> Result<Vec<u8>> {
     let response = ureq::AgentBuilder::new()
         .https_only(address.starts_with("https://"))
         .redirects(5)
-        .timeout_connect(Duration::from_secs(30))
+        .timeout_connect(crate::helpers::acquire::net::CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(120))
         .build()
         .get(address)

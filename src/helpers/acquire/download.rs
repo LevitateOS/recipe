@@ -28,6 +28,8 @@ use super::retry::{Fail, Failure, call_failure, read_failure, retrying, retrying
 /// Acquire a complete payload at an explicit path, checking SHA256 before
 /// atomically replacing any existing file. Resume preserves the old prefix on
 /// every failure and verifies the complete file, including size-only 416 replies.
+/// A prefix whose completed file fails its hash is followed by one download
+/// from zero (staged, so the old bytes survive if that fails too).
 pub fn download(
     url: &str,
     dest: &str,
@@ -51,14 +53,36 @@ pub fn download(
     if from_cache(path, sha256)? {
         return Ok(dest.to_owned());
     }
+    // Set once a resume over an existing prefix ended in a hash failure: the
+    // prefix will never match by resuming, so every later attempt of this
+    // call downloads from zero. The destination is never removed;
+    // `download_impl` replaces it only when the hash matches.
+    let mut restarted = false;
     let upstream = retrying_download(url, || {
-        if resume {
-            resume_impl(url, dest, sha256)
-        } else {
-            download_impl(url, dest, sha256)
+        if !resume || restarted {
+            return download_impl(url, dest, sha256);
+        }
+        let had_prefix = confine::lstat(path).is_ok_and(|metadata| metadata.len() > 0);
+        match resume_impl(url, dest, sha256) {
+            Err(fail) if had_prefix && is_hash_failure(&fail) => {
+                restarted = true;
+                download_impl(url, dest, sha256)
+            }
+            other => other,
         }
     });
     from_mirrors(url, dest, sha256, None, upstream)
+}
+
+/// Whether an attempt failed because the bytes did not match the pinned
+/// SHA-256 (the wording of `hash::verify_file_hash` and `save_response`).
+fn is_hash_failure(fail: &Fail) -> bool {
+    const WORDING: &str = "SHA256 integrity check failed for";
+    match fail {
+        Fail::Moved(reason) => reason.contains(WORDING),
+        Fail::Fatal(error) => error.to_string().contains(WORDING),
+        Fail::Transient(_) => false,
+    }
 }
 
 /// After the pinned URL failed: when the failure means the file moved
@@ -157,7 +181,7 @@ fn mirror_impl(address: &str, dest: &str, sha256: &str, size: Option<i64>) -> Re
         .try_proxy_from_env(false)
         .https_only(address.starts_with("https://"))
         .redirects(5)
-        .timeout_connect(Duration::from_secs(15))
+        .timeout_connect(super::net::CONNECT_TIMEOUT)
         .timeout_read(Duration::from_secs(300))
         .timeout_write(Duration::from_secs(300))
         .timeout(Duration::from_secs(300));
@@ -468,8 +492,9 @@ fn save_response_with_prefix(
             )));
         }
         // No flush: whoever takes this file again checks its SHA-256 first
-        // and downloads it once more when a power loss damaged it, and a
-        // flush per file slows an install of several hundred files.
+        // and downloads it once more when a power loss damaged it (a resumed
+        // download over a prefix that fails its hash starts from zero once),
+        // and a flush per file slows an install of several hundred files.
         file.persist(dest)
             .map_err(|e| format!("cannot publish download to {}: {}", dest.display(), e))?;
         remember_digest(dest, sha256);
@@ -658,7 +683,7 @@ fn scoped_response(initial: &str, prefixes: rhai::Array) -> Result<ureq::Respons
             .try_proxy_from_env(false)
             .https_only(true)
             .redirects(0)
-            .timeout_connect(Duration::from_secs(30))
+            .timeout_connect(super::net::CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(300)),
     );
     let agent = agent.build();

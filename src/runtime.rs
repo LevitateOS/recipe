@@ -774,7 +774,7 @@ fn fetch_image(digest: &str, destination: &Path, variable: &str) -> Result<()> {
         "Next: run 'recipe runtime fetch' later, or select a local layout with {variable}=/path/image.oci.tar (its manifest digest must be {digest}); RECIPE_RUNTIME_URL names another address"
     );
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(30))
+        .timeout_connect(crate::helpers::acquire::net::CONNECT_TIMEOUT)
         .timeout_read(std::time::Duration::from_secs(60))
         .build();
     let response = match agent.get(&url).call() {

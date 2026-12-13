@@ -38,7 +38,7 @@ fn http_request(url: &str, timeout: Duration) -> Result<Fetch, Box<EvalAltResult
             .try_proxy_from_env(false)
             .https_only(url.starts_with("https://"))
             .redirects(5)
-            .timeout_connect(Duration::from_secs(30))
+            .timeout_connect(net::CONNECT_TIMEOUT)
             .timeout_read(timeout)
             .timeout_write(timeout)
             .timeout(timeout),

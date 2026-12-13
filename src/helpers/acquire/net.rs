@@ -25,6 +25,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// How long any of Recipe's own downloads waits to connect.
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// How a refusal of a declared host that did not resolve at the start of the
 /// run ends; `super::download` words its summary by it.
 pub(super) const UNRESOLVED: &str = "its name did not resolve when the run started";
