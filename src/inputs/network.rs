@@ -337,7 +337,22 @@ fn validate_endpoint(endpoint: SocketAddr) -> Result<()> {
 /// NSS runs in a killable subprocess: an unavailable resolver cannot block
 /// coordinator startup indefinitely. Output goes to a private bounded-size
 /// result, avoiding pipe capacity deadlocks while the parent waits.
+/// Hosts this process has resolved: DNS runs once per host, not once per
+/// graph node that names it.
+static RESOLVED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, BTreeSet<IpAddr>>>> =
+    std::sync::OnceLock::new();
+
 fn resolve_host(host: &str) -> Result<BTreeSet<IpAddr>> {
+    let cache = || {
+        RESOLVED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+    };
+    if let Some(addresses) = cache()
+        .lock()
+        .ok()
+        .and_then(|known| known.get(host).cloned())
+    {
+        return Ok(addresses);
+    }
     let mut command = Command::new("/usr/bin/getent");
     command
         .args(["ahosts", host])
@@ -374,6 +389,9 @@ fn resolve_host(host: &str) -> Result<BTreeSet<IpAddr>> {
         .collect::<Result<BTreeSet<_>>>()?;
     if addresses.is_empty() {
         bail!("network host {host} has no addresses");
+    }
+    if let Ok(mut known) = cache().lock() {
+        known.insert(host.to_owned(), addresses.clone());
     }
     Ok(addresses)
 }

@@ -139,12 +139,37 @@ pub(crate) fn download(
         done += 1;
         output::progress_report(done, total, "downloads");
     }
-    for pin in section
+    let pins = section
         .map(|section| section.packages.as_slice())
-        .unwrap_or_default()
-    {
-        let (path, new) = fetch_file(&store, &pin.url, &pin.sha256, pin.file())
-            .with_context(|| format!("downloading the pinned package {}", pin.name))?;
+        .unwrap_or_default();
+    // Pins land at their own store paths, so fetch them with a few workers
+    // instead of one TLS handshake at a time. Results are reassembled in
+    // pin order below; a failed pin no longer stops its chunk-mates, the
+    // first failure in pin order is the error reported.
+    let mut results: Vec<Option<Result<(PathBuf, bool)>>> = Vec::new();
+    results.resize_with(pins.len(), || None);
+    if !pins.is_empty() {
+        let workers = 4usize.min(pins.len());
+        let chunk = pins.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (pin_chunk, result_chunk) in pins.chunks(chunk).zip(results.chunks_mut(chunk)) {
+                let store = &store;
+                scope.spawn(move || {
+                    for (pin, slot) in pin_chunk.iter().zip(result_chunk.iter_mut()) {
+                        *slot = Some(
+                            fetch_file(store, &pin.url, &pin.sha256, pin.file()).with_context(
+                                || format!("downloading the pinned package {}", pin.name),
+                            ),
+                        );
+                    }
+                });
+            }
+        });
+    }
+    for (pin, result) in pins.iter().zip(results) {
+        let (path, new) = result.ok_or_else(|| {
+            anyhow::anyhow!("download of the pinned package {} was interrupted", pin.name)
+        })??;
         fetched.fetched += usize::from(new);
         fetched.packages.push(FetchedPin {
             pin: pin.clone(),
@@ -171,6 +196,15 @@ fn fetch_file(store: &Path, url: &str, sha256: &str, file: &str) -> Result<(Path
     if confine::lstat(&dest).is_ok_and(|metadata| metadata.is_file())
         && acquire::verify_sha256(text(&dest)?, sha256).is_ok()
     {
+        // Note the digest, as a fresh download does, so the unpack check
+        // does not hash the same bytes a second time this run.
+        if let Ok(found) = std::fs::File::open(&dest) {
+            crate::helpers::internal::hash::remember(
+                &found,
+                crate::helpers::internal::hash::HashAlgorithm::Sha256,
+                sha256,
+            );
+        }
         output::detail(&format!("{file} is downloaded already"));
         return Ok((dest, false));
     }

@@ -209,9 +209,12 @@ pub(super) fn retrying_download<T>(
             Ok(value) => return Ok(value),
             Err(Fail::Fatal(error)) => return Err(Failure::Fatal(error)),
             Err(Fail::Moved(reason)) => return Err(Failure::Moved(reason)),
-            Err(Fail::Transient(reason)) if number == ATTEMPTS => {
+            // After the second attempt, fail over to the mirror instead of
+            // burning the remaining attempts (and pauses) on this source:
+            // the mirror paths get their own attempts from the caller.
+            Err(Fail::Transient(reason)) if number >= 2 => {
                 return Err(Failure::Moved(format!(
-                    "{reason} (gave up after {ATTEMPTS} attempts)"
+                    "{reason} (gave up after {number} attempts)"
                 )));
             }
             Err(Fail::Transient(reason)) => {

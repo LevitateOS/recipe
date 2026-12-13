@@ -16,6 +16,7 @@ use rhai::EvalAltResult;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+use sha2::Digest;
 use std::time::Duration;
 
 use super::super::confine;
@@ -394,9 +395,25 @@ fn save_response_with_prefix(
         })?;
 
         let mut total_bytes = 0u64;
-        if let Some((prefix, length)) = prefix {
-            total_bytes = std::io::copy(&mut prefix.take(length), file.file())
-                .map_err(|e| format!("cannot stage resume prefix: {e}"))?;
+        // Hashed while writing (resume prefix included), so the staged
+        // file is not read back for verification below.
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = [0u8; 1024 * 1024];
+        if let Some((mut prefix, length)) = prefix {
+            while total_bytes < length {
+                let want = buffer.len().min((length - total_bytes) as usize);
+                let read = prefix
+                    .read(&mut buffer[..want])
+                    .map_err(|e| format!("cannot stage resume prefix: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                file.file()
+                    .write_all(&buffer[..read])
+                    .map_err(|e| format!("cannot stage resume prefix: {e}"))?;
+                total_bytes += read as u64;
+            }
             if total_bytes != length {
                 return Err("resume prefix changed while staging".into());
             }
@@ -406,7 +423,6 @@ fn save_response_with_prefix(
         crate::core::output::fetch_event(filename, total_bytes, expected_total);
         let mut told = std::time::Instant::now();
         let mut reader = super::net::body(response);
-        let mut buffer = [0u8; 1024 * 1024];
         loop {
             let bytes_read = reader
                 .read(&mut buffer)
@@ -423,6 +439,7 @@ fn save_response_with_prefix(
             file.file()
                 .write_all(&buffer[..bytes_read])
                 .map_err(|e| format!("write error: {}", e))?;
+            hasher.update(&buffer[..bytes_read]);
             pb.set_position(total_bytes);
             if told.elapsed() >= std::time::Duration::from_millis(250) {
                 crate::core::output::fetch_event(filename, total_bytes, expected_total);
@@ -436,8 +453,13 @@ fn save_response_with_prefix(
             ));
         }
         // Bytes that do not match the pin: the server replaced the file.
-        hash::verify_file_hash(file.path(), sha256, HashAlgorithm::Sha256)
+        let expected = hash::expected_digest(sha256, HashAlgorithm::Sha256)
             .map_err(|error| Fail::Moved(error.to_string()))?;
+        if hex::encode(hasher.finalize()) != expected {
+            return Err(Fail::Moved(
+                "downloaded bytes do not match the pinned SHA-256".into(),
+            ));
+        }
         // No sync_all before publishing: the bytes are hash-pinned and
         // re-downloadable if a crash loses them (the offline-cache path
         // already assumes as much), and a flush per file serialises a
