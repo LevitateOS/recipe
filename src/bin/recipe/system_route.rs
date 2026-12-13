@@ -1102,6 +1102,9 @@ pub(super) fn repair_modes(root: &Path, held: &Receipt) -> Result<()> {
     Ok(())
 }
 
+/// How the A/B record keeps a change: from a name and its details.
+type KeptChange<'a> = dyn Fn(&str, BTreeMap<String, String>) -> Option<Change> + 'a;
+
 /// Write what `produced` (a producer run's result) holds into the root.
 /// `kept` makes the change the A/B record keeps of it.
 fn write_produced(
@@ -1109,7 +1112,7 @@ fn write_produced(
     site: &Site<'_>,
     old: &Receipt,
     produced: &serde_json::Value,
-    kept: &dyn Fn(&str, BTreeMap<String, String>) -> Option<Change>,
+    kept: &KeptChange<'_>,
 ) -> Result<Written> {
     let root = site.root;
     let freed = produced["freed_bytes"].as_u64().unwrap_or(0);
@@ -2722,15 +2725,11 @@ fn resolve_for(
     {
         return update_path(package, &lookup, &sources, place);
     }
-    Ok(match resolve_recipe_path(recipe, &lookup) {
-        Ok(path) => {
-            if let Commands::Install { sha256, .. } = &cli.command {
-                require_sha256(&path, sha256.as_deref())?;
-            }
-            std::fs::canonicalize(path)?
-        }
-        Err(error) => return Err(error),
-    })
+    let path = resolve_recipe_path(recipe, &lookup)?;
+    if let Commands::Install { sha256, .. } = &cli.command {
+        require_sha256(&path, sha256.as_deref())?;
+    }
+    Ok(std::fs::canonicalize(path)?)
 }
 
 /// The recipe that updates the installed `package` by name: the release's

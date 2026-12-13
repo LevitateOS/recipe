@@ -2456,7 +2456,7 @@ pub fn rebuild_library_cache(root: &Path) -> Result<bool> {
     // A stop does not reach it: the change it belongs to is written.
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let finished = crate::process::Run::new(command)
-        .to_its_end()
+        .into_its_end()
         .keep(crate::process::Keep::Tail(4096))
         .deadline(std::time::Duration::from_secs(120))
         .run()?;

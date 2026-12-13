@@ -183,11 +183,12 @@ impl Pins {
                 continue;
             }
             if let Some(header) = line.strip_prefix('[') {
-                let header = header
-                    .strip_suffix(']')
-                    .with_context(|| {
-                        format!("{}: a section header is [LIBC FORMAT] or [OS_ID LIBC FORMAT]", at())
-                    })?;
+                let header = header.strip_suffix(']').with_context(|| {
+                    format!(
+                        "{}: a section header is [LIBC FORMAT] or [OS_ID LIBC FORMAT]",
+                        at()
+                    )
+                })?;
                 let parts: Vec<&str> = header.split(' ').collect();
                 let (os_id, libc, format) = match parts.as_slice() {
                     [libc, format] => (None, *libc, *format),

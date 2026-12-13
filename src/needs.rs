@@ -387,7 +387,10 @@ impl Needs {
                 .storage_max_bytes
                 .map(|n| n.min(declared_bytes).min(memory_bytes)),
             timeout_secs: cap(caller.timeout_secs, self.timeout_secs),
-            network_max_bytes: cap(caller.network_max_bytes, self.network_budget(host_libc, host_os_id)),
+            network_max_bytes: cap(
+                caller.network_max_bytes,
+                self.network_budget(host_libc, host_os_id),
+            ),
         })
     }
 

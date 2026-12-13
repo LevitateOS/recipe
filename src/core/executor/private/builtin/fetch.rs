@@ -50,7 +50,11 @@ pub(crate) struct Fetched {
 }
 
 /// The download step (section 2.4, section 2.6 step 1).
-pub(crate) fn download(declared: &Declared, host_libc: &str, host_os_id: Option<&str>) -> Result<Fetched> {
+pub(crate) fn download(
+    declared: &Declared,
+    host_libc: &str,
+    host_os_id: Option<&str>,
+) -> Result<Fetched> {
     let name = &declared.package.name;
     let section = match (&declared.packages, &declared.pins) {
         (None, _) => None,

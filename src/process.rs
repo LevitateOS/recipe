@@ -212,7 +212,7 @@ impl Run {
     }
 
     /// Cancellation does not stop it.
-    pub(crate) fn to_its_end(mut self) -> Self {
+    pub(crate) fn into_its_end(mut self) -> Self {
         self.cancellable = false;
         self
     }
