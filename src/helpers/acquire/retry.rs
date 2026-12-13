@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 /// Attempts per acquisition, the first included.
 const ATTEMPTS: usize = 4;
 /// The pause before attempt 2, 3 and 4, in seconds.
-const PAUSES: [u64; ATTEMPTS - 1] = [1, 3, 9];
+const PAUSES: [u64; ATTEMPTS - 1] = [1, 2, 4];
 
 /// Why one attempt failed.
 pub(super) enum Fail {

@@ -156,7 +156,7 @@ fn mirror_impl(address: &str, dest: &str, sha256: &str, size: Option<i64>) -> Re
         .try_proxy_from_env(false)
         .https_only(address.starts_with("https://"))
         .redirects(5)
-        .timeout_connect(Duration::from_secs(30))
+        .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(300))
         .timeout_write(Duration::from_secs(300))
         .timeout(Duration::from_secs(300));
@@ -406,7 +406,7 @@ fn save_response_with_prefix(
         crate::core::output::fetch_event(filename, total_bytes, expected_total);
         let mut told = std::time::Instant::now();
         let mut reader = super::net::body(response);
-        let mut buffer = [0u8; 8192];
+        let mut buffer = [0u8; 1024 * 1024];
         loop {
             let bytes_read = reader
                 .read(&mut buffer)
@@ -438,9 +438,10 @@ fn save_response_with_prefix(
         // Bytes that do not match the pin: the server replaced the file.
         hash::verify_file_hash(file.path(), sha256, HashAlgorithm::Sha256)
             .map_err(|error| Fail::Moved(error.to_string()))?;
-        file.file()
-            .sync_all()
-            .map_err(|e| format!("cannot flush download: {}", e))?;
+        // No sync_all before publishing: the bytes are hash-pinned and
+        // re-downloadable if a crash loses them (the offline-cache path
+        // already assumes as much), and a flush per file serialises a
+        // several-hundred-file install on slow storage.
         file.persist(dest)
             .map_err(|e| format!("cannot publish download to {}: {}", dest.display(), e))?;
         remember_digest(dest, sha256);
@@ -503,12 +504,8 @@ fn fetch_response(response: ureq::Response, dest: &str, limit: i64) -> Result<St
     if size > limit as u64 || declared.is_some_and(|n| n != size) {
         return Err("metadata length differs from acquisition bound/Content-Length".into());
     }
-    output
-        .file()
-        .sync_all()
-        .map_err(|e| format!("metadata flush: {e}"))?;
-    output
-        .persist(path)
+    // No sync_all: metadata is hash-pinned and re-fetchable, as above.
+    output.persist(path)
         .map_err(|e| format!("metadata publication: {e}"))?;
     Ok(dest.into())
 }
