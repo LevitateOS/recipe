@@ -16,15 +16,21 @@
 //!    to `.recipe-old-NAME`), hardlinks are made through a temp name and a
 //!    rename, and only then are the removals, the old directories, the stale
 //!    `.recipe-new` files and the empty directories removed. The receipt is
-//!    renamed, the filesystem flushed, the journal deleted.
+//!    renamed and the filesystem flushed.
+//!
+//! The payloads' state seeds (below the system's `/var`) are staged and
+//! renamed with the rest, so a change that is undone leaves none. The journal
+//! then stays until the caller has recorded the change ([`written`]): it
+//! carries what there is to record, so a change that was cut off is recorded
+//! as any other. Account files are in it as digests only: everyone may read it.
 //!
 //! Every temp name follows from the plan, so recovery needs no list of its
 //! own: before the commit point it undoes the change, after it it finishes
 //! it ([`recover`]). Recovery runs only under the change lock; reports only
 //! say that a journal is there ([`pending`]).
 use super::{
-    ACCOUNT_FILES, Entry, Payload, Plan, RECEIPT, Receipt, confined, move_payload, own,
-    stage_receipt, sync_root, write_running_accounts,
+    ACCOUNT_FILES, Entry, Payload, Plan, RECEIPT, Receipt, confined, dress, dress_open,
+    lacks_set_id, move_payload, stage_receipt, sync_root, write_running_accounts,
 };
 use crate::target;
 use anyhow::{Context, Result, bail, ensure};
@@ -32,11 +38,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The journal of the change being written into a root.
 pub const JOURNAL: &str = "usr/lib/recipe/change.json";
+/// In a root whose caches do not have its last change in them yet: made
+/// before the journal goes, deleted once the effects ran ([`effects_ran`]).
+pub const EFFECTS_DUE: &str = "usr/lib/recipe/effects-due";
+/// In a root whose files were looked through once for the set-user-ID and
+/// set-group-ID bits Recipe up to 0.2.0 left out ([`modes_checked`]).
+pub const MODES_CHECKED: &str = "usr/lib/recipe/modes-checked";
 const SCHEMA: u32 = 1;
 const KIND: crate::schema::Kind<'static> = crate::schema::Kind {
     what: "journal of a system change",
@@ -62,8 +74,17 @@ struct Journal {
     receipt_before_sha256: Option<String>,
     receipt_after_sha256: String,
     /// [`Plan`] without its `receipt` (the staged receipt is
-    /// `system.json.new`; only its digest is here).
+    /// `system.json.new`; only its digest is here) and its account files.
     plan: serde_json::Value,
+    /// The SHA-256 of each account file the change writes, by its path.
+    #[serde(default)]
+    accounts: BTreeMap<String, String>,
+    /// The paths below the system's `/var` the seeds make, outermost only.
+    #[serde(default)]
+    seeds: Vec<String>,
+    /// What the caller records once the change is written.
+    #[serde(default)]
+    record: serde_json::Value,
 }
 
 impl Journal {
@@ -330,7 +351,9 @@ struct Link {
 
 struct Account {
     dest: PathBuf,
+    /// Its new text; empty when the journal gave only the digest.
     text: String,
+    sha256: String,
     mode: u32,
 }
 
@@ -344,6 +367,9 @@ struct Layout {
     dirs: Vec<(PathBuf, Entry, bool)>,
     links: Vec<Link>,
     accounts: Vec<Account>,
+    /// The outermost state seeds, as paths below `state_root`.
+    seeds: Vec<String>,
+    state_root: PathBuf,
     /// Directories that become a file or link: the path and where it is
     /// moved aside.
     old_dirs: Vec<(PathBuf, PathBuf)>,
@@ -432,6 +458,7 @@ fn layout(root: &Path, plan: &Plan) -> Result<Layout> {
             accounts.push(Account {
                 dest: confined(root, name, false)?,
                 text: text.clone(),
+                sha256: sha256_bytes(text.as_bytes()),
                 mode,
             });
         }
@@ -442,6 +469,8 @@ fn layout(root: &Path, plan: &Plan) -> Result<Layout> {
         dirs,
         links,
         accounts,
+        seeds: Vec::new(),
+        state_root: root.to_path_buf(),
         old_dirs,
         staged_receipt: confined(root, RECEIPT, false)?.with_extension("json.new"),
     })
@@ -723,29 +752,26 @@ fn put_file(source: &Path, temp: &Path, entry: &Entry, name: &str) -> Result<()>
     }
     let _ = fs::remove_file(temp);
     let mut hash = Sha256::new();
-    {
-        let mut input = fs::File::open(source)?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp)
-            .with_context(|| format!("writing {}", temp.display()))?;
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            let n = std::io::Read::read(&mut input, &mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n]);
-            output.write_all(&buffer[..n])?;
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)
+        .with_context(|| format!("writing {}", temp.display()))?;
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let n = std::io::Read::read(&mut input, &mut buffer)?;
+        if n == 0 {
+            break;
         }
+        hash.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
     }
     ensure!(
         Some(hex::encode(hash.finalize())) == entry.sha256,
         "{name} changed after the recipe published it"
     );
-    fs::set_permissions(temp, fs::Permissions::from_mode(entry.mode))?;
-    own(temp, entry)
+    dress_open(std::os::fd::AsFd::as_fd(&output), temp, entry)
 }
 
 fn put_symlink(temp: &Path, entry: &Entry) -> Result<()> {
@@ -754,19 +780,19 @@ fn put_symlink(temp: &Path, entry: &Entry) -> Result<()> {
     }
     std::os::unix::fs::symlink(entry.link.as_ref().context("missing symlink")?, temp)
         .with_context(|| format!("writing {}", temp.display()))?;
-    own(temp, entry)
+    dress(temp, entry)
 }
 
 fn put_dir(path: &Path, entry: &Entry) -> Result<()> {
     if !exists(path)? {
         fs::create_dir(path).with_context(|| format!("making {}", path.display()))?;
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(entry.mode))?;
-    own(path, entry)
+    dress(path, entry)
 }
 
 /// Write an account file's new text at its temp name, with the mode and
-/// owner the file has (`mode` for a new one).
+/// owner the file has (`mode` for a new one). Until then only root can read it:
+/// the text may be that of `shadow`.
 fn put_account(account: &Account) -> Result<()> {
     let (mode, owner) = match lstat(&account.dest)? {
         Some(md) => {
@@ -784,21 +810,157 @@ fn put_account(account: &Account) -> Result<()> {
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(&temp)
         .with_context(|| format!("writing {}", temp.display()))?;
     out.write_all(account.text.as_bytes())?;
     drop(out);
-    fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
     if let Some((uid, gid)) = owner
         && unsafe { libc::geteuid() } == 0
     {
         std::os::unix::fs::lchown(&temp, Some(uid), Some(gid))?;
     }
+    fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
 
-/// Write `plan` into the root at `root` in two phases (see the module).
-pub(super) fn apply(root: &Path, payloads: &[Payload], plan: &Plan) -> Result<()> {
+/// The seeds of `payloads` that nothing exists for yet, and the outermost
+/// path each needs made. A seed below a link or a non-directory
+/// (`var/run -> ../run`) is left out.
+fn missing_seeds<'a>(
+    state_root: &Path,
+    payloads: &'a [Payload],
+) -> Result<BTreeMap<&'a str, (String, &'a Payload, &'a Entry)>> {
+    let mut missing = BTreeMap::new();
+    for (payload, (name, entry)) in payloads
+        .iter()
+        .flat_map(|p| p.seeds.iter().map(move |seed| (p, seed)))
+    {
+        let parts: Vec<&str> = name.split('/').collect();
+        ensure!(
+            parts
+                .iter()
+                .all(|part| !part.is_empty() && *part != "." && *part != ".."),
+            "invalid seed path {name}"
+        );
+        let mut path = state_root.to_path_buf();
+        for (i, part) in parts.iter().enumerate() {
+            path.push(part);
+            match lstat(&path)? {
+                Some(md) if md.is_dir() => {}
+                Some(_) => break,
+                None => {
+                    missing.insert(name.as_str(), (parts[..=i].join("/"), payload, entry));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// The path `relative` below `state_root`, named through the open folder that
+/// holds it: below `/var` a folder may belong to a service's user, who could
+/// put a link in its place at any moment. No link on the way is followed; None
+/// when there is one, or no such folder. The path holds while the descriptor
+/// lives.
+fn pinned(state_root: &Path, relative: &str) -> Result<Option<(std::os::fd::OwnedFd, PathBuf)>> {
+    use std::os::fd::AsRawFd;
+    let (parent, name) = relative.rsplit_once('/').unwrap_or((".", relative));
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    match crate::fsx::open_without_links(state_root, parent, flags) {
+        Ok(folder) => {
+            let path = format!("/proc/self/fd/{}/{name}", folder.as_raw_fd()).into();
+            Ok(Some((folder, path)))
+        }
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("opening {}", state_root.join(parent).display())),
+    }
+}
+
+/// Make the missing seeds below the temp names of their outermost paths, with
+/// their owners. Returns the seeds made.
+fn stage_seeds(
+    layout: &Layout,
+    missing: &BTreeMap<&str, (String, &Payload, &Entry)>,
+) -> Result<Vec<String>> {
+    remove_staged_seeds(layout)?;
+    let mut made = Vec::new();
+    // Parents sort before their children.
+    'seeds: for (name, (outer, payload, entry)) in missing {
+        let mut place = temp_of(Path::new(outer)).to_string_lossy().into_owned();
+        if let Some(rest) = name.strip_prefix(&format!("{outer}/")) {
+            for part in rest.split('/') {
+                let Some((_folder, path)) = pinned(&layout.state_root, &place)? else {
+                    continue 'seeds;
+                };
+                match lstat(&path)? {
+                    Some(md) if md.is_dir() => {}
+                    // Below a link another seed makes.
+                    Some(_) => continue 'seeds,
+                    None => put_dir(&path, &plain_dir())?,
+                }
+                place = format!("{place}/{part}");
+            }
+        }
+        let Some((_folder, path)) = pinned(&layout.state_root, &place)? else {
+            continue;
+        };
+        match entry.kind.as_str() {
+            "dir" => put_dir(&path, entry),
+            "symlink" => put_symlink(&path, entry),
+            "file" => {
+                let source = payload
+                    .root
+                    .join(payload.paths.get(*name).context("seed source is missing")?);
+                put_file(&source, &path, entry, name)
+            }
+            other => bail!("unsupported seed kind {other} for {name}"),
+        }
+        .with_context(|| format!("making /{name}"))?;
+        step("staging");
+        made.push((*name).to_owned());
+    }
+    Ok(made)
+}
+
+/// Delete the state seeds that are still at their temp names.
+fn remove_staged_seeds(layout: &Layout) -> Result<()> {
+    for name in &layout.seeds {
+        if let Some((_folder, dest)) = pinned(&layout.state_root, name)? {
+            remove_any(&temp_of(&dest))?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete what is at `path`, whatever it is.
+fn remove_any(path: &Path) -> Result<()> {
+    match lstat(path)? {
+        None => Ok(()),
+        Some(md) if md.is_dir() => fs::remove_dir_all(path),
+        Some(_) => fs::remove_file(path),
+    }
+    .with_context(|| format!("removing {}", path.display()))
+}
+
+/// Write `plan` into the root at `root` in two phases (see the module), with
+/// the state seeds of `payloads` below `state_root`. The journal stays, with
+/// `record` in it, until [`written`]. Returns the seeds made.
+pub(super) fn apply(
+    root: &Path,
+    state_root: Option<&Path>,
+    payloads: &[Payload],
+    plan: &Plan,
+    record: serde_json::Value,
+) -> Result<Vec<String>> {
     let journal_path = confined(root, JOURNAL, false)?;
     if let Some(found) = pending(root) {
         bail!(
@@ -808,12 +970,20 @@ pub(super) fn apply(root: &Path, payloads: &[Payload], plan: &Plan) -> Result<()
         );
     }
     let plan = prepare(root, plan)?;
-    let layout = layout(root, &plan)?;
+    let mut layout = layout(root, &plan)?;
+    let missing = match state_root {
+        Some(state_root) => missing_seeds(state_root, payloads)?,
+        None => BTreeMap::new(),
+    };
+    let outermost: BTreeSet<String> = missing.values().map(|(outer, ..)| outer.clone()).collect();
+    layout.seeds = outermost.into_iter().collect();
+    layout.state_root = state_root.unwrap_or(root).to_path_buf();
     check_space(root, payloads, &plan, &layout)?;
     let before = sha256_file(&confined(root, RECEIPT, false)?)?;
     let mut journal_value = serde_json::to_value(&plan)?;
     if let Some(map) = journal_value.as_object_mut() {
         map.remove("receipt");
+        map.remove("accounts");
     }
     let mut journal = Journal {
         schema_version: SCHEMA,
@@ -824,13 +994,25 @@ pub(super) fn apply(root: &Path, payloads: &[Payload], plan: &Plan) -> Result<()
         // Known once the receipt is staged; staging is undone whatever it is.
         receipt_after_sha256: String::new(),
         plan: journal_value,
+        accounts: layout
+            .accounts
+            .iter()
+            .map(|account| {
+                let path = account.dest.strip_prefix(root).unwrap_or(&account.dest);
+                (path.to_string_lossy().into_owned(), account.sha256.clone())
+            })
+            .collect(),
+        seeds: layout.seeds.clone(),
+        record,
     };
     confined(root, JOURNAL, true)?;
     write_journal(&journal_path, &journal)?;
     step("staging");
-    let staged = stage(root, payloads, &plan, &layout);
-    let staged = match staged {
-        Ok(after) => after,
+    let staged = stage_seeds(&layout, &missing)
+        .context("making the state it keeps under var")
+        .and_then(|made| Ok((made, stage(root, payloads, &plan, &layout)?)));
+    let (made, staged) = match staged {
+        Ok(staged) => staged,
         Err(error) => {
             // Nothing in place changed: the staged files go.
             if let Err(undo) = undo(root, &plan, &layout, &journal_path) {
@@ -843,7 +1025,58 @@ pub(super) fn apply(root: &Path, payloads: &[Payload], plan: &Plan) -> Result<()
     journal.phase = "committing".into();
     write_journal(&journal_path, &journal)?;
     step("committing");
-    commit(root, &plan, &layout, &journal_path)
+    commit(root, &plan, &layout, &journal_path)?;
+    Ok(made)
+}
+
+/// The caller has recorded the change that is written in the root at `root`
+/// (by [`apply`], or finished by [`recover`]): the journal goes. With
+/// `effects_due` the root says from now on that its caches lack a change,
+/// until [`effects_ran`]. The root is marked as [`modes_checked`]: the caller
+/// has looked for lost bits and given them back before.
+pub fn written(root: &Path, effects_due: bool) -> Result<()> {
+    if effects_due {
+        mark(root, EFFECTS_DUE)?;
+    }
+    if !modes_checked(root) {
+        mark(root, MODES_CHECKED)?;
+    }
+    remove_journal(&confined(root, JOURNAL, false)?)
+}
+
+/// Make the empty file `relative` in the root: a mark.
+fn mark(root: &Path, relative: &str) -> Result<()> {
+    let path = confined(root, relative, true)?;
+    fs::write(&path, "").with_context(|| format!("writing {}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+/// Whether the set-user-ID and set-group-ID bits Recipe up to 0.2.0 left out
+/// were looked for in the root at `root`, so that one missing since is an
+/// administrator's edit.
+pub fn modes_checked(root: &Path) -> bool {
+    confined(root, MODES_CHECKED, false).is_ok_and(|path| path.exists())
+}
+
+/// [`modes_checked`] holds from now on: the bits given back are on the disk
+/// before the mark is.
+pub fn mark_modes_checked(root: &Path) -> Result<()> {
+    sync_root(root)?;
+    mark(root, MODES_CHECKED)
+}
+
+/// Whether the caches of the root at `root` lack a change that is in it.
+pub fn effects_due(root: &Path) -> bool {
+    confined(root, EFFECTS_DUE, false).is_ok_and(|due| due.exists())
+}
+
+/// The caches of the root at `root` were rebuilt.
+pub fn effects_ran(root: &Path) {
+    // One that stays only makes the next change rebuild them again.
+    if let Ok(due) = confined(root, EFFECTS_DUE, false) {
+        let _ = fs::remove_file(due);
+    }
 }
 
 /// The staging phase. Returns the SHA-256 of the staged receipt.
@@ -940,6 +1173,11 @@ fn sync_filesystems(root: &Path, layout: &Layout) -> Result<()> {
     if let Some(md) = lstat(root)? {
         done.insert(md.dev());
     }
+    let seeds: Vec<PathBuf> = layout
+        .seeds
+        .iter()
+        .map(|name| layout.state_root.join(name))
+        .collect();
     let paths = layout
         .trees
         .iter()
@@ -954,6 +1192,7 @@ fn sync_filesystems(root: &Path, layout: &Layout) -> Result<()> {
         .chain(layout.dirs.iter().map(|(dest, _, _)| dest))
         .chain(layout.accounts.iter().map(|a| &a.dest))
         .chain(layout.links.iter().map(|l| &l.dest))
+        .chain(&seeds)
         .chain(std::iter::once(&layout.staged_receipt));
     for path in paths {
         let Some(parent) = path.parent() else {
@@ -991,7 +1230,7 @@ fn holds(path: &Path, entry: &Entry) -> Result<bool> {
         }
         _ => {
             md.is_file()
-                && md.mode() & 0o7777 == entry.mode & 0o7777
+                && (md.mode() & 0o7777 == entry.mode & 0o7777 || lacks_set_id(md.mode(), entry))
                 && target::hash_all(&[path])?.pop() == entry.sha256
         }
     };
@@ -1038,7 +1277,7 @@ fn commit(root: &Path, plan: &Plan, layout: &Layout, journal_path: &Path) -> Res
     }
     for account in &layout.accounts {
         if !exists(&temp_of(&account.dest))?
-            && sha256_file(&account.dest)? != Some(sha256_bytes(account.text.as_bytes()))
+            && sha256_file(&account.dest)?.as_ref() != Some(&account.sha256)
         {
             return Err(cannot(&account.dest));
         }
@@ -1078,6 +1317,12 @@ fn commit(root: &Path, plan: &Plan, layout: &Layout, journal_path: &Path) -> Res
             .with_context(|| format!("putting {} in place", item.dest.display()))?;
         step("committing");
     }
+    // A change that Recipe 0.2 began may have staged these without the bits.
+    for item in &layout.items {
+        if item.entry.mode & 0o6000 != 0 && item.entry.kind == "file" {
+            dress(&item.dest, &item.entry)?;
+        }
+    }
     for account in &layout.accounts {
         let temp = temp_of(&account.dest);
         if exists(&temp)? {
@@ -1086,10 +1331,25 @@ fn commit(root: &Path, plan: &Plan, layout: &Layout, journal_path: &Path) -> Res
             step("committing");
         }
     }
+    for name in &layout.seeds {
+        let Some((_folder, dest)) = pinned(&layout.state_root, name)? else {
+            continue;
+        };
+        let temp = temp_of(&dest);
+        if !exists(&temp)? {
+            continue;
+        }
+        // Made by someone else meanwhile: theirs stays.
+        if exists(&dest)? {
+            remove_any(&temp)?;
+        } else {
+            fs::rename(&temp, &dest).with_context(|| format!("putting /{name} in place"))?;
+        }
+        step("committing");
+    }
     for (dest, entry, new) in &layout.dirs {
         if !*new && lstat(dest)?.is_some_and(|m| m.is_dir()) {
-            fs::set_permissions(dest, fs::Permissions::from_mode(entry.mode))?;
-            own(dest, entry)?;
+            dress(dest, entry)?;
         }
     }
     for link in &layout.links {
@@ -1167,7 +1427,7 @@ fn commit(root: &Path, plan: &Plan, layout: &Layout, journal_path: &Path) -> Res
             flushing.elapsed().as_secs_f64()
         );
     }
-    remove_journal(journal_path)
+    Ok(())
 }
 
 /// Delete every temp the plan names that exists, and the staged receipt.
@@ -1191,7 +1451,7 @@ fn remove_temps(layout: &Layout) -> Result<()> {
             fs::remove_file(&temp).with_context(|| format!("removing {}", temp.display()))?;
         }
     }
-    Ok(())
+    remove_staged_seeds(layout)
 }
 
 /// Undo a change that was still staging: the temps go, then the
@@ -1228,19 +1488,28 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// What the command that began a change would have recorded of it.
+pub struct Record {
+    pub value: serde_json::Value,
+    /// When the change began: it may have been recorded since.
+    pub started_at: u64,
+}
+
 /// What [`recover`] did.
 pub enum Recovered {
     /// No journal.
     Nothing,
-    /// The change had been written; leftovers and the journal were deleted.
+    /// The change had been written; leftovers were deleted.
     Done {
         operation: String,
+        record: Record,
     },
     Undone {
         operation: String,
     },
     Finished {
         operation: String,
+        record: Record,
     },
     Abandoned {
         operation: String,
@@ -1255,7 +1524,7 @@ impl Recovered {
             Self::Undone { operation } => Some(format!(
                 "An interrupted system change ({operation}) was undone. Nothing of it had been put in place."
             )),
-            Self::Finished { operation } => Some(format!(
+            Self::Finished { operation, .. } => Some(format!(
                 "An interrupted system change ({operation}) was finished."
             )),
             Self::Abandoned { operation } => Some(format!(
@@ -1279,10 +1548,19 @@ impl Recovered {
     pub fn operation(&self) -> Option<&str> {
         match self {
             Self::Nothing => None,
-            Self::Done { operation }
+            Self::Done { operation, .. }
             | Self::Undone { operation }
-            | Self::Finished { operation }
+            | Self::Finished { operation, .. }
             | Self::Abandoned { operation } => Some(operation),
+        }
+    }
+
+    /// What to record of the recovered change, when it is now written in
+    /// full: the caller does, then calls [`written`].
+    pub fn record(&self) -> Option<&Record> {
+        match self {
+            Self::Done { record, .. } | Self::Finished { record, .. } => Some(record),
+            _ => None,
         }
     }
 }
@@ -1299,23 +1577,27 @@ pub fn pending(root: &Path) -> Option<String> {
     }
 }
 
-/// The report line about a journal in a root: `running` when the change
-/// lock is held by another command.
-pub fn pending_line(operation: &str, running: bool) -> String {
-    if running {
-        format!("A system change ({operation}) is running.")
-    } else {
-        format!(
+/// The report line about a journal in a root: `running` when another command
+/// makes that change now, None when that cannot be told from here.
+pub fn pending_line(operation: &str, running: Option<bool>) -> String {
+    match running {
+        Some(true) => format!("A system change ({operation}) is running."),
+        Some(false) => format!(
             "A system change ({operation}) was interrupted. Run '{} recover' to undo or finish it; the next system change does this too.",
             command()
-        )
+        ),
+        None => format!(
+            "A system change ({operation}) may be running, in a container or another place whose processes this command cannot see. If it is not, it was interrupted: '{} recover' undoes or finishes it, and waits for one that runs.",
+            command()
+        ),
     }
 }
 
-/// Recover the root at `root` from an interrupted change; the caller holds
-/// the change lock. With `abandon`, the journal and the temps go and the
+/// Recover the root at `root`, whose `/var` is that of `state_root`, from an
+/// interrupted change; the caller holds the change lock. A change that is
+/// written keeps its journal until the caller calls [`written`]. With `abandon`, the journal and the temps go and the
 /// root stays as it is, with the old receipt.
-pub fn recover(root: &Path, abandon: bool) -> Result<Recovered> {
+pub fn recover(root: &Path, state_root: &Path, abandon: bool) -> Result<Recovered> {
     let journal_path = confined(root, JOURNAL, false)?;
     let journal = match read_journal(&journal_path) {
         Ok(Some(journal)) => journal,
@@ -1337,7 +1619,21 @@ pub fn recover(root: &Path, abandon: bool) -> Result<Recovered> {
     };
     let operation = journal.operation.clone();
     let plan = journal.plan()?;
-    let layout = layout(root, &plan)?;
+    let mut layout = layout(root, &plan)?;
+    layout.seeds = journal.seeds.clone();
+    layout.state_root = state_root.to_path_buf();
+    for (name, sha256) in &journal.accounts {
+        layout.accounts.push(Account {
+            dest: confined(root, name, false)?,
+            text: String::new(),
+            sha256: sha256.clone(),
+            mode: 0o600,
+        });
+    }
+    let record = Record {
+        value: journal.record.clone(),
+        started_at: journal.started_at,
+    };
     let now = sha256_file(&confined(root, RECEIPT, false)?)?;
     if !journal.receipt_after_sha256.is_empty()
         && now.as_deref() == Some(journal.receipt_after_sha256.as_str())
@@ -1348,8 +1644,7 @@ pub fn recover(root: &Path, abandon: bool) -> Result<Recovered> {
             }
         }
         remove_temps(&layout)?;
-        remove_journal(&journal_path)?;
-        return Ok(Recovered::Done { operation });
+        return Ok(Recovered::Done { operation, record });
     }
     if abandon {
         for (dest, old) in &layout.old_dirs {
@@ -1382,7 +1677,7 @@ pub fn recover(root: &Path, abandon: bool) -> Result<Recovered> {
         }
         "committing" => {
             commit(root, &plan, &layout, &journal_path)?;
-            Ok(Recovered::Finished { operation })
+            Ok(Recovered::Finished { operation, record })
         }
         other => bail!(
             "{} names the phase {other:?}, which this Recipe does not know; '{} recover --abandon' deletes the journal and keeps the root as it is",

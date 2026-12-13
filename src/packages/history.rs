@@ -8,9 +8,9 @@
 use super::{PackageStore, now_seconds, readable_directory};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 const LOG: &str = "history.jsonl";
@@ -20,7 +20,7 @@ const MAX_LOG: u64 = 512 * 1024;
 const KEEP_LOG: u64 = 256 * 1024;
 
 /// One change of the store. The fields are fixed; one that does not apply is null.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     /// When, in seconds since 1970.
     pub at: u64,
@@ -31,7 +31,9 @@ pub struct HistoryEntry {
     pub from: Option<String>,
     /// The version after the change, where there is one.
     pub to: Option<String>,
-    /// For a recipe of a remote source: the source's name.
+    /// The source its recipe came from, where Recipe knows it: a remote
+    /// or folder source's name, `local` (the recipe folder) or, for a system
+    /// change, `system` (the release's recipes).
     pub source: Option<String>,
     /// For a system change: the root it went into (the slot's name on an A/B
     /// system, the root's path otherwise). Absent in a store's log.
@@ -68,6 +70,7 @@ impl HistoryEntry {
         package: &str,
         from: Option<&str>,
         to: Option<&str>,
+        source: Option<&str>,
     ) -> Self {
         let text = |value: Option<&str>| value.map(str::to_owned);
         Self {
@@ -76,7 +79,7 @@ impl HistoryEntry {
             package: Some(package.to_owned()),
             from: text(from),
             to: text(to),
-            source: None,
+            source: text(source),
             root: Some(root.to_owned()),
         }
     }
@@ -95,21 +98,7 @@ fn append(root: &Path, entry: &HistoryEntry) -> Result<()> {
     let path = root.join(LOG);
     let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() },
-        "{} is not a regular file of this user",
-        path.display()
-    );
-    file.write_all(&line)?;
-    file.sync_all()?;
-    if metadata.len() + line.len() as u64 > MAX_LOG {
+    if crate::fsx::append_log(&path, &line)? > MAX_LOG {
         trim(root, &path)?;
     }
     Ok(())

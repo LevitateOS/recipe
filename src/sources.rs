@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -269,14 +269,20 @@ pub struct Sources {
     store: PathBuf,
     shipped: PathBuf,
     fetched: PathBuf,
-    cache: Option<PathBuf>,
+    /// Where indexes are kept for everyone who uses this package root: in
+    /// itself. None for a person's own store.
+    shared: Option<PathBuf>,
+    /// This person's own cache; root has none. Beside a shared place it takes
+    /// what this person may not write there.
+    own: Option<PathBuf>,
     /// Finds the root whose release source is used, when it is first needed
     /// (finding the other root of an A/B system asks recab).
     release_root: Option<Box<dyn Fn() -> Option<PathBuf>>>,
     release: std::cell::OnceCell<Option<Release>>,
-    /// For a system change: a needed recipe the release source carries comes
-    /// from the release, not from the remote source (see [`Sources::fetch`]).
-    release_dependencies: bool,
+    /// For a system change: only the shared indexes count, and a needed recipe
+    /// the release source carries comes from the release, not from the remote
+    /// source (see [`Sources::fetch`]).
+    system: bool,
 }
 
 /// One file of a fetched recipe: where it is downloaded from and what it
@@ -285,6 +291,22 @@ struct Wanted {
     address: String,
     sha256: String,
     bytes: u64,
+}
+
+/// Whether this process may write in `folder`, or make it where it is not.
+fn may_write(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(there) = folder.ancestors().find(|folder| folder.exists()) else {
+        return false;
+    };
+    std::ffi::CString::new(there.as_os_str().as_bytes()).is_ok_and(|path| unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        ) == 0
+    })
 }
 
 fn reserved(name: &str) -> bool {
@@ -434,24 +456,38 @@ fn kind(declared: Declared) -> Result<Option<Kind>> {
 
 impl Sources {
     /// `package_root` is whose software this is: root's store or a person's.
+    /// A person's own store keeps the fetched indexes in their cache. Any
+    /// other (the system's `/var/lib/recipe`, a chosen package root) keeps
+    /// them in itself, readable by everyone; a person who may not write there
+    /// keeps what they fetch in their cache, and uses the newer of the two.
+    /// Root never reads a person's cache, whatever its HOME is.
     pub fn new(package_root: &Path) -> Self {
+        let person = unsafe { libc::geteuid() } != 0;
+        let theirs =
+            person && dirs::data_dir().is_some_and(|data| data.join("recipe") == package_root);
         Self {
             store: package_root.join("sources"),
             fetched: package_root.join("fetched"),
+            shared: (!theirs).then(|| package_root.join("indexes")),
+            own: person
+                .then(dirs::cache_dir)
+                .flatten()
+                .map(|cache| cache.join("recipe/sources")),
             shipped: std::env::var_os("RECIPE_SHIPPED_SOURCES")
                 .map_or_else(crate::runtime::shipped_sources, PathBuf::from),
-            cache: dirs::cache_dir().map(|cache| cache.join("recipe/sources")),
             release_root: None,
             release: std::cell::OnceCell::new(),
-            release_dependencies: false,
+            system: false,
         }
     }
 
-    /// For a system change: a recipe fetched from a remote source takes every
+    /// For a system change, and for telling what one would do: the shared
+    /// indexes are the only ones, since root reads no person's cache, and a
+    /// recipe fetched from a remote source takes every
     /// recipe it needs that the release source carries from the release, so a
     /// catalog's copy of a system group is never written over the release's.
     pub fn for_system_change(mut self) -> Self {
-        self.release_dependencies = true;
+        self.system = true;
         self
     }
 
@@ -549,29 +585,70 @@ impl Sources {
         (same && folder.join(catalog::INDEX_FILE).is_file()).then_some(folder)
     }
 
-    /// Where a remote source's index is kept. The address is part of the
-    /// place, so two stores naming different sources alike do not mix.
-    fn kept_folder(&self, source: &Source) -> Result<PathBuf> {
+    /// Where indexes are read from.
+    fn places(&self) -> Vec<&Path> {
+        let own = self
+            .own
+            .as_deref()
+            .filter(|_| self.shared.is_none() || !self.system);
+        self.shared.as_deref().into_iter().chain(own).collect()
+    }
+
+    /// Where a remote source's index is kept in `place`. The address is part
+    /// of it, so two stores naming different sources alike do not mix.
+    fn kept_folder(place: &Path, source: &Source) -> Result<PathBuf> {
         let Kind::Remote { files, branch } = &source.kind else {
             bail!("{} is a folder; recipe reads it as it is", source.name);
         };
-        let cache = self
-            .cache
-            .as_ref()
-            .context("cannot locate a cache folder to keep the index in")?;
         let key = hex::encode(Sha256::digest(format!("{files}\n{branch}")));
-        Ok(cache.join(format!("{}-{}", source.name, &key[..12])))
+        Ok(place.join(format!("{}-{}", source.name, &key[..12])))
+    }
+
+    /// Where this process keeps what it fetches of a source: the shared
+    /// place, else the person's own cache.
+    fn writes_to(&self, source: &Source) -> Result<PathBuf> {
+        let shared = self
+            .shared
+            .as_deref()
+            .map(|place| Self::kept_folder(place, source))
+            .transpose()?;
+        match (shared, &self.own) {
+            (Some(shared), Some(_)) if may_write(&shared) => Ok(shared),
+            (_, Some(own)) => Self::kept_folder(own, source),
+            (Some(shared), None) => Ok(shared),
+            (None, None) => bail!("cannot locate a cache folder to keep the index in"),
+        }
+    }
+
+    /// Everyone may read what is written outside a person's own cache,
+    /// whatever the umask.
+    fn for_everyone(&self, path: &Path) -> bool {
+        self.shared.is_some() && !self.own.as_ref().is_some_and(|own| path.starts_with(own))
+    }
+
+    fn make_folder(&self, folder: &Path) -> Result<()> {
+        if self.for_everyone(folder) {
+            return crate::fsx::shared_dir(folder);
+        }
+        Ok(std::fs::create_dir_all(folder)?)
+    }
+
+    fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if self.for_everyone(path) {
+            return Ok(crate::fsx::shared_file(path)?.write_all(bytes)?);
+        }
+        Ok(std::fs::write(path, bytes)?)
     }
 
     fn keep(&self, source: &Source, text: &str) -> Result<()> {
-        let folder = self.kept_folder(source)?;
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(&folder)?;
+        let folder = self.writes_to(source)?;
+        let write = || -> Result<()> {
+            self.make_folder(&folder)?;
             let fresh = folder.join("index.json.new");
-            std::fs::write(&fresh, text)?;
+            self.write_file(&fresh, text.as_bytes())?;
             std::fs::rename(fresh, folder.join(catalog::INDEX_FILE))?;
             match std::fs::remove_file(folder.join("problem")) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
                 _ => Ok(()),
             }
         };
@@ -599,24 +676,75 @@ impl Sources {
                 Ok(published)
             }
             Err(error) => {
-                if let Ok(folder) = self.kept_folder(source) {
-                    let _ = std::fs::create_dir_all(&folder).and_then(|()| {
-                        std::fs::write(folder.join("problem"), format!("{error:#}"))
-                    });
-                }
+                let _ = self.keep_problem(source, &format!("{error:#}"));
                 Err(error)
             }
         }
     }
 
+    /// Keeps why a refresh failed, beside the index that stays in use: when
+    /// that is the shared one and this person may not write there, beside a
+    /// copy of it as old as it is, until either is fetched again.
+    fn keep_problem(&self, source: &Source, problem: &str) -> Result<()> {
+        let folder = self.writes_to(source)?;
+        self.make_folder(&folder)?;
+        let mine = folder.join(catalog::INDEX_FILE);
+        let age = |file: &Path| std::fs::metadata(file)?.modified();
+        if let Some(shared) = self
+            .shared
+            .as_deref()
+            .filter(|_| !self.for_everyone(&folder))
+        {
+            let theirs = Self::kept_folder(shared, source)?.join(catalog::INDEX_FILE);
+            if let (Ok(fetched), Ok(text)) = (age(&theirs), std::fs::read(&theirs))
+                && age(&mine).map_or(true, |mine| mine < fetched)
+            {
+                let fresh = folder.join("index.json.new");
+                self.write_file(&fresh, &text)?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&fresh)?
+                    .set_modified(fetched)?;
+                std::fs::rename(fresh, mine)?;
+            }
+        }
+        self.write_file(&folder.join("problem"), problem.as_bytes())
+    }
+
+    /// What is kept of a remote source: of the places it can be kept in, all
+    /// of it from the one with the newest usable index.
     pub fn kept(&self, source: &Source) -> Kept {
+        let modified = |file: &Path| {
+            std::fs::metadata(file)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        self.places()
+            .into_iter()
+            .filter_map(|place| Self::kept_folder(place, source).ok())
+            .map(|folder| {
+                let kept = self.kept_in(source, &folder);
+                let fetched = kept
+                    .checked
+                    .and_then(|_| modified(&folder.join(catalog::INDEX_FILE)));
+                ((fetched, modified(&folder.join("problem"))), kept)
+            })
+            .max_by_key(|(age, _)| *age)
+            .map_or(
+                Kept {
+                    index: None,
+                    checked: None,
+                    problem: None,
+                },
+                |(_, kept)| kept,
+            )
+    }
+
+    fn kept_in(&self, source: &Source, folder: &Path) -> Kept {
         let mut kept = Kept {
             index: None,
             checked: None,
             problem: None,
-        };
-        let Ok(folder) = self.kept_folder(source) else {
-            return kept;
         };
         let file = folder.join(catalog::INDEX_FILE);
         match std::fs::read_to_string(&file) {
@@ -641,8 +769,16 @@ impl Sources {
                     Some(index) => kept.index = Some(index),
                     None => {
                         kept.problem = Some(format!(
-                            "no index fetched yet; run 'recipe refresh {}'",
-                            source.name
+                            "no index fetched yet; run 'recipe refresh {}'{}",
+                            source.name,
+                            if self.system
+                                && self.shared.is_some()
+                                && self.store.starts_with("/var/lib/recipe")
+                            {
+                                " as root"
+                            } else {
+                                ""
+                            }
                         ));
                     }
                 }
@@ -741,9 +877,19 @@ impl Sources {
     /// A remote source's index: fetched now when `fresh` or when none is kept,
     /// and the kept one when the source cannot be reached.
     fn index(&self, source: &Source, fresh: bool) -> Result<Published> {
-        let kept = self.kept(source).index;
+        let Kept {
+            index: kept,
+            problem,
+            ..
+        } = self.kept(source);
         if !fresh && let Some(kept) = kept {
             return Ok(kept);
+        }
+        // What this process fetches would go into a person's cache, where a
+        // system change does not look.
+        if self.system && !self.for_everyone(&self.writes_to(source)?) && self.shared.is_some() {
+            return kept
+                .with_context(|| format!("{}: {}", source.name, problem.unwrap_or_default()));
         }
         match (self.refresh(source), kept) {
             (Ok(index), _) => Ok(index),
@@ -793,7 +939,7 @@ impl Sources {
         let mut used = BTreeMap::<String, (String, Published)>::new();
         let mut pending = vec![(recipe.to_owned(), source.name.clone())];
         used.insert(source.name.clone(), (files.clone(), index));
-        let release = self.release().filter(|_| self.release_dependencies);
+        let release = self.release().filter(|_| self.system);
         let mut from_release = false;
         while let Some((name, from)) = pending.pop() {
             if !seen.insert(name.clone()) {
@@ -897,11 +1043,34 @@ impl Sources {
         }
         let key = hex::encode(contents.finalize());
         let base = match purpose {
-            Purpose::Install => self.fetched.join(&source.name),
-            Purpose::Look => self.kept_folder(source)?.join("look"),
+            // A person who may not write the store can still build from it.
+            Purpose::Install
+                if self.own.is_none() || may_write(&self.fetched.join(&source.name)) =>
+            {
+                self.fetched.join(&source.name)
+            }
+            _ => self.writes_to(source)?.join("look"),
         };
-        let folder = base.join(format!("{recipe}-{}", &key[..12]));
-        std::fs::create_dir_all(&folder)
+        let copy = format!("{recipe}-{}", &key[..12]);
+        let folder = base.join(&copy);
+        // Copies of the same folder that are here already; each file of them
+        // is checked like a fetched one.
+        let mut here: Vec<PathBuf> = self
+            .shared
+            .iter()
+            .chain(&self.own)
+            .filter_map(|place| {
+                Some(
+                    Self::kept_folder(place, source)
+                        .ok()?
+                        .join("look")
+                        .join(&copy),
+                )
+            })
+            .collect();
+        here.push(self.fetched.join(&source.name).join(&copy));
+        here.extend(self.shipped_copy(source));
+        self.make_folder(&folder)
             .with_context(|| format!("cannot create {}", folder.display()))?;
         for (path, file) in &wanted {
             let target = folder.join(path);
@@ -914,11 +1083,11 @@ impl Sources {
                 bytes.len() as u64 == file.bytes
                     && hex::encode(Sha256::digest(bytes)) == file.sha256
             };
-            let shipped = self
-                .shipped_copy(source)
-                .and_then(|copy| std::fs::read(copy.join(path)).ok())
-                .filter(|bytes| right(bytes));
-            let bytes = match shipped {
+            let found = here
+                .iter()
+                .filter_map(|copy| std::fs::read(copy.join(path)).ok())
+                .find(|bytes| right(bytes));
+            let bytes = match found {
                 Some(bytes) => bytes,
                 None => fetch(&file.address, file.bytes)?,
             };
@@ -930,8 +1099,8 @@ impl Sources {
                 source.name
             );
             let fresh = folder.join(format!("{path}.new"));
-            std::fs::write(&fresh, bytes)
-                .and_then(|()| std::fs::rename(&fresh, &target))
+            self.write_file(&fresh, &bytes)
+                .and_then(|()| Ok(std::fs::rename(&fresh, &target)?))
                 .with_context(|| format!("cannot write {}", target.display()))?;
         }
         for (path, bytes) in &local {
@@ -940,12 +1109,15 @@ impl Sources {
                 continue;
             }
             let fresh = folder.join(format!("{path}.new"));
-            std::fs::write(&fresh, bytes)
-                .and_then(|()| std::fs::rename(&fresh, &target))
+            self.write_file(&fresh, bytes)
+                .and_then(|()| Ok(std::fs::rename(&fresh, &target)?))
                 .with_context(|| format!("cannot write {}", target.display()))?;
         }
-        std::fs::write(folder.join(ORIGIN_FILE), serde_json::to_string(&origin)?)
-            .with_context(|| format!("cannot write in {}", folder.display()))?;
+        self.write_file(
+            &folder.join(ORIGIN_FILE),
+            serde_json::to_string(&origin)?.as_bytes(),
+        )
+        .with_context(|| format!("cannot write in {}", folder.display()))?;
         Ok(folder.join(format!("{recipe}.rhai")))
     }
 
@@ -980,6 +1152,16 @@ impl Sources {
         self.index(source, false).ok()?.recipe(recipe).cloned()
     }
 
+    /// Whether the index kept of the remote source `source` is readable and
+    /// has no such recipe (any more).
+    pub fn dropped(&self, source: &Source, recipe: &str) -> bool {
+        matches!(source.kind, Kind::Remote { .. })
+            && self
+                .kept(source)
+                .index
+                .is_some_and(|index| index.recipe(recipe).is_none())
+    }
+
     /// Every source that has a recipe of this name. A remote source whose
     /// index was never fetched is fetched once, so a first use finds it.
     pub fn find(&self, recipe: &str) -> Vec<Found> {
@@ -1011,6 +1193,29 @@ impl Sources {
         found
     }
 
+    /// The source a recipe file belongs to, as far as that can be read off
+    /// it: where a fetched copy came from, the release's recipes, or the
+    /// folder source it lies in.
+    pub fn source_of(&self, recipe: &Path) -> Option<String> {
+        if let Some(origin) = origin(recipe) {
+            return Some(origin.source);
+        }
+        if from_release(recipe) {
+            return Some(RELEASE.to_owned());
+        }
+        let folder = recipe.parent()?;
+        self.all()
+            .0
+            .into_iter()
+            .find(|source| match &source.kind {
+                Kind::Folder { path } => {
+                    path.as_path() == folder || path.canonicalize().is_ok_and(|real| real == folder)
+                }
+                _ => false,
+            })
+            .map(|source| source.name)
+    }
+
     fn file(&self, name: &str) -> PathBuf {
         self.store.join(format!("{name}.toml"))
     }
@@ -1037,9 +1242,8 @@ impl Sources {
             );
         }
         let write = || -> Result<()> {
-            std::fs::create_dir_all(&self.store)?;
-            std::fs::write(&file, toml::to_string(declared)?)?;
-            Ok(())
+            self.make_folder(&self.store)?;
+            self.write_file(&file, toml::to_string(declared)?.as_bytes())
         };
         write().with_context(|| format!("cannot write {}", file.display()))?;
         Ok(file)
@@ -1132,10 +1336,12 @@ impl Sources {
                 file.display()
             );
         }
-        if let Ok(source) = self.get(name)
-            && let Ok(kept) = self.kept_folder(&source)
-        {
-            let _ = std::fs::remove_dir_all(kept);
+        if let Ok(source) = self.get(name) {
+            for place in self.shared.iter().chain(&self.own) {
+                if let Ok(kept) = Self::kept_folder(place, &source) {
+                    let _ = std::fs::remove_dir_all(kept);
+                }
+            }
         }
         if own {
             std::fs::remove_file(&file)
@@ -1195,6 +1401,124 @@ pub fn ago(checked: u64) -> String {
         seconds => (seconds / 86400, "day"),
     };
     format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
+}
+
+/// What is already here of every source that a bare name can mean, for the
+/// commands that tell what an update would do: nothing is fetched.
+pub struct Catalog {
+    sources: Vec<(String, Here)>,
+    /// The remote sources whose index is not here, with what to do about it.
+    pub missing: Vec<(String, String)>,
+}
+
+enum Here {
+    Folder(PathBuf),
+    Index(Vec<serde_json::Value>),
+}
+
+impl Catalog {
+    /// Read without an explicit collection, which uses no sources: `all` is
+    /// None for that.
+    pub fn read(all: Option<&Sources>) -> Self {
+        let mut catalog = Catalog {
+            sources: Vec::new(),
+            missing: Vec::new(),
+        };
+        let Some(all) = all else {
+            return catalog;
+        };
+        for source in all.all().0 {
+            let here = match &source.kind {
+                Kind::Folder { path } | Kind::Release(Release { path, .. }) => {
+                    Here::Folder(path.clone())
+                }
+                Kind::Remote { .. } => {
+                    let kept = all.kept(&source);
+                    match kept.index {
+                        Some(index) => Here::Index(index.recipes),
+                        None => {
+                            catalog
+                                .missing
+                                .push((source.name, kept.problem.unwrap_or_default()));
+                            continue;
+                        }
+                    }
+                }
+            };
+            catalog.sources.push((source.name, here));
+        }
+        catalog
+    }
+
+    /// Whether `source` is one of the sources here.
+    pub fn knows(&self, source: &str) -> bool {
+        self.sources.iter().any(|(name, _)| name == source) || self.unread(source).is_some()
+    }
+
+    /// For a source whose index is not here: what to do about it.
+    pub fn unread(&self, source: &str) -> Option<&str> {
+        self.missing
+            .iter()
+            .find(|(name, _)| name == source)
+            .map(|(_, problem)| problem.as_str())
+    }
+
+    /// Every source that holds a recipe of this name.
+    pub fn holders(&self, recipe: &str) -> Vec<String> {
+        self.sources
+            .iter()
+            .filter(|(_, here)| match here {
+                Here::Folder(path) => path.join(format!("{recipe}.rhai")).is_file(),
+                Here::Index(recipes) => recipes.iter().any(|entry| entry["name"] == recipe),
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The recipe `recipe` of `source`: its catalog entry, and its file where
+    /// the source is a folder.
+    pub fn entry(
+        &self,
+        source: &str,
+        recipe: &str,
+    ) -> Result<Option<(serde_json::Value, Option<PathBuf>)>> {
+        let Some((_, here)) = self.sources.iter().find(|(name, _)| name == source) else {
+            return Ok(None);
+        };
+        let (mut entry, file) = match here {
+            Here::Index(recipes) => match recipes.iter().find(|entry| entry["name"] == recipe) {
+                Some(entry) => (entry.clone(), None),
+                None => return Ok(None),
+            },
+            Here::Folder(path) => {
+                let file = path.join(format!("{recipe}.rhai"));
+                if !file.is_file() {
+                    return Ok(None);
+                }
+                (catalog::entry(&file, Some(path))?, Some(file))
+            }
+        };
+        entry["source"] = source.into();
+        Ok(Some((entry, file)))
+    }
+}
+
+/// Why a program is not updated while nothing is known of the source it came
+/// from; `problem` says what to do about that.
+pub fn unread_source(source: &str, problem: &str) -> String {
+    format!(
+        "it was installed from {source}, and no other source updates it; {source} cannot be read: {problem}"
+    )
+}
+
+/// Refuse to update a program to the recipe another source than its own has
+/// when that one's version is older.
+pub fn not_older(name: &str, have: &str, source: &str, version: &str) -> Result<()> {
+    ensure!(
+        version.is_empty() || !crate::updates::is_newer(have, version),
+        "{name} {have} is not in the source it was installed from any more, and {source} has the older {version}; install {source}:{name} to take that one"
+    );
+    Ok(())
 }
 
 /// Where a recipe file was fetched from, when it is a kept copy of a remote

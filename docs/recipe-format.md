@@ -993,7 +993,7 @@ the keep option on holds material too.
 | `recipe download NAME` | the download step only |
 | `recipe build NAME` | download what is missing, then build; does not install |
 | `recipe install NAME` | every missing step, then cleanup unless kept |
-| `recipe update NAME` | installs the version the recipe as fetched names, replacing the installed one; never edits a recipe |
+| `recipe update NAME...` | installs the version the recipe as fetched names, replacing the installed one; never edits a recipe. Several names update each on its own |
 | `recipe remove NAME` | removes the installed files by the receipt, then whatever is left of its downloads and build material |
 | `recipe cleanup NAME` | deletes the program's downloads and build material; the installed program stays |
 | `recipe cleanup NAME --downloads` | its downloads only |
@@ -1006,8 +1006,9 @@ the keep option on holds material too.
 Unchanged: `list`, `installed`, `updates` (with `--upstream`, new),
 `storage`, `history`, `info`, `index`, `validate`, `inspect`, `explain`,
 `diff`, `hash`, `source`, `refresh`, `runtime status|fetch|stage`, and the
-system scope (`--system install|update|remove|installed|state`,
-`--root`, `apply-release`, `record-base`, `--no-effects`).
+system scope (`--system install|update|remove|installed|state|updates|history`,
+`recover`, `check-libraries`, `--root`, `apply-release`, `record-base`,
+`--no-effects`).
 
 Removed: `isinstalled`, `isbuilt`, `isacquired` (replaced by `state`), the
 options `--force-install`, `--force-build`, `--force-acquire` (to redo a step,
@@ -1016,7 +1017,9 @@ section 0.
 
 `recipe history` stays: it costs no space worth naming. Its entries keep
 `at`, `what`, `package`, `from`, `to` and `source`; `what` is `install`,
-`update`, `remove` or `release`.
+`update` or `remove`, and `source` is the source the recipe came from, as
+`updates` names it: a remote or folder source, `local` for the recipe folder,
+null for a recipe file that lies in none.
 
 **Decided (2026-11-16, owner away):** the three checks become one command, `recipe state
 NAME`; it exits 0 and prints the state, and the builder's one
@@ -1175,9 +1178,12 @@ Gone: `hooks`.
 
 ### 8.2 `recipe installed --json`
 
-What is installed for this user (or, with `--system`, in the roots; that
-form keeps today's `booted`, `other`, `not_done` shape, and each package gets
-the fields below that apply).
+What is installed for this user. `recipe --system installed --json` answers for
+the roots instead: `schema_version` (1) and, on an A/B system, `booted` and
+`other` (each with `root` and `packages`) and `not_done`; on one root, or with
+`--root DIR`, `root` and `packages`. A system package has `name`, `version`,
+`recipe`, `recipe_digest`, `dependencies`, `sessions`, `from_release` and
+`not_in_release`.
 
 | Field | Meaning |
 |---|---|
@@ -1189,7 +1195,7 @@ Each package:
 | Field | Meaning |
 |---|---|
 | `name`, `version` | installed |
-| `recipe`, `source`, `commit`, `sha256` | which recipe file installed it |
+| `recipe`, `source`, `commit`, `sha256` | which recipe file installed it; `source` and `commit` are the remote source and commit it was fetched from, null for a recipe file on this computer |
 | `needs` | the `NEEDS` it had when installed |
 | `installed_on` | seconds since 1970 |
 | `size_bytes` | its installed files |
@@ -1229,15 +1235,23 @@ in separate lists and never mixed.
 |---|---|
 | `schema_version` | 1 |
 | `upstream_checked` | whether upstream was asked in this run |
-| `updates` | installable updates: `name`, `source`, `from`, `to`, `reason` (`version` or `recipe`), `changes` (what the newer recipe may use that the installed one may not, as today) |
+| `updates` | installable updates: `name`, `source`, `from`, `to`, `reason` (`version` or `recipe`), `changes` (what the newer recipe may use that the installed one may not, as today; `null` when it is not known) and `changes_known` (whether it is: `false` for a package installed before Recipe recorded its NEEDS, which must not read as "nothing asked for") |
 | `upstream` | only with `--upstream`: `name`, `installed` (version or `null`), `recipe_version`, `latest` (or `null`), `newer` (whether `latest` is newer than `recipe_version`), `how` (`github` or `latest()`), `error` (or `null`) |
-| `problems` | `name`, `problem` |
+| `problems` | `name`, `problem`: an installed package whose recipe cannot be found or read; with `source` as well, a remote source whose list is not on this computer, so what it holds is not known (`name` is then the source, and `recipe refresh NAME` fetches it) |
+
+Which recipe a package is compared with is the one `recipe update NAME` runs:
+the source it was installed from, else the recipe folder's, else the one source
+that has the name, else the recipe file it was installed from. While the source it
+was installed from is there but its list is not on this computer, the package is in
+`problems`, and `update` changes nothing: no other source updates it. An older
+version another source has is a problem too, not an update; `recipe install
+SOURCE:NAME` takes it.
 
 Gone: `held`.
 
 ```json
 {"schema_version": 1, "upstream_checked": true,
- "updates": [{"name": "bat", "source": "levitate", "from": "0.26.0", "to": "0.26.1", "reason": "version", "changes": []}],
+ "updates": [{"name": "bat", "source": "levitate", "from": "0.26.0", "to": "0.26.1", "reason": "version", "changes": [], "changes_known": true}],
  "upstream": [{"name": "bat", "installed": "0.26.0", "recipe_version": "0.26.1", "latest": "0.27.0", "newer": true, "how": "github", "error": null},
               {"name": "muse", "installed": "1.4.18-R8587.1", "recipe_version": "1.4.18-R8587.1", "latest": null, "newer": false, "how": null, "error": "the recipe says nowhere where its newest version is"}],
  "problems": []}
@@ -1248,17 +1262,20 @@ Gone: `held`.
 What `recipe --system update` would change in the root system changes go to
 (the other root on an A/B system, the running root without A/B, or the tree
 `--root DIR` names), in the shape above, from the recipes as last fetched.
-Nothing is fetched or run; `--upstream` is refused (it asks about software
-installed for one user).
+It only reads: nothing is fetched, run or written, it waits for no lock, and
+whoever asks reads the system's own records and sources under `/var/lib/recipe`
+(or the `--package-root` given), never a person's store. `--upstream` is refused
+(it asks about software installed for one user).
 
 | Field | Meaning |
 |---|---|
 | `schema_version`, `upstream_checked`, `updates`, `problems` | as above |
 | `root` | the root asked about: a path |
 | `root_name` | `A` or `B` on an A/B system, else `null` |
-| `unknown_changes` | the names in `updates` whose installed recipe's NEEDS Recipe has no record of |
+| `unknown_changes` | `name`, `reason`: a program about which something is not known. Either it is in `updates` and what its installed recipe asked for was not recorded, or it is not, and Recipe cannot tell whether its source changed the recipe without changing the version |
+| `system_change` | only when a system change is running or was interrupted: `operation`, `state` (`running`, `interrupted`, or `unknown` when the process that makes it is in another process-number namespace, a container), `root`, `message` |
 
-Each row adds `changes_known`. Recipe keeps what each installed system recipe
+Recipe keeps what each installed system recipe
 asked for, by `recipe_digest`, in `system-recipes.json` under `/var/lib/recipe`
 (`DIR/var/lib/recipe` with `--root`): the receipt cannot hold it, because an
 older Recipe refuses a receipt field it does not know. A package installed
@@ -1269,6 +1286,14 @@ neither is one from an earlier release that the current one no longer carries.
 A package has an update when the newer recipe names another version, when its
 recipe's content digest differs from the installed `recipe_digest`, or when
 the source publishes another recipe file than the one it was installed from.
+The recipe is the one `recipe --system update NAME` runs: the release's, else
+that of the source it was installed from while that is there (and no other's, also
+when its list is not on this computer: then the package is in `problems`), else that
+of the system's recipe folder (`/var/lib/recipe/recipes`), else that of the only
+source that has the name unless its version is older (a problem too), else the recipe
+file it was installed from. On an
+A/B system what a `recab copy` wiped from the other root counts as still there:
+the next system change writes it again before anything else.
 
 ```json
 {"schema_version": 1, "root": "/run/recab/other", "root_name": "B", "upstream_checked": false,
@@ -1277,7 +1302,8 @@ the source publishes another recipe file than the one it was installed from.
               "changes_known": true},
              {"name": "gh", "source": "levitate", "from": "2.103.3", "to": "2.104.0",
               "reason": "version", "changes": null, "changes_known": false}],
- "problems": [], "unknown_changes": ["gh"]}
+ "problems": [{"name": "extra", "source": "extra", "problem": "no index fetched yet; run 'recipe refresh extra' as root"}],
+ "unknown_changes": [{"name": "gh", "reason": "Recipe has no record of what the installed recipe asked for, so what the newer one newly asks for is not known, which is not the same as nothing"}]}
 ```
 
 ### 8.4 `recipe storage --json`
@@ -1353,21 +1379,79 @@ returned `ctx`.
 | `dependencies` | per dependency that ran: `name`, `state`, `steps` |
 | `contract`, `network_usage` | the Ginux contract the run was checked against, as Recipe prints it: `catalog`, `digest` and the `contract` itself (`catalog`, `allow`, `deny`: a few short rule names); absent for a run on the host. And the network summary: what the worker counted for Recipe's own downloads (a program's connections are not counted) |
 
-A failed run exits nonzero and prints `{"failure": {...}}` as today
-(`libc_mismatch`, `system_mismatch`). A
-system change (`--system`) keeps today's result fields (`action`, `package`,
-`other_root`, `effects`, ...) and adds `state` and `freed_bytes`.
+A failed run exits nonzero. `install` and `update` then print
+`{"failure": {...}}` when the program was not made for this system
+(`libc_mismatch`, `system_mismatch`).
 
-`update` of several recipes (`recipe update A B`, `recipe --system update A B`)
-answers for all of them together: `operation` is `update`, `packages` lists the
-recipes that ended installed, `outcomes` names every recipe with its result
-(`recipe`, `name`, `ok`, and `version`, `current` or `error`), and `failed`
-lists the ones that were not updated (`package`, `error`). One failure neither
-undoes nor stops the others; the command exits nonzero when one failed. A single
-recipe answers as before (its own finished run), so a front end reading one
-package's result does not meet the combined shape.
+`update` always prints a result, of one name or several, also when one or all
+failed, and `outcomes` in it has one entry per recipe asked for, in order (a
+name given twice is one recipe):
+
+| `outcomes` entry | Fields |
+|---|---|
+| done | `recipe` (the name asked for), `name` (the package), `ok` `true`, `changed` (`false` when it was current already), `version` |
+| not changed, because the system release no longer carries it (`--system`) | the same with `changed` `false`, and `not_in_release` `true` and `reason` |
+| failed | `recipe`, `name`, `ok` `false`, `error`: the cause, in the words that are on standard error |
+| stopped | the same with `stopped` `true`: it was running when the stop came and nothing of it was written, or it was not begun |
+
+`stopped` `true` beside `outcomes` says that the run was stopped. One failure
+neither undoes nor stops the others. The exit is 0 when every entry is `ok`, 143
+after a stop that left something undone, 21 when recab refused and every failure
+is that refusal (A/B, see the README; also when only the caches that were still due
+failed, for it), else 1.
+
+For one's own store an update of one program that succeeded is its finished run,
+the table above, with `outcomes` added. One that failed is
+`schema_version`, `operation` and `outcomes`, with `failure` beside them for a
+mismatch. Several names answer together:
+
+```json
+{"schema_version": 1, "operation": "update",
+ "outcomes": [{"recipe": "bat", "name": "bat", "ok": true, "changed": true, "version": "0.27.0"},
+              {"recipe": "gh", "name": "gh", "ok": false, "error": "package gh is not installed"}]}
+```
+
+A `--system` change (`install`, `update`, `remove`) has `outcomes` in the same
+form, whatever the number of names, and beside them what it did to the root:
+
+| Field | Meaning |
+|---|---|
+| `schema_version`, `operation`, `outcomes`, `stopped` | as above |
+| `package`, `state` | the first program of the run and its state in the root afterwards |
+| `packages` | every package written, dependencies included |
+| `present` | what the root already held |
+| `effects` | the root's effects recipe and library cache: `status` (`done`, `none`, `skipped`, `unchanged`, `failed`), `library_cache` |
+| `kept_config`, `new_config_beside`, `accounts_created`, `var_seeded`, `freed_bytes` | what it left alone, made and freed |
+| `root`, `receipt` | one root: where it was written |
+| `other_root`, `other_mount`, `running_root`, `active_now`, `in_other_root` | A/B: the same |
+
+An `install` of several names ends at its first failure; the names after it are
+entries with `ok` `false`. A change that ends before it comes to its recipes
+(stopped while it waited for another, say) prints only the first row and an
+empty `packages`.
+
+```json
+{"schema_version": 1, "operation": "update", "package": "bat", "packages": ["bat"], "present": [],
+ "outcomes": [{"recipe": "bat", "name": "bat", "ok": true, "changed": true, "version": "0.27.0"},
+              {"recipe": "gh", "name": "gh", "ok": false, "stopped": true, "error": "gh was not updated: the run was stopped before it"}],
+ "stopped": true, "state": "installed", "effects": {"status": "none", "recipe": "usr/lib/recipe/effects.rhai", "library_cache": {"status": "none"}},
+ "freed_bytes": 8887, "kept_config": [], "new_config_beside": [], "accounts_created": [], "var_seeded": [],
+ "other_root": "B", "other_mount": "/run/recab/other", "running_root": "A", "active_now": false, "in_other_root": true}
+```
+
+**Stopping.** A signal, or with `--stop-on-stdin-close` the closed standard
+input, stops `install`, `update`, `remove`, `download` and `build` at the next
+safe point, with exit 143. In a `--system` change that is: before anything is
+written into the root the running recipe ends and nothing of it is written; once
+its write has begun it is finished, and the stop takes effect before the next
+recipe. What was written then still gets the root's effects. The `stoppable`
+event (8.7) says when a stop has to wait. `apply-release` is not stopped.
+
+Every answer of a `--system` command carries `schema_version`.
 
 A `--system` change writes its history and what each recipe asked for; see 8.8.
+
+A finished install:
 
 ```json
 {"schema_version": 1, "operation": "install", "name": "ripgrep", "version": "15.2.0", "state": "installed",
@@ -1394,41 +1478,68 @@ With `--machine-events`, one JSON object per line with an `event` field:
   `running`, `done`, `already`, `none`, `skipped`, `failed`.
 - `fetch`: `recipe`, `source`, `bytes`, `total` (null when unknown).
 - `progress`: `recipe`, `phase`, `what`, `done`, `total`.
-- `done`: `recipe`; the last event of a run that succeeded.
+- `stoppable`: `value`, and with `false` also `part` (what is being done, as a
+  sentence) and `seconds` (about how long it takes at most): from here a stop
+  waits, until the event with `true`. Only a `--system` `install`, `update` or
+  `remove` emits it, around each write into the root and around its effects:
+  `{"event":"stoppable","value":false,"part":"Writing bat into the other root","seconds":10}`.
+- `done`: `recipe`; the last event of a run that succeeded. Of a run asked for
+  several, each recipe has one, and the last has `recipe` null.
 - `shadows`: `package`, `command`, `hidden`: an installed package's command
   comes before the system command `hidden` (a full path) on `PATH`. Told once,
   when the package is activated (also with `--json`); without either option
   the line is `ripgrep's 'rg' now comes before /usr/bin/rg on your PATH. Run
   /usr/bin/rg for the system one, or 'recipe remove ripgrep'.` Nothing is
   refused for it. A `--system` change tells the same for the system profile
-  of a root with the immutable-system marker, naming `recipe --system remove`.
+  of the root it writes, naming `recipe --system remove`.
 - `failed`: `recipe`, `step` (null when no step failed) and `reason`; the last
-  event of a run that failed. (The `refused` field of the downstream launcher's
+  event of a run that failed. Of a run asked for several, each recipe that
+  failed has one, and the last has `recipe` null. (The `refused` field of the downstream launcher's
   denied-connection log is gone: the native audit lines do not name the address.)
 
 The engine emits no `output` or `say` event, and there is no `agent` event.
-A `--system` change of one recipe ends as any change does; with several names
-the first `plan` event lists all of them with their steps, each recipe ends with
-its own `done` or `failed`, and a recipe that could not be started or written is
-one more `step` event whose status is failed, naming the recipe. The combined
-result (8.6) comes at the exit.
+
+A run of several names begins with one `plan` event that lists all of them with
+their steps. Each recipe that runs then emits its own events, its own `plan`
+(the recipe and its dependencies) among them: it adds to the first and does not
+replace it. Each failure is a `step` event with `status` `failed`, the recipe's
+name and the step that failed (when no step had begun, `install`, or `remove` for a
+removal). Each recipe
+has its own `done` or `failed`, except one a stop kept from beginning. The run
+ends with one `done` or `failed` whose `recipe` is null. This is the same for
+one's own store and for `--system`.
+
+In a `--system` change the recipe runs as a command of its own before its files
+are written into the root, so its own `done` or `failed` comes first, then the
+`stoppable` pair around the write (and a `failed` after the `done` when the write
+failed), and the run's last event is the one before the exit. For one recipe
+whose own run failed, that run's `failed` is the last one.
+The result (8.6) comes at the exit.
 
 ### 8.8 `recipe --system history --json`
 
-Every system change that succeeded, newest first, from
+Every system change that is in a root, newest first, from
 `system-history.jsonl` under `/var/lib/recipe` (the `/var` both roots share) or
 `DIR/var/lib/recipe` with `--root`: one JSON object per line, as the store's
-log (8.2), written by the change for each package it wrote or removed, with
-`root` naming the root it went into (`A` or `B` on an A/B system, the root's
-path otherwise). A change that wrote nothing writes nothing; a change a
-`recab copy` wiped and Recipe wrote again is recorded again. The file is
+log (`recipe history`, 6.3), with `root` naming the root it went into (`A` or `B`
+on an A/B system, the root's path otherwise). There is one entry for each package
+a change wrote or removed, written as soon as the root holds it, so also when a
+later step of the same command failed: `install`, `update` and `remove`, the base
+and each group of a release (`apply-release`, the base as `base`), an image
+tree's base (`record-base`), and a change that was interrupted and then finished.
+A change that wrote nothing writes nothing; a change a
+`recab copy` wiped and Recipe wrote again is recorded again. `source` is the
+source the recipe came from, as `updates` names it: a remote or folder source,
+`system` for the release, `local` for the system's recipe folder, null for a recipe file
+that lies in none. The file is
 readable by everyone and holds the newest entries (about 256 KiB when it passes
-512 KiB). Reading it needs neither recab nor a lock.
+512 KiB). Reading it needs neither recab nor a lock, and whoever asks reads the
+system's (or that of the `--package-root` given).
 
 ```json
 {"schema_version": 1, "history": [
- {"at": 1795400000, "what": "install", "package": "bat", "from": null, "to": "0.27.0", "source": null, "root": "B"},
- {"at": 1795300000, "what": "update", "package": "gh", "from": "2.103.3", "to": "2.104.0", "source": null, "root": "B"}]}
+ {"at": 1795400000, "what": "install", "package": "bat", "from": null, "to": "0.27.0", "source": "levitate", "root": "B"},
+ {"at": 1795300000, "what": "update", "package": "gh", "from": "2.103.3", "to": "2.104.0", "source": "levitate", "root": "B"}]}
 ```
 
 The store's own `recipe history --json` has no `root` field.

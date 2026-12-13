@@ -2,19 +2,20 @@
 //!
 //! The receipt cannot hold them: `system.json` is strict, and an older Recipe
 //! refuses a field it does not know, so what each installed recipe asked for
-//! (`system-recipes.json`, by recipe digest) and a log of the changes that
-//! succeeded (`system-history.jsonl`) live beside Recipe's other records under
+//! (`system-recipes.json`, by recipe digest) and a log of the changes a root
+//! holds (`system-history.jsonl`) live beside Recipe's other records under
 //! `/var/lib/recipe`. That `/var` is the computer's shared one, so both roots
 //! read it; a root that is not running (`--root DIR`, an installer's target)
 //! keeps its own under `DIR/var/lib/recipe`. Both are readable by everyone.
 use anyhow::{Context, Result, ensure};
+use levitate_recipe::fsx::{append_log, shared_dir, shared_file};
 use levitate_recipe::needs::Needs;
 use levitate_recipe::packages::HistoryEntry;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
@@ -22,7 +23,7 @@ use super::cli::Cli;
 /// What a system-installed recipe asked for when it was installed, by the
 /// recipe digest the root's receipt records.
 const RECIPES_FILE: &str = "system-recipes.json";
-/// One JSON line per system change that succeeded.
+/// One JSON line per package a system change wrote or removed.
 const HISTORY_FILE: &str = "system-history.jsonl";
 /// When the log grows past this, its oldest lines are dropped.
 const MAX_LOG: u64 = 512 * 1024;
@@ -43,18 +44,20 @@ const RECIPES_KIND: levitate_recipe::schema::Kind<'static> = levitate_recipe::sc
 };
 
 /// One package a system change wrote, as the history tells it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Change {
     /// `install`, `update` or `remove`.
     pub(crate) what: String,
     pub(crate) package: String,
     pub(crate) from: Option<String>,
     pub(crate) to: Option<String>,
+    /// The source its recipe came from, where that is known.
+    pub(crate) source: Option<String>,
 }
 
 /// A recipe as the root took it: the digest of the recipe file it was read
 /// from, and its NEEDS.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file_sha256: Option<String>,
@@ -69,12 +72,12 @@ struct Recipes {
     recipes: BTreeMap<String, Record>,
 }
 
-/// Where the records of a change go: the root a `--root` names, else the
-/// package root (`/var/lib/recipe` for root, on the `/var` both roots share).
+/// Where the records of a change are: in the root a `--root` names, else in
+/// the system's store (`/var/lib/recipe`, on the `/var` both roots share).
 pub(crate) fn dir(cli: &Cli) -> Result<PathBuf> {
     match &cli.root {
         Some(dir) => Ok(std::path::absolute(dir)?.join("var/lib/recipe")),
-        None => super::metadata::default_package_root(),
+        None => super::system_route::store(cli),
     }
 }
 
@@ -119,24 +122,26 @@ pub(crate) fn history(cli: &Cli) -> Result<Vec<HistoryEntry>> {
     Ok(entries)
 }
 
-/// Record a system change that succeeded: the packages it wrote into `root`
-/// (its slot's name, or its path) and what their recipes asked for. A record
-/// that cannot be written never undoes or fails the change; it is reported on
-/// the diagnostic stream.
+/// Record a system change that is in `root` (its slot's name, or its path):
+/// the packages it wrote or removed, and what their recipes asked for. `live`
+/// is every recipe digest a root's receipt or a waiting change still names;
+/// what is kept of any other recipe goes. What the log has of `changes` from
+/// `since` on is not written twice. A record that cannot be written
+/// never undoes or fails the change; it is reported on the diagnostic stream.
 pub(crate) fn note(
     cli: &Cli,
     root: &str,
     changes: &[Change],
     records: &[(String, Option<String>, Needs)],
+    live: Option<&BTreeSet<String>>,
+    since: Option<u64>,
 ) {
     let mut warnings = Vec::new();
-    if !records.is_empty()
-        && let Err(error) = remember_recipes(cli, records)
-    {
+    if let Err(error) = remember_recipes(cli, records, live) {
         warnings.push(format!("what its recipes asked for: {error:#}"));
     }
     if !changes.is_empty()
-        && let Err(error) = append_history(cli, root, changes)
+        && let Err(error) = append_history(cli, root, changes, since)
     {
         warnings.push(format!("its history: {error:#}"));
     }
@@ -147,8 +152,30 @@ pub(crate) fn note(
     }
 }
 
-fn remember_recipes(cli: &Cli, records: &[(String, Option<String>, Needs)]) -> Result<()> {
-    let mut all = recipes(cli)?;
+fn remember_recipes(
+    cli: &Cli,
+    records: &[(String, Option<String>, Needs)],
+    live: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    let path = dir(cli)?.join(RECIPES_FILE);
+    let before = match recipes(cli) {
+        Ok(before) => before,
+        // It cannot be read at all: leave it as it is.
+        Err(error) if fs::read(&path).is_err() => return Err(error),
+        // It can be read and is no usable record (cut off, edited, or a newer
+        // Recipe's): it is set aside, and a new one begins.
+        Err(error) => {
+            let aside = path.with_extension(format!("json.damaged-{}", super::system_route::now()));
+            fs::rename(&path, &aside)
+                .with_context(|| format!("setting {} aside", path.display()))?;
+            eprintln!(
+                "recipe: warning: {error:#}; it is kept as {} and a new one begins. What recipes installed before now asked for is not known until they are installed again.",
+                aside.display()
+            );
+            BTreeMap::new()
+        }
+    };
+    let mut all = before.clone();
     for (digest, file_sha256, needs) in records {
         all.insert(
             digest.clone(),
@@ -158,52 +185,39 @@ fn remember_recipes(cli: &Cli, records: &[(String, Option<String>, Needs)]) -> R
             },
         );
     }
-    let path = dir(cli)?.join(RECIPES_FILE);
-    write_record(
-        &path,
-        &Recipes {
-            schema_version: SCHEMA,
-            recipes: all,
-        },
-    )
-}
-
-fn write_record(path: &Path, recipes: &Recipes) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        anyhow::bail!("{} has no folder", path.display());
-    };
-    create_records_dir(parent)?;
-    let temp = path.with_extension("json.new");
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp)
-        .with_context(|| format!("writing {}", temp.display()))?;
-    out.write_all(&serde_json::to_vec_pretty(recipes)?)?;
-    out.sync_all()?;
-    fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
-}
-
-/// The folder of the records, readable by everyone: `/var/lib/recipe`, or the
-/// one a `--root` names.
-fn create_records_dir(path: &Path) -> Result<()> {
-    if !path.is_dir() {
-        fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    if let Some(live) = live {
+        all.retain(|digest, _| live.contains(digest));
     }
+    if all == before && (path.exists() || records.is_empty()) {
+        return Ok(());
+    }
+    if let Some(folder) = path.parent() {
+        shared_dir(folder)?;
+    }
+    let temp = path.with_extension("json.new");
+    let mut out = shared_file(&temp)?;
+    out.write_all(&serde_json::to_vec_pretty(&Recipes {
+        schema_version: SCHEMA,
+        recipes: all,
+    })?)?;
+    out.sync_all()?;
+    fs::rename(&temp, &path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
-fn append_history(cli: &Cli, root: &str, changes: &[Change]) -> Result<()> {
+fn append_history(cli: &Cli, root: &str, changes: &[Change], since: Option<u64>) -> Result<()> {
+    let logged: Vec<HistoryEntry> = match since {
+        Some(since) => history(cli)?
+            .into_iter()
+            .filter(|entry| entry.at >= since)
+            .collect(),
+        None => Vec::new(),
+    };
     let path = dir(cli)?.join(HISTORY_FILE);
     if let Some(parent) = path.parent() {
-        create_records_dir(parent)?;
+        shared_dir(parent)?;
     }
-    let mut bytes = Vec::new();
+    let mut lines = Vec::new();
     for change in changes {
         let entry = HistoryEntry::system(
             root,
@@ -211,21 +225,23 @@ fn append_history(cli: &Cli, root: &str, changes: &[Change]) -> Result<()> {
             &change.package,
             change.from.as_deref(),
             change.to.as_deref(),
+            change.source.as_deref(),
         );
-        bytes.extend(serde_json::to_vec(&entry)?);
-        bytes.push(b'\n');
+        if logged.iter().any(|old| {
+            HistoryEntry {
+                at: old.at,
+                ..entry.clone()
+            } == *old
+        }) {
+            continue;
+        }
+        lines.extend(serde_json::to_vec(&entry)?);
+        lines.push(b'\n');
     }
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    let length = file.metadata()?.len();
-    if length > MAX_LOG {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    if append_log(&path, &lines)? > MAX_LOG {
         trim(&path)?;
     }
     Ok(())
@@ -243,14 +259,7 @@ fn trim(path: &Path) -> Result<()> {
         }
     }
     let temp = path.with_extension("jsonl.new");
-    let mut staged = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp)
-        .with_context(|| format!("writing {}", temp.display()))?;
+    let mut staged = shared_file(&temp)?;
     staged.write_all(&text[start..])?;
     staged.sync_all()?;
     fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;

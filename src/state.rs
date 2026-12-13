@@ -106,7 +106,15 @@ pub fn key(
 ) -> Result<String> {
     let main = graph.last().context("empty recipe graph")?;
     let mut keys = BTreeMap::new();
-    node_key(graph, &main.recipe, defines, prefix, host_libc, host_os_id, &mut keys)
+    node_key(
+        graph,
+        &main.recipe,
+        defines,
+        prefix,
+        host_libc,
+        host_os_id,
+        &mut keys,
+    )
 }
 
 /// The state key of every recipe of `graph`, by recipe path.
@@ -119,7 +127,15 @@ pub(crate) fn keys(
 ) -> Result<BTreeMap<PathBuf, String>> {
     let main = graph.last().context("empty recipe graph")?;
     let mut keys = BTreeMap::new();
-    let main_key = node_key(graph, &main.recipe, defines, prefix, host_libc, host_os_id, &mut keys)?;
+    let main_key = node_key(
+        graph,
+        &main.recipe,
+        defines,
+        prefix,
+        host_libc,
+        host_os_id,
+        &mut keys,
+    )?;
     keys.insert(main.recipe.clone(), main_key);
     Ok(keys)
 }
@@ -142,7 +158,15 @@ fn node_key(
         let key = match keys.get(&dependency.recipe) {
             Some(key) => key.clone(),
             None => {
-                let key = node_key(graph, &dependency.recipe, defines, None, host_libc, host_os_id, keys)?;
+                let key = node_key(
+                    graph,
+                    &dependency.recipe,
+                    defines,
+                    None,
+                    host_libc,
+                    host_os_id,
+                    keys,
+                )?;
                 keys.insert(dependency.recipe.clone(), key.clone());
                 key
             }
@@ -532,6 +556,17 @@ pub fn hold_publications(state_dir: Option<&Path>) -> Result<()> {
     let base = crate::retained::state_root(state_dir)?.join("exports");
     std::fs::create_dir_all(&base)?;
     crate::publication::hold(&base.canonicalize()?)
+}
+
+/// [`hold_publications`], after deleting what runs that were cut off left in
+/// the state root: for a state root whose caller takes or deletes every
+/// publication itself before it ends (the system changes' producer). Nothing
+/// is deleted while another process holds them.
+pub fn take_publications(state_dir: &Path) -> Result<()> {
+    if !crate::publication::held(&state_dir.join("exports")) {
+        crate::publication::remove_orphans(&crate::retained::state_root(Some(state_dir))?);
+    }
+    hold_publications(Some(state_dir))
 }
 
 /// Delete the publications of earlier runs that a caller kept and no longer

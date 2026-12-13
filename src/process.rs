@@ -196,6 +196,7 @@ pub(crate) struct Run {
     route_stderr: Route,
     keep: Keep,
     deadline: Option<Duration>,
+    cancellable: bool,
 }
 
 impl Run {
@@ -206,7 +207,14 @@ impl Run {
             route_stderr: Route::Silent,
             keep: Keep::All,
             deadline: None,
+            cancellable: true,
         }
+    }
+
+    /// Cancellation does not stop it.
+    pub(crate) fn to_its_end(mut self) -> Self {
+        self.cancellable = false;
+        self
     }
 
     pub(crate) fn route(mut self, stdout: Route, stderr: Route) -> Self {
@@ -311,7 +319,7 @@ impl Run {
                     problem = Some(format!("command output exceeded its byte limit: {label}"));
                     break None;
                 }
-                if crate::cancellation::signal() != 0 {
+                if self.cancellable && crate::cancellation::signal() != 0 {
                     problem = Some(format!("command cancelled: {label}"));
                     break None;
                 }

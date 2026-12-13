@@ -7,6 +7,8 @@
 //!   recipe update <name>...         Update active packages from their current recipes
 //!   recipe remove <name>            Remove an installed package and its material
 //!   recipe installed                List active packages
+//!   recipe updates                  Say what update would change
+//!   recipe history                  List what was installed, updated and removed
 //!   recipe cleanup [<path>]         Delete downloads and build material
 //!   recipe state <path>             Print the state: none, downloaded, built, installed
 //!   recipe list                     List recipes in directory
@@ -21,6 +23,8 @@ mod cli;
 mod commands;
 #[path = "recipe/metadata.rs"]
 mod metadata;
+#[path = "recipe/outcome.rs"]
+mod outcome;
 #[path = "recipe/recab_lock.rs"]
 mod recab_lock;
 #[path = "recipe/release_route.rs"]

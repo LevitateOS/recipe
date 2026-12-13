@@ -26,6 +26,75 @@ pub fn open_regular(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Create `path` and every missing folder above it, each readable by
+/// everyone whatever the umask; folders that exist stay as they are.
+pub fn shared_dir(path: &Path) -> Result<()> {
+    let missing: Vec<&Path> = path
+        .ancestors()
+        .take_while(|folder| !folder.as_os_str().is_empty() && !folder.exists())
+        .collect();
+    for folder in missing.into_iter().rev() {
+        match fs::create_dir(folder) {
+            Ok(()) => fs::set_permissions(folder, fs::Permissions::from_mode(0o755))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", folder.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Create or empty `path` for writing, readable by everyone whatever the
+/// umask, without following a link.
+pub fn shared_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    Ok(file)
+}
+
+/// Add `lines` to the log at `path`, which everyone may read. A last line a
+/// crash cut off is ended first, so it does not swallow the first new one.
+/// Returns the log's length.
+pub fn append_log(path: &Path, lines: &[u8]) -> Result<u64> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || std::os::unix::fs::MetadataExt::uid(&metadata) != unsafe { libc::geteuid() }
+    {
+        bail!("{} is not a regular file of this user", path.display());
+    }
+    if metadata.permissions().mode() & 0o777 != 0o644 {
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    let mut bytes = Vec::with_capacity(lines.len() + 1);
+    if metadata.len() > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            bytes.push(b'\n');
+        }
+    }
+    bytes.extend_from_slice(lines);
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(metadata.len() + bytes.len() as u64)
+}
+
 /// Open (optionally creating) a private 0600 lease file, without following links.
 pub fn open_lease(path: &Path, create: bool) -> Result<File> {
     let file = OpenOptions::new()
@@ -233,24 +302,20 @@ pub(crate) fn open_in_root(
     relative: &str,
     flags: libc::c_int,
 ) -> std::io::Result<OwnedFd> {
-    let dir = open_dir(root)?;
-    let name = cstring(relative.as_bytes())?;
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS;
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of::<libc::open_how>(),
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    let resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS;
+    open_resolved(root, relative, flags, resolve)
+}
+
+/// Open `relative` below the directory `base` through no link at all:
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`; a link on the way fails
+/// with `ELOOP`. For a path whose folders others than root may change.
+pub(crate) fn open_without_links(
+    base: &Path,
+    relative: &str,
+    flags: libc::c_int,
+) -> std::io::Result<OwnedFd> {
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    open_resolved(base, relative, flags, resolve)
 }
 
 /// Open `relative` below the directory `base`, following every link on the
@@ -265,11 +330,21 @@ pub(crate) fn open_beneath(
     relative: &str,
     flags: libc::c_int,
 ) -> std::io::Result<OwnedFd> {
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
+    open_resolved(base, relative, flags, resolve)
+}
+
+fn open_resolved(
+    base: &Path,
+    relative: &str,
+    flags: libc::c_int,
+    resolve: u64,
+) -> std::io::Result<OwnedFd> {
     let dir = open_dir(base)?;
     let name = cstring(relative.as_bytes())?;
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
+    how.resolve = resolve;
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,

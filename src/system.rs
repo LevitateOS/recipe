@@ -17,8 +17,10 @@ use std::{
 pub const RECEIPT: &str = "usr/lib/recipe/system.json";
 mod journal;
 pub use journal::{
-    JOURNAL, Recovered, describe as describe_change, pending as pending_change,
-    pending_line as pending_change_line, recover, skip_space_check,
+    EFFECTS_DUE, JOURNAL, MODES_CHECKED, Record as RecoveredRecord, Recovered,
+    describe as describe_change, effects_due, effects_ran, mark_modes_checked, modes_checked,
+    pending as pending_change, pending_line as pending_change_line, recover, skip_space_check,
+    written,
 };
 pub const PROFILE: &str = "usr/lib/recipe/profile";
 /// The reserved package a root's effects recipe (`usr/lib/recipe/effects.rhai`)
@@ -592,7 +594,11 @@ pub fn payloads(result: &serde_json::Value, target: &str) -> Result<Vec<Payload>
                 .context("hardlink seed has no target")?;
             paths.insert(path, source);
         }
-        ensure!(!files.is_empty(), "empty system output");
+        // An effects recipe may have nothing to rebuild.
+        ensure!(
+            target == "effects" || !files.is_empty(),
+            "empty system output"
+        );
         let declared = manifest.accounts.clone();
         let removals = manifest
             .removals
@@ -656,9 +662,56 @@ pub fn payloads(result: &serde_json::Value, target: &str) -> Result<Vec<Payload>
     }
     Ok(payloads)
 }
+/// One package a change writes or removes, as the history tells it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Changed {
+    /// `install`, `update` or `remove`.
+    pub what: String,
+    pub package: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// The recipe it was produced from.
+    pub recipe: PathBuf,
+    pub recipe_digest: String,
+}
+
+impl Changed {
+    /// What `payloads` and the removal of `remove` change in a root whose
+    /// receipt is `old`.
+    fn of(old: &Receipt, payloads: &[Payload], remove: Option<&str>) -> Vec<Changed> {
+        let version = |name: &str| old.packages.get(name).map(|held| held.version.clone());
+        let written = payloads.iter().map(|payload| {
+            let package = &payload.package;
+            let from = version(&package.name);
+            Changed {
+                what: if from.is_some() { "update" } else { "install" }.into(),
+                package: package.name.clone(),
+                from,
+                to: Some(package.version.clone()),
+                recipe: package.recipe.clone(),
+                recipe_digest: package.recipe_digest.clone(),
+            }
+        });
+        let removed = remove
+            .and_then(|name| old.packages.get(name))
+            .map(|package| Changed {
+                what: "remove".into(),
+                package: package.name.clone(),
+                from: Some(package.version.clone()),
+                to: None,
+                recipe: package.recipe.clone(),
+                recipe_digest: package.recipe_digest.clone(),
+            });
+        written.chain(removed).collect()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Plan {
     pub receipt: Receipt,
+    /// What the change does, package by package.
+    #[serde(skip)]
+    pub changes: Vec<Changed>,
     pub wanted: BTreeMap<String, Entry>,
     pub removals: Vec<String>,
     /// Configuration files under `etc/` the administrator changed since they
@@ -747,7 +800,7 @@ pub fn reconcile(
                 if *name != EFFECTS_PACKAGE && current.as_ref() != Some(prior) {
                     ensure!(
                         edited_config(path, prior, current.as_ref()),
-                        "administrator edit or damaged owned file at {path}; refusing to overwrite/remove it"
+                        "administrator edit or damaged owned file at {path}; refusing to overwrite/remove it. If a change of {name} was cut short, run it again with the recipe it ran: files already as that recipe makes them count as done"
                     );
                     if current.is_some() {
                         kept.insert(path.clone());
@@ -924,6 +977,7 @@ pub fn reconcile(
         .collect();
     Ok(Plan {
         receipt,
+        changes: Vec::new(),
         wanted,
         removals: removals.into_iter().collect(),
         kept,
@@ -1454,12 +1508,12 @@ fn write_running_account_file(
         out.write_all(text.as_bytes())?;
         out.sync_all()?;
         drop(out);
-        fs::set_permissions(plus, fs::Permissions::from_mode(mode))?;
         if let Some((uid, gid)) = owner
             && unsafe { libc::geteuid() } == 0
         {
             std::os::unix::fs::lchown(plus, Some(uid), Some(gid))?;
         }
+        fs::set_permissions(plus, fs::Permissions::from_mode(mode))?;
         fs::rename(plus, path)?;
         Ok(())
     })()
@@ -1693,6 +1747,7 @@ pub fn plan(
     remove: Option<&str>,
 ) -> Result<Plan> {
     let accounts = resolve_owners(root, payloads)?;
+    let changes = Changed::of(old, payloads, remove);
     // Files an interrupted change already put in place as these payloads
     // have them count as done (see [`adopt_written`]).
     let mut old = old.clone();
@@ -1702,6 +1757,7 @@ pub fn plan(
     let old = &old;
     let observed = observe(root, old, &old.affected(payloads, remove))?;
     let mut plan = reconcile(old, payloads, remove, &observed)?;
+    plan.changes = changes;
     plan.accounts = accounts.files;
     plan.running_accounts = accounts.running;
     Ok(plan)
@@ -1745,6 +1801,7 @@ pub fn plan_base(
         payload.package.name == BASE_PACKAGE,
         "a base plan needs the base package"
     );
+    let changes = Changed::of(old, std::slice::from_ref(&*payload), None);
     let mut old = old.clone();
     // What is never the base's (machine files, the target metadata, the
     // receipt; `crate::release::is_base_path`) is neither written nor
@@ -1829,6 +1886,7 @@ pub fn plan_base(
     let payloads = std::slice::from_ref(&*payload);
     let observed = observe(root, &old, &old.affected(payloads, None))?;
     let mut plan = reconcile(&old, payloads, None, &observed)?;
+    plan.changes = changes;
     plan.accounts = accounts.files;
     plan.running_accounts = accounts.running;
     Ok(BasePlan {
@@ -2009,7 +2067,7 @@ pub(crate) fn xattr(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
 }
 
 /// What the root at `root` holds now for each of `paths`. Owners and extended
-/// attributes are only set when Recipe runs as root (see `own`); another
+/// attributes are only set when Recipe runs as root (see `dress`); another
 /// user's run reports what the receipt recorded for them.
 pub fn observe(
     root: &Path,
@@ -2096,25 +2154,79 @@ pub fn observe(
     Ok(found)
 }
 
-fn own(path: &Path, entry: &Entry) -> Result<()> {
+/// Give `path` the owner, mode and extended attributes of `entry`, in this
+/// order: a change of owner clears the set-user-ID and set-group-ID bits and
+/// file capabilities.
+fn dress(path: &Path, entry: &Entry) -> Result<()> {
+    use std::os::{fd::AsFd, unix::fs::OpenOptionsExt};
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    dress_open(opened.as_fd(), path, entry)
+}
+
+/// [`dress`] for what `opened` names, which is at `path`: nothing swapped in
+/// at that path since is followed or touched.
+fn dress_open(opened: std::os::fd::BorrowedFd<'_>, path: &Path, entry: &Entry) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let found = fs::File::from(opened.try_clone_to_owned()?)
+        .metadata()?
+        .file_type();
+    let expected = match entry.kind.as_str() {
+        "dir" => found.is_dir(),
+        "symlink" => found.is_symlink(),
+        _ => found.is_file(),
+    };
+    ensure!(
+        expected,
+        "{} was replaced by something else while Recipe wrote it",
+        path.display()
+    );
     // Ownership and extended attributes are set when Recipe runs as root, which
     // a system change does. Another user's run (a check, not a system) skips them.
-    if unsafe { libc::geteuid() } != 0 {
-        return Ok(());
-    }
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let root = unsafe { libc::geteuid() } == 0;
     ensure!(
-        unsafe { libc::lchown(c.as_ptr(), entry.uid, entry.gid) } == 0,
+        !root
+            || unsafe {
+                libc::fchownat(
+                    opened.as_raw_fd(),
+                    c"".as_ptr(),
+                    entry.uid,
+                    entry.gid,
+                    libc::AT_EMPTY_PATH,
+                )
+            } == 0,
         "cannot set the owner of {}: {}",
         path.display(),
         std::io::Error::last_os_error()
     );
+    if entry.kind != "symlink" {
+        crate::fsx::chmod_fd(opened, entry.mode)
+            .with_context(|| format!("cannot set the mode of {}", path.display()))?;
+    }
+    if !root {
+        return Ok(());
+    }
+    // An attribute has no call for such a descriptor, only its /proc name; a
+    // link's own is set by the link's path, which `lsetxattr` does not follow.
+    let c = if entry.kind == "symlink" {
+        std::ffi::CString::new(path.as_os_str().as_bytes())?
+    } else {
+        std::ffi::CString::new(format!("/proc/self/fd/{}", opened.as_raw_fd()))?
+    };
+    let set = if entry.kind == "symlink" {
+        libc::lsetxattr
+    } else {
+        libc::setxattr
+    };
     for (name, value) in &entry.xattrs {
         let value = hex::decode(value)?;
         let name = std::ffi::CString::new(name.as_bytes())?;
         ensure!(
             unsafe {
-                libc::lsetxattr(
+                set(
                     c.as_ptr(),
                     name.as_ptr(),
                     value.as_ptr().cast(),
@@ -2126,6 +2238,47 @@ fn own(path: &Path, entry: &Entry) -> Result<()> {
             path.display(),
             std::io::Error::last_os_error()
         );
+    }
+    Ok(())
+}
+
+/// Whether the mode `have` is `entry`'s but for set-user-ID and set-group-ID
+/// bits it lacks: so did Recipe leave such files up to 0.2, which set the
+/// owner after the mode.
+fn lacks_set_id(have: u32, entry: &Entry) -> bool {
+    entry.mode & 0o6000 != 0 && have & 0o7777 == entry.mode & 0o1777
+}
+
+/// The files in the root at `root` that are as its `receipt` says but for the
+/// set-user-ID and set-group-ID bits they lack (see [`lacks_set_id`]).
+pub fn without_set_id(root: &Path, receipt: &Receipt) -> Result<Vec<String>> {
+    let recorded: BTreeMap<&String, &Entry> = receipt
+        .packages
+        .values()
+        .flat_map(|package| &package.files)
+        .filter(|(_, entry)| entry.kind != "dir" && entry.mode & 0o6000 != 0)
+        .collect();
+    let paths = recorded.keys().map(|path| (*path).clone()).collect();
+    Ok(observe(root, receipt, &paths)?
+        .into_iter()
+        .filter(|(path, have)| {
+            let entry = recorded[path];
+            lacks_set_id(have.mode, entry)
+                && (have.uid, have.gid, &have.sha256) == (entry.uid, entry.gid, &entry.sha256)
+        })
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// Give the files `paths` of the root at `root` the mode its `receipt` says.
+pub fn give_set_id(root: &Path, receipt: &Receipt, paths: &[String]) -> Result<()> {
+    for path in paths {
+        let entry = receipt
+            .packages
+            .values()
+            .find_map(|package| package.files.get(path))
+            .context("no package has this file")?;
+        dress(&confined(root, path, false)?, entry)?;
     }
     Ok(())
 }
@@ -2150,8 +2303,7 @@ fn move_payload(
         digest.is_some() && digest == entry.sha256.as_ref(),
         "{name} changed after the recipe published it"
     );
-    fs::set_permissions(source, fs::Permissions::from_mode(entry.mode))?;
-    own(source, entry)?;
+    dress(source, entry)?;
     match fs::rename(source, dest) {
         Ok(()) => Ok(true),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Ok(false),
@@ -2180,8 +2332,23 @@ fn sync_root(root: &Path) -> Result<()> {
 /// files go and the receipt is replaced (`system/journal.rs`). An
 /// interrupted change is undone or finished by [`recover`]; the caller
 /// chose `root`, which is never the booted root of an A/B system.
-pub fn apply(root: &Path, payloads: &[Payload], plan: &Plan) -> Result<()> {
-    journal::apply(root, payloads, plan)
+///
+/// The payloads' state seeds are made in `state_root` (whose `var/` is the
+/// system's `/var`: the root itself, or on an A/B system the running root,
+/// where the shared `/var` is mounted; None makes none) with the same change:
+/// each only where nothing exists, and never recorded as owned or removed.
+/// Returns the seeds made.
+///
+/// The change stays journalled, with `record` (what the caller records of
+/// it), until the caller has recorded it and calls [`written`].
+pub fn apply(
+    root: &Path,
+    state_root: Option<&Path>,
+    payloads: &[Payload],
+    plan: &Plan,
+    record: serde_json::Value,
+) -> Result<Vec<String>> {
+    journal::apply(root, state_root, payloads, plan, record)
 }
 
 /// Record `receipt` as the system receipt of the root at `root`, durably.
@@ -2201,7 +2368,7 @@ struct StagedReceipt {
 fn stage_receipt(root: &Path, receipt: &Receipt) -> Result<StagedReceipt> {
     let path = confined(root, RECEIPT, true)?;
     let temp = path.with_extension("json.new");
-    let mut out = fs::File::create(&temp)?;
+    let mut out = crate::fsx::shared_file(&temp)?;
     out.write_all(&serde_json::to_vec(receipt)?)?;
     Ok(StagedReceipt { temp, path })
 }
@@ -2286,7 +2453,10 @@ pub fn rebuild_library_cache(root: &Path) -> Result<bool> {
         .current_dir("/")
         .args(["-X", "-i", "-r"])
         .arg(&root);
+    // A stop does not reach it: the change it belongs to is written.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let finished = crate::process::Run::new(command)
+        .to_its_end()
         .keep(crate::process::Keep::Tail(4096))
         .deadline(std::time::Duration::from_secs(120))
         .run()?;
@@ -2299,89 +2469,6 @@ pub fn rebuild_library_cache(root: &Path) -> Result<bool> {
         String::from_utf8_lossy(&finished.tail).trim()
     );
     Ok(true)
-}
-
-/// Create the payloads' state seeds in `state_root` (whose `var/` is the
-/// system's `/var`: the root itself, or on an A/B system the running root,
-/// where the shared `/var` is mounted). A seed is made only where nothing
-/// exists; an existing path is never changed, and nothing is recorded or ever
-/// removed. A seed below a link or a non-directory (`var/run -> ../run`) is
-/// left out. Returns the paths made.
-pub fn seed(state_root: &Path, payloads: &[Payload]) -> Result<Vec<String>> {
-    let mut made = Vec::new();
-    // Parents sort before their children.
-    let all: BTreeMap<&String, (&Payload, &Entry)> = payloads
-        .iter()
-        .flat_map(|p| p.seeds.iter().map(move |(path, e)| (path, (p, e))))
-        .collect();
-    'seeds: for (name, (payload, entry)) in all {
-        let parts: Vec<&str> = name.split('/').collect();
-        let mut dest = state_root.to_path_buf();
-        for (i, part) in parts.iter().enumerate() {
-            ensure!(
-                !part.is_empty() && *part != "." && *part != "..",
-                "invalid seed path {name}"
-            );
-            dest.push(part);
-            if i + 1 == parts.len() {
-                break;
-            }
-            match fs::symlink_metadata(&dest) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => continue 'seeds,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir(&dest)?;
-                    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
-                }
-                Err(e) => return Err(e).with_context(|| format!("reading {}", dest.display())),
-            }
-        }
-        if fs::symlink_metadata(&dest).is_ok() {
-            continue;
-        }
-        match entry.kind.as_str() {
-            "dir" => {
-                fs::create_dir(&dest)?;
-                fs::set_permissions(&dest, fs::Permissions::from_mode(entry.mode))?;
-            }
-            "symlink" => {
-                std::os::unix::fs::symlink(entry.link.as_ref().context("missing symlink")?, &dest)?;
-            }
-            "file" => {
-                let source = payload
-                    .root
-                    .join(payload.paths.get(name).context("seed source is missing")?);
-                ensure!(
-                    fs::symlink_metadata(&source)?.is_file(),
-                    "seed {} is not a regular file",
-                    source.display()
-                );
-                // The payload is deleted afterwards: move the file when it
-                // shares the disk and no other name uses it, else reflink/copy.
-                let md = fs::symlink_metadata(&source)?;
-                let same_disk = std::os::unix::fs::MetadataExt::nlink(&md) == 1
-                    && std::os::unix::fs::MetadataExt::dev(&fs::metadata(state_root)?)
-                        == std::os::unix::fs::MetadataExt::dev(&md);
-                if !same_disk || fs::rename(&source, &dest).is_err() {
-                    crate::fsx::copy_reflink(&source, &dest)?;
-                }
-                fs::set_permissions(&dest, fs::Permissions::from_mode(entry.mode))?;
-            }
-            other => anyhow::bail!("unsupported seed kind {other} for {name}"),
-        }
-        own(&dest, entry)?;
-        made.push(name.clone());
-    }
-    for name in &made {
-        let path = state_root.join(name);
-        if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
-            fs::File::open(&path)?.sync_all()?;
-        }
-        if let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-    }
-    Ok(made)
 }
 
 /// Kernel process I/O counters, including streams and reaped children. These

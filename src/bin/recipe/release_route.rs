@@ -39,21 +39,28 @@ use levitate_recipe::system::{self, BASE_PACKAGE};
 use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
-use super::system_records::Change as Recorded;
 use super::system_route::{
-    Roots, effects, finish, immutable, load_record, now, pending_json, producer_args,
-    recover_first, roots, save_record, settle, tell, timed, write_into,
+    Records, Roots, Site, effects, finish, history_of, immutable, load_record, mend, now,
+    pending_json, producer_args, record, recover_first, repair_modes, roots, save_record, settle,
+    store, tell, timed, write_into,
 };
 
 /// Where the root is, and what kind of root it is.
 struct Target {
     root: PathBuf,
-    /// Whose `var/` is the system's `/var` (seeds go there).
-    state_root: PathBuf,
     /// `other-root`, `running` or `target`.
     route: &'static str,
     place: String,
     ab: Option<Roots>,
+}
+
+impl Target {
+    fn site(&self) -> Site<'_> {
+        match &self.ab {
+            Some(roots) => Site::other(roots),
+            None => Site::single(&self.root, self.place.clone()),
+        }
+    }
 }
 
 fn booted_root() -> PathBuf {
@@ -77,7 +84,6 @@ fn target(cli: &Cli) -> Result<Target> {
             );
         }
         return Ok(Target {
-            state_root: root.clone(),
             place: format!("the target root {}", root.display()),
             root,
             route: "target",
@@ -87,7 +93,6 @@ fn target(cli: &Cli) -> Result<Target> {
     if !immutable() {
         let root = std::fs::canonicalize(booted_root())?;
         return Ok(Target {
-            state_root: root.clone(),
             root,
             route: "running",
             place: "this system's root".into(),
@@ -100,7 +105,6 @@ fn target(cli: &Cli) -> Result<Target> {
     system::share_accounts(&roots.booted, &roots.other_name);
     Ok(Target {
         root: roots.other.clone(),
-        state_root: roots.booted.clone(),
         route: "other-root",
         place: format!(
             "the other root ({}, {})",
@@ -144,8 +148,8 @@ fn step_event(cli: &Cli, n: u32, text: &str) {
     );
 }
 
-fn progress_path() -> Result<PathBuf> {
-    Ok(super::metadata::default_package_root()?.join("apply-release.json"))
+fn progress_path(cli: &Cli) -> Result<PathBuf> {
+    Ok(store(cli)?.join("apply-release.json"))
 }
 
 /// What the base step did.
@@ -184,7 +188,13 @@ impl BaseDone {
 }
 
 /// Replace the root's `base` with the release's base tree.
-fn apply_base(folder: &Path, release: &release::Release, target: &Target) -> Result<BaseDone> {
+fn apply_base(
+    cli: &Cli,
+    folder: &Path,
+    release: &release::Release,
+    target: &Target,
+) -> Result<BaseDone> {
+    let site = target.site();
     // The staging folder is the first write into the root.
     super::recab_lock::before_write()?;
     let dir = release::staging(&target.root)?;
@@ -211,11 +221,24 @@ fn apply_base(folder: &Path, release: &release::Release, target: &Target) -> Res
             );
         }
         let payloads = std::slice::from_ref(&payload);
-        let seeded = system::seed(&target.state_root, payloads)?;
         eprintln!("Writing the base...");
-        timed("apply base", || {
-            system::apply(&target.root, payloads, &based.plan)
+        let records = Records {
+            history: history_of(cli, &based.plan.changes),
+            ..Records::default()
+        };
+        let journalled = serde_json::to_value(&records)?;
+        let seeded = timed("apply base", || {
+            system::apply(
+                &target.root,
+                Some(site.state_root),
+                payloads,
+                &based.plan,
+                journalled,
+            )
         })?;
+        // It is in the root: recorded before anything that can fail.
+        record(cli, &site, records, None, &based.plan.receipt)?;
+        system::written(&target.root, !cli.no_effects)?;
         let created: Vec<(String, system::Account)> = payload
             .package
             .accounts
@@ -270,11 +293,11 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     // A change cut off in this root (a step of an earlier apply among them)
     // is undone or finished at file level before anything else, and before
     // the step record is looked at.
-    recover_first(cli, &root)?;
+    recover_first(cli, &target.site())?;
     // Changes waiting for the other root that a copy wiped are written
     // first, so the release lands on top of them.
     let not_done = match &target.ab {
-        Some(roots) => settle(cli, roots, None)?,
+        Some(roots) => settle(cli, roots, None)?.failed,
         None => Vec::new(),
     };
     for (package, why) in &not_done {
@@ -320,7 +343,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         );
     };
     let base_current = base.recipe_digest == release.digest;
-    let progress = progress_path()?;
+    let progress = progress_path(cli)?;
     let mut record = release::Progress {
         schema: release::Progress::SCHEMA,
         root: root.clone(),
@@ -366,6 +389,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     // 1. The base.
     step(&mut record, "base")?;
     step_event(cli, 2, "Replacing the base");
+    repair_modes(&root, &receipt)?;
     let base = if base_current {
         eprintln!(
             "The base of {} is {} {} already.",
@@ -373,14 +397,12 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         );
         BaseDone::default()
     } else {
-        apply_base(&folder, &release, &target)?
+        apply_base(cli, &folder, &release, &target)?
     };
     // 2. The groups, from the release's recipes.
     step(&mut record, "groups")?;
     step_event(cli, 3, "Installing the release's groups");
-    let unpacked = super::metadata::default_package_root()?
-        .join("release")
-        .join(m.serial.to_string());
+    let unpacked = store(cli)?.join("release").join(m.serial.to_string());
     if std::fs::symlink_metadata(&unpacked).is_ok() {
         levitate_recipe::fsx::make_removable(&unpacked);
         std::fs::remove_dir_all(&unpacked)?;
@@ -401,11 +423,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     let saved_path = cli.recipes_path.replace(recipes.clone());
     // Read once after the base: each write hands on the receipt it wrote.
     let mut receipt = system::read_receipt(&root)?;
-    let context = if target.ab.is_some() {
-        "other-root"
-    } else {
-        "root"
-    };
+    let site = target.site();
     let mut written = Vec::new();
     let mut not_in_release = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
@@ -423,12 +441,11 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         eprintln!("Installing {name} from the release's recipes...");
         match write_into(
             cli,
-            &root,
+            &site,
             &receipt,
-            &target.state_root,
             &std::fs::canonicalize(&path)?,
             &args,
-            context,
+            None,
         ) {
             Ok(mut w) => {
                 if let Some(wrote) = w.receipt.take() {
@@ -439,12 +456,13 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
                 written.push(w);
             }
             Err(e) => {
-                failed.push((name, format!("{e:#}")));
-                // A group can fail after its receipt was written (its seeds,
-                // discarding the producer's outputs, the flush that follows
-                // the rename): the next group writes on the receipt on the
-                // disk, not on the one from before.
-                receipt = system::read_receipt(&root)?;
+                let finished;
+                (receipt, finished) = mend(cli, &site)?;
+                if finished {
+                    seen.insert(name);
+                } else {
+                    failed.push((name, format!("{e:#}")));
+                }
             }
         }
     }
@@ -467,43 +485,30 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     let mut effects = effects(cli, &root, &receipt);
     // A change waiting in Recipe's A/B record for a package the release has
     // just replaced is done with: written again after a copy, it would bring
-    // back the older recipe.
+    // back the older recipe. One the release left alone waits on, with the
+    // dependencies it shares with the release as they are now.
     if target.ab.is_some() {
         let after = effects.receipt.take().unwrap_or(receipt);
-        let mut changes = load_record()?;
-        let before = changes.changes.len();
-        changes.changes.retain(|c| {
+        let mut record = load_record(cli)?;
+        record.changes.retain(|c| {
             c.action == "remove"
-                || c.expects
-                    .iter()
-                    .all(|(n, d)| after.packages.get(n).is_none_or(|p| &p.recipe_digest == d))
+                || c.expects.get(&c.package).is_none_or(|digest| {
+                    after
+                        .packages
+                        .get(&c.package)
+                        .is_none_or(|p| &p.recipe_digest == digest)
+                })
         });
-        if changes.changes.len() != before {
-            save_record(&changes)?;
+        for change in &mut record.changes {
+            for (name, digest) in &mut change.expects {
+                if let Some(held) = after.packages.get(name) {
+                    digest.clone_from(&held.recipe_digest);
+                }
+            }
         }
+        save_record(cli, &record)?;
     }
     let merged = super::system_route::Written::merge(written);
-    // The base is a system change that succeeded too: one entry for it, and
-    // then the same log and records as any other change, with the root they
-    // went into.
-    let mut merged = merged;
-    if !base_current {
-        merged.history.push(Recorded {
-            what: if previous.is_some() {
-                "update".into()
-            } else {
-                "install".into()
-            },
-            package: BASE_PACKAGE.to_owned(),
-            from: previous.as_ref().map(|p| p.version.clone()),
-            to: Some(m.version.clone()),
-        });
-    }
-    let label = match &target.ab {
-        Some(roots) => roots.other_name.clone(),
-        None => root.display().to_string(),
-    };
-    merged.note(cli, &label);
     let updated: Vec<String> = merged.expects.keys().cloned().collect();
     let done = failed.is_empty() && !effects.failed();
     if running && done {
@@ -607,7 +612,30 @@ pub(crate) fn record_base(cli: &Cli, manifest: &Path) -> Result<()> {
             tree.display()
         );
     }
+    let mut held = system::read_receipt(&tree)?;
+    // A staged tree keeps its modes in its target metadata, not on the files.
+    if !tree.join(levitate_recipe::target::MANIFEST).exists() {
+        repair_modes(&tree, &held)?;
+    }
+    let from = held.packages.remove(BASE_PACKAGE).map(|base| base.version);
     let recorded = release::record_base(&tree, manifest)?;
+    let after = system::read_receipt(&tree)?;
+    if let Some(base) = after.packages.get(BASE_PACKAGE) {
+        let change = system::Changed {
+            what: if from.is_some() { "update" } else { "install" }.into(),
+            package: base.name.clone(),
+            from,
+            to: Some(base.version.clone()),
+            recipe: base.recipe.clone(),
+            recipe_digest: base.recipe_digest.clone(),
+        };
+        let site = Site::single(&tree, format!("the tree {}", tree.display()));
+        let records = Records {
+            history: history_of(cli, &[change]),
+            ..Records::default()
+        };
+        record(cli, &site, records, None, &after)?;
+    }
     finish(
         cli,
         serde_json::json!({"action": "record-base", "root": tree, "package": BASE_PACKAGE,

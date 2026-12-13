@@ -23,8 +23,9 @@
 //!   missing and never overwritten or recorded (as recipe state seeds);
 //! - left out, if present: `boot`, `home`, `root`, `proc`, `sys`, `dev`,
 //!   `run`, `tmp`, `lost+found` and what is below them; `usr/lib/recab/`;
-//!   Recipe's receipt and profile (`usr/lib/recipe/system.json`,
-//!   `usr/lib/recipe/profile/`); the machine files ([`MACHINE_FILES`]); a
+//!   Recipe's receipt, profile and marks (`usr/lib/recipe/system.json`,
+//!   `usr/lib/recipe/profile/`, `usr/lib/recipe/effects-due` and
+//!   `usr/lib/recipe/modes-checked`); the machine files ([`MACHINE_FILES`]); a
 //!   staged tree's target metadata (`.recipe-target-metadata.json`, which
 //!   [`record_base`] rewrites after recording, bookkeeping like the
 //!   receipt); and `usr/lib/levitate/release.json`, which Recipe writes from
@@ -244,6 +245,8 @@ fn place(rel: &str) -> Place {
         || rel.starts_with("usr/lib/recab/")
         || rel == target::MANIFEST
         || rel == system::RECEIPT
+        || rel == system::EFFECTS_DUE
+        || rel == system::MODES_CHECKED
         || rel == system::PROFILE
         || rel.starts_with(&format!("{}/", system::PROFILE))
         || rel == INSTALLED
@@ -726,7 +729,8 @@ pub struct Recorded {
 /// [`unpack_base`] (numeric owners as they are in the tree, extended
 /// attributes but `security.selinux`, `var/` and paths another package of
 /// the tree's receipt owns left out) as the package `base` in the tree's
-/// receipt. It is the last step before the image is made from the tree.
+/// receipt, and mark the tree's modes as checked ([`system::modes_checked`]).
+/// It is the last step before the image is made from the tree.
 pub fn record_base(tree: &Path, manifest: &Path) -> Result<Recorded> {
     let bytes = fs::read(manifest).with_context(|| format!("reading {}", manifest.display()))?;
     let installed: Installed = serde_json::from_slice(&bytes)
@@ -754,10 +758,10 @@ pub fn record_base(tree: &Path, manifest: &Path) -> Result<Recorded> {
     let dest = tree.join(INSTALLED);
     fs::create_dir_all(dest.parent().unwrap())?;
     fs::write(&dest, &bytes)?;
-    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
     if unsafe { libc::geteuid() } == 0 {
         std::os::unix::fs::lchown(&dest, Some(0), Some(0))?;
     }
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
     if staged {
         // The folder made above is root's in the image too.
         let folder = Path::new(INSTALLED)
@@ -930,9 +934,10 @@ pub fn record_base(tree: &Path, manifest: &Path) -> Result<Recorded> {
         .packages
         .insert(BASE_PACKAGE.into(), base_package(&release, files));
     system::write_receipt(tree, &receipt)?;
+    system::mark_modes_checked(tree)?;
     if staged {
-        // The two files written here are root's in the image, like the rest.
-        for rel in [INSTALLED, system::RECEIPT] {
+        // The files written here are root's in the image, like the rest.
+        for rel in [INSTALLED, system::RECEIPT, system::MODES_CHECKED] {
             let path = tree.join(rel);
             let digest = target::hash_all(&[path.as_path()])?.remove(0);
             metadata.entries.insert(

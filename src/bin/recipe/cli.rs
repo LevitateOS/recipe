@@ -171,7 +171,7 @@ pub(crate) struct Cli {
     #[arg(help_heading = "Output")]
     pub(crate) json_output: Option<PathBuf>,
 
-    /// Emit machine-readable events (plan, step, fetch, progress, done, failed) (JSON objects) alongside the normal human-readable progress log.
+    /// Emit machine-readable events (plan, step, fetch, progress, stoppable, done, failed) (JSON objects) alongside the normal human-readable progress log.
     #[arg(long, global = true)]
     #[arg(help_heading = "Output")]
     pub(crate) machine_events: bool,
@@ -180,7 +180,9 @@ pub(crate) struct Cli {
     /// input closes: how a graphical front end stops a run through the root
     /// helper, which cannot signal it. Bytes read on standard input are
     /// reserved and thrown away. A stop ends the command with the `cancelled`
-    /// failure and exit 143, as a signal does. Reads ignore it.
+    /// failure and exit 143, as a signal does. With --system it stops install,
+    /// update and remove before anything of the running recipe is written, or
+    /// after it is written in full. Reads and apply-release ignore it.
     #[arg(long, global = true)]
     #[arg(help_heading = "Output")]
     pub(crate) stop_on_stdin_close: bool,
@@ -245,7 +247,7 @@ pub(crate) enum Commands {
 
     /// Update installed packages to the versions pinned by their current recipes
     #[command(
-        after_help = "Examples:\n  recipe update ripgrep\n  recipe update ripgrep fd\n  sudo recipe --system update ripgrep fd\n\nUses the current catalog recipe, or the installed source path if no catalog entry\nexists. It does not edit version pins or fetch an unverified latest release.\nThe previous package remains active until the replacement is active; then it is\ndeleted. Several names update each on its own: one failure neither undoes nor\nstops the others, the plan event lists them all, each failure is a step with\nstatus failed, the result names every one with its outcome, and the exit is not\nzero when one failed."
+        after_help = "Examples:\n  recipe update ripgrep\n  recipe update ripgrep fd\n  sudo recipe --system update ripgrep fd\n\nUses the current catalog recipe, or the installed source path if no catalog entry\nexists. It does not edit version pins or fetch an unverified latest release.\nThe previous package remains active until the replacement is active; then it is\ndeleted. Several names update each on its own: one failure neither undoes nor\nstops the others, the plan event lists them all, each failure is a step with\nstatus failed, and the exit is not zero when one failed. A program that is not\ninstalled is a failure.\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed and\nversion, or error (and stopped, when a stop kept it from being done)."
     )]
     Update {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
@@ -288,7 +290,7 @@ pub(crate) enum Commands {
 
     /// Say which installed packages 'recipe update' would change, and what the newer recipe may use that the installed one may not
     #[command(
-        after_help = "Examples:\n  recipe updates\n  recipe updates --json\n  recipe updates --upstream\n  recipe updates --upstream ripgrep\n  sudo recipe --system updates\n\nReads what is on this computer: the installed receipts and the recipes of the\ncollection and the sources as they were last fetched. Nothing is fetched and\nnothing is run; 'recipe refresh' fetches the sources' lists first. A package\nhas an update when its recipe names another version, or when its source\npublishes another recipe file for it. \"changes\" compares NEEDS with what was\nrecorded when the package was installed, and is null when nothing was (an\nolder install); \"changes_known\" says which, so that not known never reads as\nnothing asked for.\n\nWith --upstream (and optionally recipe names) Recipe also asks upstream, only now\nand only for this command: GitHub's newest release for a recipe with UPSTREAM, or\nthe recipe's latest() run on the host. It tells \"upstream has X, this recipe\ninstalls Y\" in a list of its own and never changes a recipe or installs a version\nthe recipe does not name. A failed question is an error field, not a failure.\n\nWith --system: what 'recipe --system update' would change in the root system\nchanges go to (the other root on an A/B system, the running one without A/B, or\nthe tree --root names), in the shape of 'recipe updates --json'. The NEEDS an\ninstalled system recipe asked for are kept in /var/lib/recipe by recipe digest;\nfor software installed before that, they are not known. --upstream applies to\nthe software of one user, not to a system root."
+        after_help = "Examples:\n  recipe updates\n  recipe updates --json\n  recipe updates --upstream\n  recipe updates --upstream ripgrep\n  recipe --system updates\n\nReads what is on this computer: the installed receipts and the recipes of the\ncollection and the sources as they were last fetched. Nothing is fetched and\nnothing is run; 'recipe refresh' fetches the sources' lists first. A package\nhas an update when its recipe names another version, or when its source\npublishes another recipe file for it. \"changes\" compares NEEDS with what was\nrecorded when the package was installed, and is null when nothing was (an\nolder install); \"changes_known\" says which, so that not known never reads as\nnothing asked for. A source whose list was never fetched is a problem that says\nto run 'recipe refresh'.\n\nWith --upstream (and optionally recipe names) Recipe also asks upstream, only now\nand only for this command: GitHub's newest release for a recipe with UPSTREAM, or\nthe recipe's latest() run on the host. It tells \"upstream has X, this recipe\ninstalls Y\" in a list of its own and never changes a recipe or installs a version\nthe recipe does not name. A failed question is an error field, not a failure.\n\nWith --system: what 'recipe --system update' would change in the root system\nchanges go to (the other root on an A/B system, the running one without A/B, or\nthe tree --root names), in the shape of 'recipe updates --json'. The NEEDS an\ninstalled system recipe asked for are kept in /var/lib/recipe by recipe digest;\nfor software installed before that, they are not known, and \"unknown_changes\"\nnames it with the reason. Anyone may ask: it reads the system's records and\nsources, not the person's, and writes nothing. --upstream applies to\nthe software of one user, not to a system root."
     )]
     Updates {
         /// Also ask upstream (GitHub, or the recipe's latest()) which version is newest; the only way a command here reaches the network for it
@@ -302,7 +304,7 @@ pub(crate) enum Commands {
 
     /// Show what was done to the installed software, newest first
     #[command(
-        after_help = "Examples:\n  recipe history\n  recipe history --json\n  sudo recipe --system history\n\nLists installs, updates and removals, from the log in the package root. The log\nkeeps the newest entries. With --json (and when piped) it prints\n{\"schema_version\": 1, \"history\": [...]}; each entry has at (seconds since 1970),\nwhat, package, from, to and source, null where one does not apply.\n\nWith --system: the system changes Recipe recorded, in /var/lib/recipe (or, with\n--root DIR, in DIR/var/lib/recipe), readable by everyone, with the root each one\nwent into. It needs neither recab nor a lock."
+        after_help = "Examples:\n  recipe history\n  recipe history --json\n  recipe --system history\n\nLists installs, updates and removals, from the log in the package root. The log\nkeeps the newest entries. With --json (and when piped) it prints\n{\"schema_version\": 1, \"history\": [...]}; each entry has at (seconds since 1970),\nwhat, package, from, to and source (a remote or folder source's name, or local\nfor the recipe folder), null where one does not apply.\n\nWith --system: the system changes that are in a root, from the log in\n/var/lib/recipe (or, with --root DIR, in DIR/var/lib/recipe), readable by\neveryone, with the root each one went into: installs, updates, removals, an\napplied release's base and groups, and changes that were cut off and finished. It needs neither recab nor a lock."
     )]
     History,
 
@@ -326,7 +328,7 @@ pub(crate) enum Commands {
 
     /// Delete downloads and build material; installed programs stay
     #[command(
-        after_help = "Examples:\n  recipe cleanup kitty\n  recipe cleanup kitty --downloads\n  recipe cleanup kitty --build\n  recipe cleanup\n  recipe cleanup --logs\n\nWith a name: that program's downloads and kept results (and\nthose of the dependency runs made for it); then the recipe's own\ncleanup(\"manual\") runs when it defines one. Without a name: the same for every\nprogram, and the published outputs no running invocation holds. Material kept\nwith --keep is deleted too; the keep option stays on. The installed programs\nstay. --logs deletes the diagnostic logs instead."
+        after_help = "Examples:\n  recipe cleanup kitty\n  recipe cleanup kitty --downloads\n  recipe cleanup kitty --build\n  recipe cleanup\n  recipe cleanup --logs\n\nWith a name: that program's downloads and kept results (and\nthose of the dependency runs made for it); then the recipe's own\ncleanup(\"manual\") runs when it defines one. Without a name: the same for every\nprogram, and the published outputs no running invocation holds (those of system\nchanges that were cut off go with the next system change too). Material kept\nwith --keep is deleted too; the keep option stays on. The installed programs\nstay. --logs deletes the diagnostic logs instead."
     )]
     Cleanup {
         /// Recipe path or recipe name; without it, every program. Name lookup follows the same rules as `recipe install`.
@@ -429,7 +431,7 @@ pub(crate) enum Commands {
 
     /// With --system: undo or finish a system change that was interrupted (a power cut, a crash)
     #[command(
-        after_help = "Examples:\n  recipe --system recover\n  recipe --system recover --abandon\n  recipe --system --root /mnt recover\n\nA system change stages every new file beside its final path, then puts them in\nplace by renames; its journal, usr/lib/recipe/change.json in the root, says\nhow far it got. A change cut off while staging is undone (nothing of it was in\nplace); one cut off while committing is finished. Every install, update,\nremove and apply-release does this first, too; reports ('installed', 'state')\nonly say that a change is running or was interrupted.\n\nWhen a path holds neither the old nor the new version, nothing more is changed\nand the message says so: --abandon then deletes the journal and the staged\nfiles and keeps the root as it is, with the receipt as it was before the\nchange; running the change again takes the files already in place as done.\n\nA mutable root that no longer boots: boot the install medium, mount the root\nand run 'recipe --system --root /mnt recover'."
+        after_help = "Examples:\n  recipe --system recover\n  recipe --system recover --abandon\n  recipe --system --root /mnt recover\n\nA system change stages every new file beside its final path, then puts them in\nplace by renames; its journal, usr/lib/recipe/change.json in the root, says\nhow far it got. A change cut off while staging is undone (nothing of it was in\nplace); one cut off while committing is finished, and recorded as its own\ncommand would have. Effects and a library cache that a change in the root still\nlacks then run. Every install, update, remove and apply-release does this first,\ntoo; reports ('installed', 'state')\nonly say that a change is running, was interrupted or may be running.\n\nWhen a path holds neither the old nor the new version, nothing more is changed\nand the message says so: --abandon then deletes the journal and the staged\nfiles and keeps the root as it is, with the receipt as it was before the\nchange; running the change again takes the files already in place as done.\n\nA mutable root that no longer boots: boot the install medium, mount the root\nand run 'recipe --system --root /mnt recover'."
     )]
     Recover {
         /// Keep the root as it is: delete the journal and the staged files, and leave the receipt as it was before the change.

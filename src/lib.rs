@@ -97,7 +97,9 @@ pub fn default_destination(
 /// Entry points used only by this crate's own binaries and integration tests.
 #[doc(hidden)]
 pub mod bin_support {
-    pub use crate::cancellation::{install_cli_handlers, signal, start_stop_on_stdin_close};
+    pub use crate::cancellation::{
+        check as check_stop, install_cli_handlers, signal, start_stop_on_stdin_close,
+    };
     pub use crate::core::output::{info, warning};
     pub use crate::domain::WORKER_ENTRY_ARG;
     pub use crate::helpers::internal::hash::{FileHashes, compute_all_hashes};
@@ -116,23 +118,28 @@ pub mod bin_support {
 
     /// The last event of a change, for a front end (`--machine-events`):
     /// `done`, or `failed` with the step that failed where the worker named
-    /// one, and Recipe's own message as the reason.
-    pub fn final_event(recipe: &str, result: &anyhow::Result<()>) -> serde_json::Value {
+    /// one, and Recipe's own message as the reason. Without `recipe` it ends
+    /// a run of several recipes.
+    pub fn final_event(recipe: Option<&str>, result: &anyhow::Result<()>) -> serde_json::Value {
         match result {
             Ok(()) => serde_json::json!({"event": "done", "recipe": recipe}),
             Err(error) => {
-                let step = error
-                    .downcast_ref::<crate::backend::WorkloadFailure>()
-                    .and_then(|failure| failure.0.phase)
-                    .map(crate::lifecycle::Phase::name);
                 serde_json::json!({
                     "event": "failed",
                     "recipe": recipe,
-                    "step": step,
+                    "step": failed_step(error),
                     "reason": format!("{error:#}"),
                 })
             }
         }
+    }
+
+    /// The step of the recipe that failed, where the worker named one.
+    pub fn failed_step(error: &anyhow::Error) -> Option<&'static str> {
+        error
+            .downcast_ref::<crate::backend::WorkloadFailure>()
+            .and_then(|failure| failure.0.phase)
+            .map(crate::lifecycle::Phase::name)
     }
 }
 

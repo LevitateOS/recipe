@@ -198,8 +198,9 @@ impl Fixture {
         self.root.join("usr/lib/recipe/change.json")
     }
 
-    fn lock_path(&self) -> PathBuf {
-        self.base.join("data/recipe/system-producer/change.lock")
+    /// Says which process makes a change now: `PID START`.
+    fn holder_path(&self) -> PathBuf {
+        self.base.join("data/recipe/system-producer/change.holder")
     }
 }
 
@@ -244,7 +245,20 @@ fn tree(root: &Path) -> BTreeMap<String, String> {
                 std::fs::read_link(entry.path()).unwrap().display()
             )
         } else {
-            let bytes = std::fs::read(entry.path()).unwrap();
+            let mut bytes = std::fs::read(entry.path()).unwrap();
+            if relative.ends_with("system-history.jsonl") {
+                // The same changes, at another time.
+                bytes = String::from_utf8(bytes)
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                        entry.as_object_mut().unwrap().remove("at").unwrap();
+                        format!("{entry}\n")
+                    })
+                    .collect::<String>()
+                    .into_bytes();
+            }
             format!("file {mode:o} {}", hex::encode(Sha256::digest(&bytes)))
         };
         found.insert(relative, value);
@@ -459,16 +473,14 @@ fn journal_report_leaves_a_running_change_alone() {
         stopped.keys().any(|k| k.contains(".recipe-write-")),
         "the stopped change has staged files: {stopped:?}"
     );
-    // Another command holds the change lock: the change counts as running.
-    std::fs::create_dir_all(f.lock_path().parent().unwrap()).unwrap();
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(f.lock_path())
-        .unwrap();
-    use std::os::fd::AsRawFd;
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    // The command that has the change lock lives (this process stands for
+    // it): the change counts as running.
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let start = stat.rsplit_once(')').unwrap().1.split(' ').nth(20).unwrap();
+    let ended = std::fs::read(f.holder_path()).unwrap();
+    let namespace = std::fs::metadata("/proc/self/ns/pid").unwrap().ino();
+    let holder = format!("{} {start}", std::process::id());
+    std::fs::write(f.holder_path(), format!("{holder} {namespace}")).unwrap();
     let report = f.ok(&["installed"]);
     assert_eq!(report["system_change"]["state"], "running");
     assert_eq!(
@@ -482,7 +494,12 @@ fn journal_report_leaves_a_running_change_alone() {
         stopped,
         "a report removed a running change's files"
     );
-    drop(lock);
+    // Of another process-number namespace: not to be told from here.
+    std::fs::write(f.holder_path(), format!("{holder} {}", namespace + 1)).unwrap();
+    let report = f.ok(&["installed"]);
+    assert_eq!(report["system_change"]["state"], "unknown");
+    // The command that was stopped is gone.
+    std::fs::write(f.holder_path(), ended).unwrap();
     let report = f.ok(&["installed"]);
     assert_eq!(report["system_change"]["state"], "interrupted");
     assert_eq!(f.tree(), stopped);
@@ -567,7 +584,13 @@ fn journal_retry_without_a_journal() {
             std::fs::remove_file(f.journal()).unwrap();
             let retry = f.system(&update, &[]);
             assert_success(&retry);
-            let now = f.tree();
+            // Without the journal a retry that finds all of it in place writes
+            // nothing, and so has nothing to add to Recipe's own records.
+            let mut now = f.tree();
+            for own in ["system-history.jsonl", "system-recipes.json"] {
+                let own = format!("var/lib/recipe/{own}");
+                now.insert(own.clone(), after[&own].clone());
+            }
             assert!(
                 now == after,
                 "{phase}:{n}: the retry without a journal differs from after:\n{}",

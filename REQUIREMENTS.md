@@ -102,7 +102,19 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   what it wrote there. `recab copy` overwrites the other root; before any
   system-scope command Recipe finds the changes neither root holds and writes
   exactly that system part again, never the whole install and never "for me"
-  software. Until it has, that part is reported as not done.
+  software. Until it has, that part is reported as not done. `updates` and
+  `history` never write: they take a waiting part as there.
+- The receipt is true on every road out of a change, failed or stopped; every
+  system change a root holds is in the history (`system-history.jsonl`), once,
+  and its effects ran or are owed (`usr/lib/recipe/effects-due`), also when the
+  command was killed; and
+  `installed`, `updates` and `history` read the system's records for anyone who
+  asks, never a person's store.
+- A set-user-ID or set-group-ID bit an administrator takes away is not given back:
+  those Recipe up to 0.2.0 lost are repaired once for each root, which then holds
+  `usr/lib/recipe/modes-checked`.
+- A stop (a signal, `--stop-on-stdin-close`) ends a system change before
+  anything of the running recipe is in the root, or after all of it is.
 - On that route, with `shared` in `/run/recab/settings`, owners resolve to the
   ids of the running `/etc`, and every account a change adds is written to the
   running `/etc` (at apply time, under `/etc/.pwd.lock` and then all four
@@ -150,7 +162,8 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   since 1.0), the user store receipt (schema 1; this release also reads 2),
   the A/B record (`other-root.json`, schema 1), the apply-release record
   (`apply-release.json`, schema 1) and the change journal
-  (`usr/lib/recipe/change.json`, schema 1).
+  (`usr/lib/recipe/change.json`, schema 1; readable by everyone, so it holds
+  no account file's text).
 - An older record, down to the schema of the oldest supported release, is
   migrated on read by pure JSON steps from N to N+1, then read strictly
   (unknown fields are refused). A record older than that gives the reinstall

@@ -641,6 +641,13 @@ pub(crate) fn hold(base: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether this process holds the publications under `base` already.
+pub(crate) fn held(base: &Path) -> bool {
+    let held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    base.canonicalize()
+        .is_ok_and(|base| held.iter().any(|(path, _)| *path == base))
+}
+
 /// The publications left in the state root `root` (`exports/<invocation>`,
 /// and `.pending-…` staging a crash left behind), each with the name of the
 /// recipe that made it (from the invocation's diagnostics while they are

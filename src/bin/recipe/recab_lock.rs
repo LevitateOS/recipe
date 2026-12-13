@@ -135,15 +135,8 @@ pub(super) fn recab_lock(wait: bool) -> Result<bool> {
             "Waiting for recab (copy or update) to finish: {}",
             holder.trim()
         );
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                anyhow::bail!(
-                    "interrupted while waiting for recab (copy or update) to finish; nothing was changed"
-                );
-            }
-            return Err(error).with_context(|| format!("cannot lock {}", path.display()));
-        }
+        wait_for(&file)
+            .context("waiting for recab (copy or update) to finish; nothing was changed")?;
     }
     let command = std::env::args().collect::<Vec<_>>().join(" ");
     let line = format!(
@@ -156,6 +149,24 @@ pub(super) fn recab_lock(wait: bool) -> Result<bool> {
     file.write_all(line.as_bytes())?;
     *OWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
     Ok(true)
+}
+
+/// Wait for another process to give up the lock on `file`, and take it. A
+/// stop (a signal, or the closed standard input) ends the wait.
+pub(super) fn wait_for(file: &File) -> Result<()> {
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock
+            && error.kind() != std::io::ErrorKind::Interrupted
+        {
+            return Err(error).context("cannot lock it");
+        }
+        levitate_recipe::bin_support::check_stop()?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// Give up the lock this process took itself (a report that found the
@@ -253,6 +264,15 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// recab's refusal again, for a recipe that was not tried after it: the
+/// answer is the same for every write of a run.
+pub(super) fn refusal_of(error: &anyhow::Error) -> Option<anyhow::Error> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Refused>())
+        .map(|refused| anyhow::Error::new(Refused(refused.0.clone())))
+}
 
 /// Whether `error` is (or wraps) recab's refusal by the write rule.
 pub(crate) fn refused(error: &anyhow::Error) -> bool {

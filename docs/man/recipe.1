@@ -169,8 +169,8 @@ checked at the end of the run. Each run states which way every recipe went and w
 .SH SYSTEM SCOPE
 Software for the computer's root, not for one user: \fB\-\-system\fR with
 install, update, remove, installed, state, updates or history. Without
---package-root, root running install, update, remove, installed, state or
-updates on an A/B system takes the same route.
+--package-root, root running install, update, remove, installed or state on an
+A/B system takes the same route; updates and history need --system.
 .PP
 An A/B system is one whose kernel command line has recab.immutable. Its booted
 root is locked and its other root is unlocked. Recipe asks \fBrecab status
@@ -184,7 +184,7 @@ in its usr/lib/recipe/system.json.
 Recipe records what it wrote in other-root.json in its package root
 (/var/lib/recipe/other-root.json for root). recab copy makes the other root a
 copy of the booted root and so wipes those changes. Before any system-scope
-command, Recipe compares the record with both roots' receipts: a change the
+command but updates and history, run by someone who may write it, Recipe compares the record with both roots' receipts: a change the
 booted root now holds was booted into and is forgotten; a change neither root
 holds was wiped, and Recipe writes exactly that system part again, not the whole
 install and never software installed for one user, and then runs the root's
@@ -218,8 +218,26 @@ that holds it, then Recipe's own change lock. When recab runs Recipe (recab upda
 it passes its lock in RECAB_LOCK_FD and Recipe uses that one instead of taking it
 again; Recipe passes the lock on to the recab commands it runs. Every write into the
 other root is preceded by \fBrecab other\-check\fR and followed by \fBrecab
-other\-written\fR, also after a write that failed. installed, state and updates
-never wait for either lock; history takes none.
+other\-written\fR, also after a write that failed. installed and state never
+wait for either lock; updates and history take none and write nothing. When recab
+refuses (exit 21) so does Recipe; of several names, when every failure is that
+refusal.
+.PP
+Stopping: a signal, or the closed standard input with --stop-on-stdin-close, stops
+install, update and remove at the next safe point. Before anything is written into
+the root the running recipe ends and nothing of it is written; once its write has
+begun it is finished and the stop takes effect before the next recipe. The exit is
+143 for both that and SIGTERM, 130 for SIGINT, and the recipes not finished are in
+outcomes with stopped true. apply\-release is not stopped.
+.PP
+Records: whoever asks, installed, state, updates and history read the system's own
+records and sources in /var/lib/recipe (or --package-root, or DIR/var/lib/recipe
+with --root), never a person's store: a bare name is looked for in recipes there
+(or --recipes-path), then in the system's sources, and local means that folder, not
+the recipe folder of whoever asks. other-root.json, system\-recipes.json,
+system\-history.jsonl, the receipt and the kept lists of the sources (indexes) are
+readable by everyone, whatever the umask. A system\-recipes.json that cannot be
+understood is kept as system\-recipes.json.damaged\-TIME and a new one begins.
 .PP
 With --json, --system installed prints the booted root's packages and the other
 root's, and the changes not done. On a system without recab.immutable there is one
@@ -239,7 +257,8 @@ highest free id below 1000), and recorded with the package in the receipt; remov
 the package keeps them. Account lines may also be m USER GROUP (group membership).
 Recipe finishes every system tree so that its var/ holds state seeds, created in the
 system's /var only where missing (on an A/B system the running root's shared /var),
-never overwritten, owned or removed. A configuration file under etc/ that was changed since it was
+never overwritten, owned or removed; they appear with the change, and one that fails
+or is undone leaves none. A configuration file under etc/ that was changed since it was
 installed is kept and reported: a removal leaves it, an update writes the new version
 beside it as NAME.recipe-new. Any other changed file refuses the change. Directories
 left empty by a removal are removed; directories the root had before are never
@@ -250,25 +269,41 @@ Every system change is journalled in usr/lib/recipe/change.json inside the root
 it writes. It is staged first: every new file, link and account file beside its
 final path as .recipe\-write\-NAME (moved from the producer's output on the same
 filesystem, copied otherwise; digest checked, mode, owner and attributes set), a
-path that becomes a folder as one staged folder, the new receipt as
+path that becomes a folder as one staged folder, the state seeds under /var, the new receipt as
 system.json.new, then one syncfs; nothing in place has changed. Then the journal
 says committing and the staged files are renamed into place (a folder that
 becomes a file is moved aside as .recipe\-old\-NAME first); only then are the old
-files and folders removed, the receipt renamed and the journal deleted. A change
+files and folders removed and the receipt renamed. The journal carries what is to be
+recorded of the change (other\-root.json with the command's options, the history, what
+the recipes asked for) and is deleted once that is recorded. Everyone may read it; of
+account files it holds digests only. A change
 cut off while staging is undone, one cut off while committing is finished, at
 the start of the next change (install, update, remove, apply\-release) or by
-\fBrecover\fR; both take the change lock. installed, state and updates never
+\fBrecover\fR; both take the change lock, and a change finished so is recorded
+as its own command would have, once. When a write fails and the repair that follows at
+once finishes it, the program counts as installed, with a warning. Only root can open
+the change lock; its holder is named in system\-producer/change.holder in the package
+root (a warning when that cannot be written). installed, state and updates never
 recover: they
 add the line "A system change (OPERATION) is running." or "... was interrupted.
 Run 'recipe \-\-system recover' to undo or finish it; the next system change does
-this too." and, with \-\-json, the field system_change (operation, state, root,
-message). An install or update takes a file a cut-off change already put in place
+this too.", or "... may be running" when the holder is in another process\-number
+namespace (a container), and, with \-\-json, the field system_change (operation, state
+(running, interrupted or unknown), root, message). A change begun by Recipe up to
+0.2.0 and finished now is told to lack its history entry, its A/B record and missing
+state under /var, with the commands that make up for it. An install or update takes a file a cut-off change already put in place
 as exactly the incoming version as done, for a package the receipt does not hold
 yet too when no other package owns the path and it is not a folder. A folder that
 becomes a file while it holds a file the change does not remove is refused before
 anything is written. Before staging, the copied files, the account files and the
 receipt must fit in the root's free space less a 5% reserve (see
 \-\-no\-space\-check).
+.PP
+The first change in a root gives the files of all programs in it back the
+set\-user\-ID and set\-group\-ID bits Recipe up to 0.2.0 left out, when they are
+otherwise as the receipt says, names them, and leaves the mark
+usr/lib/recipe/modes\-checked in the root. In a root with the mark a missing bit is
+an administrator's edit like any other.
 .PP
 \fB\-\-system apply\-release FOLDER\fR applies a fetched release (release.json,
 base.tar.zst, recipes.tar.zst) to the root above. It refuses another os than the
@@ -315,8 +350,9 @@ Nothing of it had been put in place."), committing is finished ("... was
 finished."). When a path holds neither the old nor the new version nothing more
 is changed and the message names it; so it does when the receipt is neither the
 one from before the change nor the one it wrote (something else wrote the root
-since). A change left written in full then gets the root's effects recipe and
-library cache, as after any change (\-\-json adds effects). \-\-abandon deletes the journal and the
+since). The root's effects recipe and library cache then run when a change in the
+root still lacks them: one that was cut off, or whose effects failed (\-\-json adds
+effects); when recab refuses the write then, they stay due and Recipe exits 21. \-\-abandon deletes the journal and the
 staged files and keeps the root as it is with the receipt from before the
 change; running the change again then takes the files already in place as done.
 A mutable root that no longer boots: boot the install medium, mount the root at
@@ -351,10 +387,18 @@ Never edits a recipe and never installs a version the recipe does not name. A
 failure preserves the old profile; the replaced files are deleted once the new
 ones are active.
 Several recipes update each on its own, in order: one failure neither undoes nor
-stops the others. With \fB\-\-machine-events\fR the first \fBplan\fR event names
+stops the others, and a name given twice is one recipe. With
+\fB\-\-machine-events\fR the first \fBplan\fR event names
 all of them with their steps, each failure is a \fBstep\fR event whose status is
-failed, and the result lists every recipe with its outcome (outcomes, failed).
-The exit status is not zero when one failed. With \fB\-\-system\fR the same
+failed and whose step is the one that failed, each recipe has its own done or
+failed (except one a stop kept from beginning), and the run ends with one
+\fBdone\fR or \fBfailed\fR whose recipe is null. The result, also of one recipe
+and also when it failed, has outcomes: for each recipe asked for recipe, name, ok
+and, when ok, changed (false when it was current) and version, else error (the
+cause) and stopped (true when a stop kept it from being done).
+The exit status is not zero when one failed. A program that is not installed is a
+failure. A name that several sources have is taken from the one it was installed
+from. With \fB\-\-system\fR the same
 holds for the root a system change goes to; see SYSTEM SCOPE.
 .TP
 .B remove RECIPE [\-\-keep]
@@ -385,12 +429,17 @@ its source publishes another recipe file for it. A package whose name the releas
 source carries (see \fBsource\fR) is at the release's version and is never listed.
 Each row says whether what the newer recipe newly asks for is known
 (changes_known): for a package installed before Recipe recorded its NEEDS it is
-not, and changes is null, which is not the same as nothing asked for.
+not, and changes is null, which is not the same as nothing asked for. A remote
+source whose list was never fetched is a problem that says to run refresh.
 With \fB\-\-system\fR: what \fBrecipe \-\-system update\fR would change in the
 root system changes go to (the other root on an A/B system, the running root
 without A/B, or the tree \fB\-\-root\fR names), in the same shape. It reads the
 root's receipt and, from /var/lib/recipe (or DIR/var/lib/recipe with
 \fB\-\-root\fR), what each installed recipe asked for, kept by recipe digest.
+It fetches and writes nothing and waits for no lock; what a \fBrecab copy\fR wiped
+and waits to be written again counts as there. unknown_changes gives a name and a
+reason for each program about which something is not known: what its installed
+recipe asked for, or whether its source changed the recipe at the same version.
 --upstream applies to the software of one user, not to a system root.
 .TP
 .B history
@@ -398,12 +447,16 @@ List what was done to the installed software, newest first: installs, updates
 and removals. Reads
 history.jsonl in the package root, without Ginux; a line that cannot be read is
 left out. Each entry has at (seconds since 1970), what, package, from, to and
-source, null where one does not apply. The log keeps the newest entries. With
+source, null where one does not apply; source is named as \fBupdates\fR names
+it: a remote or folder source, or local for the recipe folder. The log keeps the newest entries. With
 --json (and when piped) prints {"schema_version": 1, "history": [...]}.
-With \fB\-\-system\fR: the system changes Recipe recorded, newest first, from
+With \fB\-\-system\fR: the system changes that are in a root, newest first, from
 system-history.jsonl in /var/lib/recipe (on the /var both roots share), or in
 DIR/var/lib/recipe with \fB\-\-root\fR, readable by everyone. Each entry is one
-package a change wrote or removed, with the root it went into; an install, an
+package a change wrote or removed, with the root it went into and the source its
+recipe came from (system for the release, local for the recipe folder), recorded as
+soon as the root holds it: install, update, remove, the base and groups of
+apply\-release, record\-base, and a change that recover finished. An install, an
 update or a removal that wrote nothing records nothing, and a change a
 \fBrecab copy\fR wiped and Recipe wrote into the other root again is recorded
 again. Reading it needs neither recab nor a lock.
@@ -470,7 +523,10 @@ nothing and fail when index.json is missing or out of date.
 Show, add or remove the sources recipes come from beyond the recipe folders.
 A remote source is a repository on github.com or gitlab.com, or the address
 its files are fetched from with {rev} and {path} in it; only its published
-index is kept. A folder is read as it is. A source is one file,
+index is kept (a person's in the cache folder, another package root's in its
+indexes, readable by everyone; a person who may not write that package root keeps
+what they fetch in their cache and uses the newer of the two, except with
+\-\-system, which reads only the package root's). A folder is read as it is. A source is one file,
 sources/NAME.toml under the package root or in /usr/share/recipe/sources; a
 shipped source is switched off, not removed. \fBSOURCE:NAME\fR names one
 source's recipe wherever a recipe name is accepted. Naming a recipe of a
@@ -582,6 +638,9 @@ With --system: do not run the root's effects recipe (usr/lib/recipe/effects.rhai
 after the change. Without it, a successful change runs that recipe with the root as
 its read-only input root and writes its system output into the root as the reserved
 package system-effects; a failure is reported and leaves the change written.
+Until the effects and the library cache of a change have run, the root holds
+usr/lib/recipe/effects\-due, and the next system change (also the same command again,
+with nothing to write) or recover runs them. A stop or a Ctrl\-C does not cut them off.
 The root's glibc library cache, etc/ld.so.cache, is rebuilt after every change
 with or without this option: Recipe runs the root's own ldconfig as
 ldconfig \-X \-i \-r ROOT, only for a root with usr/lib64/ld-linux-x86-64.so.2 and
@@ -599,8 +658,9 @@ needs 1.6 GiB free on /, and 0.9 GiB is free. Free some space, or run again with
 .B --package-root DIR
 Package generations, installed receipts and active profile symlink. Defaults to
 /var/lib/recipe for root or XDG_DATA_HOME/recipe for an ordinary user.
-Add DIR/profile/bin to PATH. Without an immutable system the login profile puts
-/var/lib/recipe/profile/bin on every user's PATH, after the user's own store.
+Add DIR/profile/bin to PATH. The login profile puts the user's own store, then
+/var/lib/recipe/profile/bin (not on an A/B system), then the booted root's
+/usr/lib/recipe/profile/bin on every user's PATH, before the system's folders.
 Only the active generation is kept.
 .TP
 .B --no-activate
@@ -742,8 +802,11 @@ steps (download, build, install, cleanup). step: one step of a recipe (recipe,
 step, status, msg; status is running, done, already, none, skipped or failed;
 the step is download, build, install or cleanup). fetch: how far a download is (recipe, source, bytes, total;
 total is null when the server did not say). progress: the recipe's progress()
-reports (recipe, phase, what, done, total). The last event of a run is done
-(recipe), or failed (recipe, step, reason; step is null when no step failed). The
+reports (recipe, phase, what, done, total). stoppable: a \-\-system change is in a
+part that a stop waits for (value false, part, seconds), or past it (value true).
+The last event of a run is done
+(recipe), or failed (recipe, step, reason; step is null when no step failed). Of
+a run asked for several, each recipe has one, and the last has recipe null. The
 refused field of a failed install is gone: the native runtime's audit lines do
 not name the denied address.
 Build progress inside a step is not reported. There is no agent event.
@@ -753,7 +816,8 @@ Stop a changing command at its next safe point when its standard input
 closes: how a graphical front end stops a run through the root helper, which
 cannot signal it. Bytes read on standard input are reserved and thrown away.
 A stop ends the command with the cancelled failure and exit 143, as a signal
-does. Reads ignore it.
+does. With --system it works for install, update and remove (see SYSTEM SCOPE).
+Reads and apply\-release ignore it.
 .SH FINISHED RUN
 download, build, install, update, remove and cleanup print one result at the end
 (when stdout is a terminal, a readable summary; with --json or when piped, JSON;
@@ -766,10 +830,16 @@ activated, else null), kept, freed_bytes (deleted by cleanup or remove in this
 run), dependencies (per dependency that ran: name, state, steps), contract
 (the compiled contract digest) and network_usage (what the worker counted for
 Recipe's own downloads; unobserved for programs).
-A failed run exits nonzero and prints {"failure": {...}} (libc_mismatch,
-system_mismatch). A system change (--system) keeps
-its own result fields (action, package, other_root, effects, ...) and adds state
-and freed_bytes. installed --json carries, for each package, keep, on_disk
+A failed run exits nonzero; install and update print {"failure": {...}} for a
+program that was not made for this system (libc_mismatch, system_mismatch).
+update always prints a result, with outcomes (see \fBupdate\fR); for several names,
+or one that failed, it is schema_version, operation and outcomes. A system change
+(--system install, update, remove) prints schema_version, operation and outcomes,
+also when it failed, and what it did to the root: package, packages (written),
+present (there already), state, effects, kept_config, new_config_beside,
+accounts_created, var_seeded, freed_bytes and root and receipt, or on A/B
+other_root, other_mount, running_root, active_now and in_other_root. stopped true
+says the run was stopped. installed --json carries, for each package, keep, on_disk
 (downloads, build) and update (null, or to, reason and source, known
 offline from the recipes as last fetched).
 .SH RECOVERY AND DIAGNOSTICS

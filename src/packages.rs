@@ -162,12 +162,35 @@ struct Active {
 /// `profile_path()/bin`; root and ordinary users choose different roots.
 pub struct PackageStore {
     root: PathBuf,
+    /// Names the source a recipe file lies in, for the history.
+    source_of: Option<Box<SourceOf>>,
 }
+
+type SourceOf = dyn Fn(&Path) -> Option<String>;
 
 impl PackageStore {
     /// Select storage without creating files (listing an unused store is empty).
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            source_of: None,
+        }
+    }
+
+    /// With the source a recipe file lies in named by `source_of`, as `updates`
+    /// names it. The history keeps it; the receipt only names the remote source
+    /// a recipe was fetched from.
+    pub fn naming(mut self, source_of: impl Fn(&Path) -> Option<String> + 'static) -> Self {
+        self.source_of = Some(Box::new(source_of));
+        self
+    }
+
+    /// The source the recipe of `package` came from, as `updates` names it.
+    pub fn source_name(&self, package: &InstalledPackage) -> Option<String> {
+        package
+            .source
+            .clone()
+            .or_else(|| self.source_of.as_ref()?(&package.recipe))
     }
 
     pub fn profile_path(&self) -> PathBuf {
@@ -345,7 +368,7 @@ impl PackageStore {
                 Some(name),
                 before.as_deref(),
                 Some(version),
-                installed.source.as_deref(),
+                self.source_name(&installed).as_deref(),
             ),
         );
         Ok(installed)
@@ -378,7 +401,7 @@ impl PackageStore {
                 Some(name),
                 Some(&removed.version),
                 None,
-                removed.source.as_deref(),
+                self.source_name(&removed).as_deref(),
             ),
         );
         Ok(removed)
@@ -414,10 +437,7 @@ impl PackageStore {
     }
 
     fn lock(&self) -> Result<(PathBuf, File)> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(&self.root)?;
+        crate::fsx::shared_dir(&self.root)?;
         // A group-writable umask (002, Ubuntu's default) leaves the store
         // group-writable when Recipe or a source fetch created it. The store
         // is Recipe's own: tighten a real directory this user owns.
@@ -1240,15 +1260,11 @@ pub fn hidden_commands(root: &Path, commands: &[(String, String)]) -> Vec<Hidden
 
 /// The commands a system change exposes in the system profile of `root`
 /// (`files`: the root-relative paths it writes, per package) that hide a
-/// system command. Only on a root whose PATH has the system profile: one
-/// with the immutable-system marker `data/profile.sh` reads.
+/// system command.
 pub fn hidden_in_system_profile<'a>(
     root: &Path,
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<Hidden> {
-    if crate::fsx::open_in_root(root, "usr/lib/recab/immutable", libc::O_PATH).is_err() {
-        return Vec::new();
-    }
     let bin = format!("{}/bin/", crate::system::PROFILE);
     let commands: Vec<(String, String)> = files
         .into_iter()

@@ -83,7 +83,10 @@ pub fn start_stop_on_stdin_close() {
             note_stdin_closed();
         });
 }
-pub(crate) fn check() -> Result<()> {
+/// Fails once a stop was asked: by a signal, the closed standard input or a
+/// front end that is gone. The CLI asks before each part of a system change.
+#[doc(hidden)]
+pub fn check() -> Result<()> {
     if signal() != 0 {
         bail!(cancelled());
     }
