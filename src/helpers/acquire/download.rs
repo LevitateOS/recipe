@@ -454,12 +454,18 @@ fn save_response_with_prefix(
             ));
         }
         // Bytes that do not match the pin: the server replaced the file.
+        // The wording matches hash::verify_file_hash's, which callers
+        // (and the e2e suite) match on.
         let expected = hash::expected_digest(sha256, HashAlgorithm::Sha256)
             .map_err(|error| Fail::Moved(error.to_string()))?;
-        if hex::encode(hasher.finalize()) != expected {
-            return Err(Fail::Moved(
-                "downloaded bytes do not match the pinned SHA-256".into(),
-            ));
+        let got = hex::encode(hasher.finalize());
+        if got != expected {
+            return Err(Fail::Moved(format!(
+                "SHA256 integrity check failed for '{}'\n  expected: {}\n  got:      {}",
+                dest.display(),
+                expected,
+                got
+            )));
         }
         // No flush: whoever takes this file again checks its SHA-256 first
         // and downloads it once more when a power loss damaged it, and a

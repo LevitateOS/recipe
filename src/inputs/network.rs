@@ -346,8 +346,12 @@ const RESOLVED_FOR: Duration = Duration::from_secs(60);
 /// coordinator startup indefinitely. Output goes to a private bounded-size
 /// result, avoiding pipe capacity deadlocks while the parent waits.
 fn resolve_host(host: &str) -> Result<BTreeSet<IpAddr>> {
+    // DNS names are case-insensitive and the hosts file/worker rule
+    // canonicalise to lowercase: key the cache the same way, or
+    // "EXAMPLE.com" and "example.com" each pay a resolver run.
+    let key = host.to_ascii_lowercase();
     if let Ok(known) = RESOLVED.lock()
-        && let Some((asked, addresses)) = known.get(host)
+        && let Some((asked, addresses)) = known.get(&key)
         && asked.elapsed() < RESOLVED_FOR
     {
         return Ok(addresses.clone());
@@ -390,7 +394,7 @@ fn resolve_host(host: &str) -> Result<BTreeSet<IpAddr>> {
         bail!("network host {host} has no addresses");
     }
     if let Ok(mut known) = RESOLVED.lock() {
-        known.insert(host.to_owned(), (Instant::now(), addresses.clone()));
+        known.insert(key, (Instant::now(), addresses.clone()));
     }
     Ok(addresses)
 }
