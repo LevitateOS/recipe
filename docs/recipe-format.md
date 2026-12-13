@@ -1243,6 +1243,43 @@ Gone: `held`.
  "problems": []}
 ```
 
+#### `recipe --system updates --json`
+
+What `recipe --system update` would change in the root system changes go to
+(the other root on an A/B system, the running root without A/B, or the tree
+`--root DIR` names), in the shape above, from the recipes as last fetched.
+Nothing is fetched or run; `--upstream` is refused (it asks about software
+installed for one user).
+
+| Field | Meaning |
+|---|---|
+| `schema_version`, `upstream_checked`, `updates`, `problems` | as above |
+| `root` | the root asked about: a path |
+| `root_name` | `A` or `B` on an A/B system, else `null` |
+| `unknown_changes` | the names in `updates` whose installed recipe's NEEDS Recipe has no record of |
+
+Each row adds `changes_known`. Recipe keeps what each installed system recipe
+asked for, by `recipe_digest`, in `system-recipes.json` under `/var/lib/recipe`
+(`DIR/var/lib/recipe` with `--root`): the receipt cannot hold it, because an
+older Recipe refuses a receipt field it does not know. A package installed
+before Recipe kept this has no record: `changes` is `null` and
+`changes_known` is `false`, which must not read as "nothing asked for". A
+package the release carries is at the release's version and is never listed;
+neither is one from an earlier release that the current one no longer carries.
+A package has an update when the newer recipe names another version, when its
+recipe's content digest differs from the installed `recipe_digest`, or when
+the source publishes another recipe file than the one it was installed from.
+
+```json
+{"schema_version": 1, "root": "/run/recab/other", "root_name": "B", "upstream_checked": false,
+ "updates": [{"name": "bat", "source": "levitate", "from": "0.26.0", "to": "0.27.0",
+              "reason": "version", "changes": [{"field": "network", "before": "none", "after": "go.dev:443", "kind": "added"}],
+              "changes_known": true},
+             {"name": "gh", "source": "levitate", "from": "2.103.3", "to": "2.104.0",
+              "reason": "version", "changes": null, "changes_known": false}],
+ "problems": [], "unknown_changes": ["gh"]}
+```
+
 ### 8.4 `recipe storage --json`
 
 Everything Recipe holds on disk, by kind. Each byte is counted once.
@@ -1321,6 +1358,17 @@ A failed run exits nonzero and prints `{"failure": {...}}` as today
 system change (`--system`) keeps today's result fields (`action`, `package`,
 `other_root`, `effects`, ...) and adds `state` and `freed_bytes`.
 
+`update` of several recipes (`recipe update A B`, `recipe --system update A B`)
+answers for all of them together: `operation` is `update`, `packages` lists the
+recipes that ended installed, `outcomes` names every recipe with its result
+(`recipe`, `name`, `ok`, and `version`, `current` or `error`), and `failed`
+lists the ones that were not updated (`package`, `error`). One failure neither
+undoes nor stops the others; the command exits nonzero when one failed. A single
+recipe answers as before (its own finished run), so a front end reading one
+package's result does not meet the combined shape.
+
+A `--system` change writes its history and what each recipe asked for; see 8.8.
+
 ```json
 {"schema_version": 1, "operation": "install", "name": "ripgrep", "version": "15.2.0", "state": "installed",
  "steps": [{"step": "download", "status": "done"}, {"step": "build", "status": "none"},
@@ -1359,6 +1407,31 @@ With `--machine-events`, one JSON object per line with an `event` field:
   denied-connection log is gone: the native audit lines do not name the address.)
 
 The engine emits no `output` or `say` event, and there is no `agent` event.
+A `--system` change of one recipe ends as any change does; with several names
+the first `plan` event lists all of them with their steps, each recipe ends with
+its own `done` or `failed`, and a recipe that could not be started or written is
+one more `step` event whose status is failed, naming the recipe. The combined
+result (8.6) comes at the exit.
+
+### 8.8 `recipe --system history --json`
+
+Every system change that succeeded, newest first, from
+`system-history.jsonl` under `/var/lib/recipe` (the `/var` both roots share) or
+`DIR/var/lib/recipe` with `--root`: one JSON object per line, as the store's
+log (8.2), written by the change for each package it wrote or removed, with
+`root` naming the root it went into (`A` or `B` on an A/B system, the root's
+path otherwise). A change that wrote nothing writes nothing; a change a
+`recab copy` wiped and Recipe wrote again is recorded again. The file is
+readable by everyone and holds the newest entries (about 256 KiB when it passes
+512 KiB). Reading it needs neither recab nor a lock.
+
+```json
+{"schema_version": 1, "history": [
+ {"at": 1795400000, "what": "install", "package": "bat", "from": null, "to": "0.27.0", "source": null, "root": "B"},
+ {"at": 1795300000, "what": "update", "package": "gh", "from": "2.103.3", "to": "2.104.0", "source": null, "root": "B"}]}
+```
+
+The store's own `recipe history --json` has no `root` field.
 
 ## 9. Examples
 

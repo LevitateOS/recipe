@@ -4,7 +4,7 @@
 //!   recipe install <path>           Do every missing step and activate the package
 //!   recipe download <path>          The download step only
 //!   recipe build <path>             Download what is missing, then build; keep the result
-//!   recipe update <name>            Update an active package from its catalog recipe
+//!   recipe update <name>...         Update active packages from their current recipes
 //!   recipe remove <name>            Remove an installed package and its material
 //!   recipe installed                List active packages
 //!   recipe cleanup [<path>]         Delete downloads and build material
@@ -27,6 +27,8 @@ mod recab_lock;
 mod release_route;
 #[path = "recipe/runtime.rs"]
 mod runtime;
+#[path = "recipe/system_records.rs"]
+mod system_records;
 #[path = "recipe/system_route.rs"]
 mod system_route;
 

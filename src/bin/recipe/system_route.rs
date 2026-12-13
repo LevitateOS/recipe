@@ -13,6 +13,7 @@
 //! into a root that is not running (an installer's target, an image tree) the
 //! same way. Neither calls recab or keeps the A/B record.
 use anyhow::{Context, Result};
+use levitate_recipe::needs::Needs;
 use levitate_recipe::system::{self, Receipt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::cli::{Cli, Commands};
-use super::commands::{Lookup, require_sha256, resolve_recipe_path};
+use super::commands::{Lookup, history_line, require_sha256, resolve_recipe_path};
+use super::system_records::{self, Change as Recorded};
 use levitate_recipe::sources::{self, Sources};
 
 /// What Recipe wrote into the other root, so it can write it again if a copy
@@ -244,7 +246,7 @@ pub(super) fn settle(
                     change.package, roots.other_name
                 );
                 let again = if change.action == "remove" {
-                    remove_package(roots, other, &change.package, &change.producer_args)
+                    remove_package(cli, roots, other, &change.package, &change.producer_args)
                         .map(|_| change.clone())
                 } else {
                     let recipe = change.recipe.clone().context("the record has no recipe")?;
@@ -561,6 +563,12 @@ pub(super) struct Written {
     pub(super) freed: u64,
     /// The root's receipt as this change wrote it; None when it wrote none.
     pub(super) receipt: Option<Receipt>,
+    /// The change as `recipe --system history` records it: one entry for each
+    /// package written.
+    pub(super) history: Vec<Recorded>,
+    /// What each written package's recipe asked for, by recipe digest, as
+    /// `recipe --system updates` compares it with the newer recipe.
+    pub(super) recipes: Vec<(String, Option<String>, Needs)>,
 }
 
 impl Written {
@@ -576,6 +584,8 @@ impl Written {
             present: Vec::new(),
             freed: 0,
             receipt: None,
+            history: Vec::new(),
+            recipes: Vec::new(),
         };
         for w in all {
             merged.freed += w.freed;
@@ -587,6 +597,8 @@ impl Written {
             merged.beside.extend(w.beside);
             merged.created.extend(w.created);
             merged.seeded.extend(w.seeded);
+            merged.history.extend(w.history);
+            merged.recipes.extend(w.recipes);
             for p in w.present {
                 if !merged.present.contains(&p) && !merged.expects.contains_key(&p) {
                     merged.present.push(p);
@@ -594,6 +606,14 @@ impl Written {
             }
         }
         merged
+    }
+
+    /// Write this change into Recipe's own records: the history entry of each
+    /// package, with the root it went into (`root`: a slot's name on an A/B
+    /// system, the root's path otherwise), and what its recipe asked for. A
+    /// record that cannot be written is a warning: the change is made.
+    pub(super) fn note(&self, cli: &Cli, root: &str) {
+        system_records::note(cli, root, &self.history, &self.recipes);
     }
 
     pub(super) fn json(&self) -> serde_json::Value {
@@ -669,6 +689,8 @@ fn write_produced(
             present,
             freed: producer_freed,
             receipt: None,
+            history: Vec::new(),
+            recipes: Vec::new(),
         });
     }
     let mut payloads = system::payloads(produced, context)?;
@@ -726,6 +748,34 @@ fn write_produced(
         .or_else(|| payloads.last().map(|p| p.package.name.as_str()))
         .unwrap()
         .to_owned();
+    let history = payloads
+        .iter()
+        .map(|p| {
+            let from = old
+                .packages
+                .get(&p.package.name)
+                .map(|package| package.version.clone());
+            Recorded {
+                what: if from.is_some() { "update" } else { "install" }.into(),
+                package: p.package.name.clone(),
+                from,
+                to: Some(p.package.version.clone()),
+            }
+        })
+        .collect();
+    let recipes = produced["system_producers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let producer = &p["producer"];
+            Some((
+                producer["recipe_digest"].as_str()?.to_owned(),
+                producer["file_sha256"].as_str().map(str::to_owned),
+                serde_json::from_value(producer["needs"].clone()).ok()?,
+            ))
+        })
+        .collect();
     Ok(Written {
         name,
         expects: payloads
@@ -739,12 +789,18 @@ fn write_produced(
         present,
         freed: producer_freed + discarded,
         receipt: Some(std::mem::take(&mut plan.receipt)),
+        history,
+        recipes,
     })
 }
 
 /// Remove the package `name` from the root at `root`, whose receipt is `old`.
 fn remove_from(root: &Path, name: &str, old: Receipt) -> Result<Written> {
-    let name = old.find(Path::new(name))?.name.clone();
+    let (name, version) = {
+        let package = old.find(Path::new(name))?;
+        (package.name.clone(), package.version.clone())
+    };
+    let removed = name.clone();
     anyhow::ensure!(
         name != EFFECTS_PACKAGE,
         "{EFFECTS_PACKAGE} holds the root's caches, made by /{EFFECTS_RECIPE} after each system change; it is not removed by itself"
@@ -775,6 +831,13 @@ fn remove_from(root: &Path, name: &str, old: Receipt) -> Result<Written> {
         present: Vec::new(),
         freed: 0,
         receipt: Some(std::mem::take(&mut plan.receipt)),
+        history: vec![Recorded {
+            what: "remove".into(),
+            package: removed.clone(),
+            from: Some(version),
+            to: None,
+        }],
+        recipes: Vec::new(),
     })
 }
 
@@ -826,16 +889,19 @@ fn install_package(
         written_at: now(),
     };
     remember(change.clone())?;
+    written.note(cli, &roots.other_name);
     Ok((change, written))
 }
 
 fn remove_package(
+    cli: &Cli,
     roots: &Roots,
     held: Receipt,
     name: &str,
     args: &[String],
 ) -> Result<(Change, Written)> {
     let written = remove_from(&roots.other, name, held)?;
+    written.note(cli, &roots.other_name);
     let change = Change {
         package: written.name.clone(),
         action: "remove".into(),
@@ -999,6 +1065,265 @@ fn missing_in_other(booted: &Receipt, other: &Receipt) -> Vec<String> {
         .collect()
 }
 
+/// What a system-installed recipe is, and whether this machine holds the
+/// newer copy's files (so its content can be compared without fetching).
+struct Candidate {
+    entry: serde_json::Value,
+    /// The recipe's own digest of content, when its files are here.
+    digest: Option<String>,
+}
+
+/// The recipe `recipe --system update NAME` would run for `package`, as a
+/// catalog entry, without fetching anything: the release's copy of a name it
+/// carries, a folder of the recipe collection, the one source that holds the
+/// name, or the recipe the package was installed from.
+fn update_entry(package: &system::Package, lookup: &Lookup<'_>) -> Result<Option<Candidate>> {
+    let local = |file: &Path, search: &Path| -> Result<Candidate> {
+        let declaration = levitate_recipe::needs::declaration(file, Some(search))?;
+        Ok(Candidate {
+            entry: levitate_recipe::catalog::entry_of(&declaration),
+            digest: Some(declaration.producer_digest()?),
+        })
+    };
+    if let Some(all) = lookup.sources
+        && let Some(release) = all.release()
+        && let Some(file) = release.carries(&package.name)
+    {
+        let mut candidate = local(&file, &release.path)?;
+        candidate.entry["source"] = sources::RELEASE.into();
+        return Ok(Some(candidate));
+    }
+    for folder in lookup.folders {
+        let file = folder.join(format!("{}.rhai", package.name));
+        if file.is_file() {
+            let mut candidate = local(&file, folder)?;
+            candidate.entry["source"] = sources::LOCAL.into();
+            return Ok(Some(candidate));
+        }
+    }
+    if let Some(all) = lookup.sources {
+        let found = all.find(&package.name);
+        let listed = |source: &str| -> Result<Option<serde_json::Value>> {
+            let listing = all.listing(&all.get(source)?);
+            Ok(listing
+                .recipes
+                .iter()
+                .find(|recipe| recipe["name"] == package.name.as_str())
+                .cloned())
+        };
+        match found.as_slice() {
+            [only] => {
+                if let Some(entry) = listed(&only.source)? {
+                    return Ok(Some(Candidate {
+                        entry,
+                        digest: None,
+                    }));
+                }
+            }
+            [] => {}
+            _ => {
+                let names: Vec<&str> = found.iter().map(|found| found.source.as_str()).collect();
+                anyhow::bail!(
+                    "several sources hold a recipe named {}: {}; the one it was installed from is not recorded here, so use a recipe folder of your own (recipe source add --path FOLDER) with that recipe in it",
+                    package.name,
+                    names.join(", ")
+                );
+            }
+        }
+    }
+    if package.recipe.is_file() {
+        let search = package.recipe.parent().unwrap_or(Path::new("/"));
+        return local(&package.recipe, search).map(Some);
+    }
+    Ok(None)
+}
+
+/// `recipe --system updates --json`: what `recipe --system update` would
+/// change in `root`, the root system changes go to (`label` names it, None
+/// for a single root), from the recipes as last fetched. Nothing is fetched
+/// or run. What the newer recipe newly asks for is known only for a package
+/// whose installed recipe's NEEDS Recipe recorded when it installed it.
+fn updates_for_root(
+    cli: &Cli,
+    root: &Path,
+    label: Option<&str>,
+) -> Result<(serde_json::Value, String)> {
+    let receipt = system::read_receipt(root)?;
+    let release = sources::Release::of(root);
+    let recorded = system_records::recipes(cli).unwrap_or_else(|error| {
+        eprintln!("recipe: warning: {error:#}; what the installed recipes asked for is not known");
+        BTreeMap::new()
+    });
+    let release_root = root.to_path_buf();
+    let all = Sources::new(&super::metadata::default_package_root()?)
+        .with_release(move || Some(release_root.clone()))
+        .for_system_change();
+    let paths = super::metadata::recipe_paths(cli.recipes_path.clone());
+    let lookup = Lookup {
+        folders: &paths,
+        sources: (!explicit(cli)).then_some(&all),
+        purpose: sources::Purpose::Look,
+        system: true,
+    };
+    let place = match label {
+        Some(name) => format!("the other root ({name}, {})", root.display()),
+        None => format!("the root {}", root.display()),
+    };
+    let mut updates = Vec::new();
+    let mut problems = Vec::new();
+    let mut unknown = Vec::new();
+    for package in receipt.packages.values() {
+        if hidden(&package.name) {
+            continue;
+        }
+        // The release carries it: it is at the release's version, and only a
+        // newer release changes it.
+        if not_in_release(cli, Path::new(&package.name), &receipt, root).is_some()
+            || sources::installed_from_release(package, release.as_ref())
+        {
+            continue;
+        }
+        let candidate = match update_entry(package, &lookup) {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => {
+                problems.push(serde_json::json!({"name": package.name,
+                    "problem": "no recipe for it is in the collection or the sources any more"}));
+                continue;
+            }
+            Err(error) => {
+                problems.push(
+                    serde_json::json!({"name": package.name, "problem": format!("{error:#}")}),
+                );
+                continue;
+            }
+        };
+        let entry = &candidate.entry;
+        let to = entry["version"].as_str().unwrap_or_default();
+        // A source publishes the SHA-256 of each recipe file; a folder or the
+        // release only has the file itself. Either tells whether the recipe
+        // changed although its version did not.
+        let published = entry["files"][0]["sha256"].as_str();
+        let reason = if !to.is_empty() && to != package.version {
+            Some("version")
+        } else if candidate
+            .digest
+            .as_deref()
+            .is_some_and(|digest| digest != package.recipe_digest)
+        {
+            Some("recipe")
+        } else if published.is_some_and(|published| {
+            recorded
+                .get(&package.recipe_digest)
+                .and_then(|record| record.file_sha256.as_deref())
+                .is_some_and(|was| was != published)
+        }) {
+            Some("recipe")
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
+            continue;
+        };
+        let before = recorded
+            .get(&package.recipe_digest)
+            .map(|record| &record.needs);
+        let after: Option<Needs> = serde_json::from_value(entry["needs"].clone()).ok();
+        let (changes, known) = match (before, &after) {
+            (Some(before), Some(after)) => (
+                serde_json::to_value(levitate_recipe::updates::changes(before, after))?,
+                true,
+            ),
+            // Installed before Recipe kept this: say that it is not known,
+            // never that nothing is asked for.
+            _ => (serde_json::Value::Null, false),
+        };
+        if !known {
+            unknown.push(serde_json::json!(package.name));
+        }
+        updates.push(serde_json::json!({"name": package.name,
+            "source": entry["source"],
+            "from": package.version,
+            "to": if to.is_empty() { package.version.as_str() } else { to },
+            "reason": reason,
+            "changes": changes,
+            "changes_known": known}));
+    }
+    let mut text = format!("System updates in {place}:");
+    if updates.is_empty() {
+        text.push_str("\n  Every installed program is at its recipe's version.");
+    }
+    for update in &updates {
+        text.push_str(&format!(
+            "\n  {} {} -> {} ({})",
+            update["name"].as_str().unwrap_or("?"),
+            update["from"].as_str().unwrap_or("?"),
+            update["to"].as_str().unwrap_or("?"),
+            if update["reason"] == "version" {
+                "a newer version"
+            } else {
+                "another recipe file, the same version"
+            }
+        ));
+        if update["changes_known"] != true {
+            text.push_str("; what it newly asks for is not known");
+        }
+    }
+    for (name, problem) in problems
+        .iter()
+        .map(|problem| (problem["name"].as_str().unwrap_or("?"), &problem["problem"]))
+    {
+        text.push_str(&format!(
+            "\n  {name}: {}",
+            problem.as_str().unwrap_or_default()
+        ));
+    }
+    if !unknown.is_empty() {
+        text.push_str(&format!(
+            "\nFor {}, what the newer recipe asks for is not known: Recipe did not record it when the installed one was installed, and that is not the same as nothing.",
+            unknown
+                .iter()
+                .map(|name| name.as_str().unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let value = serde_json::json!({
+        "schema_version": levitate_recipe::catalog::SCHEMA_VERSION,
+        "root": root,
+        "root_name": label,
+        "upstream_checked": false,
+        "updates": updates,
+        "problems": problems,
+        "unknown_changes": unknown,
+    });
+    Ok((value, text))
+}
+
+/// `recipe --system history --json`: every system change Recipe recorded,
+/// newest first, with the root it went into. The log is in the records of the
+/// root asked for (`--root DIR`), else in `/var/lib/recipe` on the `/var`
+/// both roots share; reading it needs neither recab nor a lock.
+fn history_command(cli: &Cli) -> Result<()> {
+    if let Some(dir) = &cli.root {
+        anyhow::ensure!(dir.is_dir(), "the root {} does not exist", dir.display());
+    }
+    let entries = system_records::history(cli)?;
+    let text = if entries.is_empty() {
+        "No system change has been recorded yet.".to_owned()
+    } else {
+        entries
+            .iter()
+            .map(history_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    finish(
+        cli,
+        serde_json::json!({"schema_version": 1, "history": entries}),
+        text,
+    )
+}
+
 /// Run a system-scope command. Returns true when it was handled here, false
 /// when the ordinary route applies.
 pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
@@ -1072,9 +1397,25 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
                     );
                 }
             }
-            Commands::Update { recipe, keep } => {
+            Commands::Update {
+                recipe, more, keep, ..
+            } => {
                 anyhow::ensure!(!keep.keep, "{}", KEEP_REFUSAL);
-                anyhow::ensure!(stem(recipe) != BASE_PACKAGE, "{}", base_refusal("updated"));
+                for recipe in std::iter::once(recipe).chain(more) {
+                    anyhow::ensure!(stem(recipe) != BASE_PACKAGE, "{}", base_refusal("updated"));
+                }
+            }
+            Commands::Updates { upstream, .. } => {
+                anyhow::ensure!(
+                    !upstream,
+                    "asking upstream applies to software installed for one user; --system updates says what 'recipe --system update' would change in the root system changes go to"
+                );
+            }
+            // The log is in the records of the root asked for, and reading it
+            // needs neither recab nor a lock.
+            Commands::History => {
+                history_command(cli)?;
+                return Ok(true);
             }
             _ => {}
         }
@@ -1086,6 +1427,7 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
         }
         Commands::Installed => Some(None),
         Commands::State { recipe } => Some(Some(recipe.clone())),
+        Commands::Updates { .. } if cli.system => Some(None),
         _ => None,
     };
     let ab = immutable();
@@ -1098,13 +1440,18 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
     if !wanted {
         return Ok(false);
     }
-    let recipe =
-        command.context("--system supports install, update, remove, installed and state")?;
-    // A change waits for the one running; a report (installed, state) never
-    // waits: it takes the lock only to settle the other root below, and
-    // skips that while a change runs. On the A/B route recab's lock comes
-    // first, always (`recab_lock`): a change waits for a copy or update.
-    let reporting = matches!(cli.command, Commands::Installed | Commands::State { .. });
+    let recipe = command.context(
+        "--system supports install, update, remove, installed, state, updates and history",
+    )?;
+    // A change waits for the one running; a report (installed, state,
+    // updates) never waits: it takes the lock only to settle the other root
+    // below, and skips that while a change runs. On the A/B route recab's
+    // lock comes first, always (`recab_lock`): a change waits for a copy or
+    // update.
+    let reporting = matches!(
+        cli.command,
+        Commands::Installed | Commands::State { .. } | Commands::Updates { .. }
+    );
     let _change = if reporting {
         None
     } else {
@@ -1186,6 +1533,10 @@ pub(crate) fn route(cli: &mut Cli) -> Result<bool> {
     match &cli.command {
         Commands::Installed => report(cli, &roots, &booted, &failed)?,
         Commands::State { .. } => program_state(cli, &roots, &booted, &recipe.unwrap(), &failed)?,
+        Commands::Updates { .. } => {
+            let (value, text) = updates_for_root(cli, &roots.other, Some(&roots.other_name))?;
+            finish(cli, value, text)?;
+        }
         _ => {
             if let Some((package, why)) = failed.first() {
                 anyhow::bail!(
@@ -1251,6 +1602,17 @@ fn stem(recipe: &Path) -> String {
     }
 }
 
+/// What one recipe of an install or update did.
+enum Attempt {
+    /// Resolved: this is the recipe to run.
+    Run(PathBuf),
+    Done(Box<Change>, Box<Written>),
+    /// An update of a package the root's release no longer carries: it
+    /// changes only with a system release.
+    NotInRelease(String, String),
+    Failed(anyhow::Error),
+}
+
 fn change(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> Result<()> {
     // The other root's receipt is read once: each write hands on the receipt
     // it wrote.
@@ -1269,6 +1631,7 @@ fn change(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> Result<(
         _ => "remove",
     };
     if action == "update"
+        && more_recipes(cli).is_empty()
         && let Some((name, why)) = not_in_release(cli, recipe, &other, &roots.other)
     {
         return finish(
@@ -1284,7 +1647,12 @@ fn change(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> Result<(
     let args = producer_args(cli)?;
     let mut all_names = std::collections::BTreeSet::new();
     let mut all_written = Vec::new();
-    let done = if action == "remove" {
+    // An update of several names changes what it can: one failure neither
+    // undoes nor stops the others. Each recipe's outcome is in the result.
+    let mut outcomes: Vec<serde_json::Value> = Vec::new();
+    let mut not_made: Vec<(String, String)> = Vec::new();
+    let mut first: Option<Change> = None;
+    if action == "remove" {
         if other.find(recipe).is_err() && other.find(Path::new(&stem(recipe))).is_err() {
             // Recorded but never in place: forget it.
             let mut record = load_record()?;
@@ -1307,41 +1675,125 @@ fn change(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> Result<(
             .or_else(|_| other.find(Path::new(&stem(recipe))))
             .map(|p| p.name.clone())
             .unwrap_or_else(|_| stem(recipe));
-        let (done, mut written) = remove_package(roots, std::mem::take(&mut other), &name, &args)?;
+        let (done, mut written) =
+            remove_package(cli, roots, std::mem::take(&mut other), &name, &args)?;
         if let Some(wrote) = written.receipt.take() {
             other = wrote;
         }
         all_written.push(written);
-        done
+        first = Some(done);
     } else {
-        let mut first = None;
-        for recipe in std::iter::once(recipe.to_path_buf()).chain(more_recipes(cli)) {
-            let path = resolve_for(cli, &recipe, action, &other, "the other root", &roots.other)?;
-            let (change, mut written) = install_package(cli, roots, &other, &path, &args, action)?;
-            if let Some(wrote) = written.receipt.take() {
-                other = wrote;
-            }
-            all_names.extend(change.expects.keys().cloned());
-            all_written.push(written);
-            first.get_or_insert(change);
+        // Every name resolved before anything runs: the plan event lists all
+        // of them, and a name with no recipe is that recipe's own failure.
+        let names: Vec<PathBuf> = std::iter::once(recipe.to_path_buf())
+            .chain(more_recipes(cli))
+            .collect();
+        let mut prepared = Vec::new();
+        for named in &names {
+            let outcome = if action == "update"
+                && let Some((package, why)) = not_in_release(cli, named, &other, &roots.other)
+            {
+                Attempt::NotInRelease(package, why)
+            } else {
+                match resolve_for(cli, named, action, &other, "the other root", &roots.other) {
+                    Ok(path) => Attempt::Run(path),
+                    Err(error) => Attempt::Failed(error),
+                }
+            };
+            prepared.push((stem(named), outcome));
         }
-        first.unwrap()
-    };
-    if action == "remove" {
+        if cli.machine_events && names.len() > 1 {
+            let plan: Vec<serde_json::Value> = prepared
+                .iter()
+                .map(|(named, outcome)| {
+                    let steps = match outcome {
+                        Attempt::Run(path) => {
+                            let parent = path.parent().unwrap_or(Path::new("/"));
+                            levitate_recipe::needs::declaration(path, Some(parent))
+                                .map(|declaration| declaration.declared.steps())
+                                .unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    };
+                    serde_json::json!({"name": named, "steps": steps})
+                })
+                .collect();
+            eprintln!("{}", serde_json::json!({"event": "plan", "recipes": plan}));
+        }
+        for (named, outcome) in prepared {
+            let attempt = match outcome {
+                Attempt::Run(path) => {
+                    match install_package(cli, roots, &other, &path, &args, action) {
+                        Ok((change, written)) => Attempt::Done(Box::new(change), Box::new(written)),
+                        Err(error) => Attempt::Failed(error),
+                    }
+                }
+                other => other,
+            };
+            match attempt {
+                Attempt::Done(change, mut written) => {
+                    if let Some(wrote) = written.receipt.take() {
+                        other = wrote;
+                    }
+                    all_names.extend(change.expects.keys().cloned());
+                    if action == "update" {
+                        outcomes.push(serde_json::json!({"recipe": named,
+                            "name": change.package,
+                            "ok": true,
+                            "changed": !change.expects.is_empty(),
+                            "version": other.packages.get(&change.package).map(|p| &p.version)}));
+                    }
+                    all_written.push(*written);
+                    first.get_or_insert(*change);
+                }
+                Attempt::NotInRelease(package, why) => {
+                    eprintln!("{why}");
+                    outcomes.push(serde_json::json!({"recipe": named, "name": package,
+                        "ok": true, "changed": false, "not_in_release": true, "reason": why}));
+                }
+                Attempt::Failed(error) if action == "update" => {
+                    let reason = format!("{error:#}");
+                    // The last word on this recipe's failure, for a front end:
+                    // the step that failed, named as `recipe`'s own events do.
+                    if cli.machine_events {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event": "step", "recipe": named,
+                                "step": "install", "status": "failed", "msg": reason})
+                        );
+                    }
+                    eprintln!("{named} was not updated: {reason}");
+                    outcomes.push(serde_json::json!({"recipe": named, "name": named,
+                        "ok": false, "error": reason}));
+                    not_made.push((named, reason));
+                }
+                Attempt::Failed(error) => return Err(error),
+                Attempt::Run(_) => unreachable!("a run is installed above"),
+            }
+        }
+    }
+    if let Some(done) = &first
+        && action == "remove"
+    {
         all_names.extend(done.expects.keys().cloned());
     }
-    let mut effects = if action == "remove" || !all_names.is_empty() {
+    let changed = action == "remove" || !all_names.is_empty();
+    let mut effects = if changed {
         effects(cli, &roots.other, &other)
     } else {
         Effects::unchanged()
     };
     let after = effects.receipt.take().unwrap_or(other);
-    let mut value = serde_json::json!({"action": action, "package": done.package, "packages": all_names,
+    let package = first
+        .as_ref()
+        .map(|change| change.package.clone())
+        .unwrap_or_else(|| stem(recipe));
+    let mut value = serde_json::json!({"action": action, "package": package, "packages": all_names,
         "other_root": roots.other_name, "other_mount": roots.other,
         "running_root": roots.booted_name, "active_now": false,
-        "in_other_root": after.packages.contains_key(&done.package),
+        "in_other_root": after.packages.contains_key(&package),
         // Section 8.6: the program's state in the root written.
-        "state": if after.packages.contains_key(&done.package) { "installed" } else { "none" }});
+        "state": if after.packages.contains_key(&package) { "installed" } else { "none" }});
     // The same report of what the change left alone as a change to one root:
     // present, kept_config, new_config_beside, accounts_created, var_seeded.
     if let (Some(map), serde_json::Value::Object(more)) =
@@ -1349,29 +1801,78 @@ fn change(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> Result<(
     {
         map.extend(more);
     }
+    let outcome_count = outcomes.len();
+    if action == "update" {
+        value["outcomes"] = serde_json::Value::Array(outcomes);
+        value["failed"] = serde_json::Value::Array(
+            not_made
+                .iter()
+                .map(|(package, error)| serde_json::json!({"package": package, "error": error}))
+                .collect(),
+        );
+    }
     value["effects"] = effects.json();
-    finish(
-        cli,
-        value,
-        if action == "remove" {
+    let written: Vec<String> = all_names.iter().cloned().collect();
+    let text = if action == "remove" {
+        format!(
+            "Removed {package} from the other root ({}, {}). It stays in the running system until root {} is booted.",
+            roots.other_name,
+            roots.other.display(),
+            roots.other_name
+        )
+    } else if action == "update" {
+        let mut text = if written.is_empty() {
             format!(
-                "Removed {} from the other root ({}, {}). It stays in the running system until root {} is booted.",
-                done.package,
+                "Nothing was updated in the other root ({}, {}); it stays as it is until root {} is booted.",
                 roots.other_name,
                 roots.other.display(),
                 roots.other_name
             )
         } else {
             format!(
-                "Installed {} into the other root ({}, {}), not into the running system. It becomes active when root {} is booted.",
-                done.package,
+                "Updated {} in the other root ({}, {}), not into the running system. It becomes active when root {} is booted.",
+                written.join(", "),
                 roots.other_name,
                 roots.other.display(),
                 roots.other_name
             )
-        },
-    )?;
-    effects.result()
+        };
+        for (name, why) in &not_made {
+            text.push_str(&format!("\n{name} was not updated: {why}"));
+        }
+        text
+    } else {
+        let names = if written.is_empty() {
+            package.clone()
+        } else {
+            written.join(", ")
+        };
+        format!(
+            "Installed {names} into the other root ({}, {}), not into the running system. It becomes active when root {} is booted.",
+            roots.other_name,
+            roots.other.display(),
+            roots.other_name
+        )
+    };
+    finish(cli, value, text)?;
+    let mut problems = Vec::new();
+    if !not_made.is_empty() {
+        problems.push(format!(
+            "{} of {} recipes were not updated: {}",
+            not_made.len(),
+            outcome_count,
+            not_made
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Err(error) = effects.result() {
+        problems.push(format!("{error:#}"));
+    }
+    anyhow::ensure!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
 }
 
 /// Whether the collection is explicit (`--recipes-path`, `$RECIPE_PATH`):
@@ -1528,6 +2029,12 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
             noted(&mut value, &mut text);
             return finish(cli, value, text);
         }
+        Commands::Updates { .. } => {
+            let (mut value, mut text) = updates_for_root(cli, &root, None)?;
+            pending_report(cli, &root, false);
+            noted(&mut value, &mut text);
+            return finish(cli, value, text);
+        }
         Commands::Install { .. } => "install",
         Commands::Update { .. } => "update",
         _ => "remove",
@@ -1540,6 +2047,7 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
         receipt
     };
     let recipe = recipe.unwrap();
+    let first_named = stem(&recipe);
     if action == "update"
         && let Some((name, why)) = not_in_release(cli, &recipe, &receipt, &root)
     {
@@ -1556,30 +2064,134 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
     // receipt it wrote.
     let mut receipt = receipt;
     let mut all = Vec::new();
-    for recipe in std::iter::once(recipe).chain(more_recipes(cli)) {
-        let mut written = if action == "remove" {
-            let name = receipt
-                .find(&recipe)
-                .or_else(|_| receipt.find(Path::new(&stem(&recipe))))
-                .map(|p| p.name.clone())
-                .with_context(|| format!("{} is not installed in {place}", stem(&recipe)))?;
-            remove_from(&root, &name, std::mem::take(&mut receipt))?
+    let mut outcomes: Vec<serde_json::Value> = Vec::new();
+    let mut not_made: Vec<(String, String)> = Vec::new();
+    let mut first_name: Option<String> = None;
+    let names: Vec<PathBuf> = std::iter::once(recipe).chain(more_recipes(cli)).collect();
+    // Every name resolved before anything runs: the plan event lists all of
+    // them, and a name with no recipe is that recipe's own failure.
+    let mut prepared = Vec::new();
+    for named in &names {
+        let outcome = if action == "update"
+            && let Some((package, why)) = not_in_release(cli, named, &receipt, &root)
+        {
+            Attempt::NotInRelease(package, why)
+        } else if action == "remove" {
+            Attempt::Run(named.clone())
         } else {
-            let path = resolve_for(cli, &recipe, action, &receipt, &place, &root)?;
-            write_into(
-                cli,
-                &root,
-                &receipt,
-                &root,
-                &path,
-                &producer_args(cli)?,
-                "root",
-            )?
+            match resolve_for(cli, named, action, &receipt, &place, &root) {
+                Ok(path) => Attempt::Run(path),
+                Err(error) => Attempt::Failed(error),
+            }
         };
-        if let Some(wrote) = written.receipt.take() {
-            receipt = wrote;
+        prepared.push((stem(named), outcome));
+    }
+    if cli.machine_events && names.len() > 1 {
+        let plan: Vec<serde_json::Value> = prepared
+            .iter()
+            .map(|(named, outcome)| {
+                let steps = match outcome {
+                    Attempt::Run(path) if action != "remove" => {
+                        let parent = path.parent().unwrap_or(Path::new("/"));
+                        levitate_recipe::needs::declaration(path, Some(parent))
+                            .map(|declaration| declaration.declared.steps())
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                serde_json::json!({"name": named, "steps": steps})
+            })
+            .collect();
+        eprintln!("{}", serde_json::json!({"event": "plan", "recipes": plan}));
+    }
+    for (named, outcome) in prepared {
+        let attempt = match outcome {
+            Attempt::Run(path) if action == "remove" => {
+                let found = receipt
+                    .find(&path)
+                    .or_else(|_| receipt.find(Path::new(&named)))
+                    .map(|p| p.name.clone())
+                    .with_context(|| format!("{named} is not installed in {place}"));
+                match found {
+                    Ok(name) => match remove_from(&root, &name, std::mem::take(&mut receipt)) {
+                        Ok(written) => Attempt::Done(
+                            Box::new(Change {
+                                package: written.name.clone(),
+                                action: "remove".into(),
+                                recipe: None,
+                                producer_args: Vec::new(),
+                                expects: BTreeMap::new(),
+                                written_at: now(),
+                            }),
+                            Box::new(written),
+                        ),
+                        Err(error) => Attempt::Failed(error),
+                    },
+                    Err(error) => Attempt::Failed(error),
+                }
+            }
+            Attempt::Run(path) => {
+                match write_into(
+                    cli,
+                    &root,
+                    &receipt,
+                    &root,
+                    &path,
+                    &producer_args(cli)?,
+                    "root",
+                ) {
+                    Ok(written) => Attempt::Done(
+                        Box::new(Change {
+                            package: written.name.clone(),
+                            action: action.into(),
+                            recipe: Some(path),
+                            producer_args: Vec::new(),
+                            expects: written.expects.clone(),
+                            written_at: now(),
+                        }),
+                        Box::new(written),
+                    ),
+                    Err(error) => Attempt::Failed(error),
+                }
+            }
+            other => other,
+        };
+        match attempt {
+            Attempt::Done(change, mut written) => {
+                if let Some(wrote) = written.receipt.take() {
+                    receipt = wrote;
+                }
+                written.note(cli, &root.display().to_string());
+                if action == "update" {
+                    outcomes.push(serde_json::json!({"recipe": named, "name": change.package,
+                        "ok": true, "changed": !change.expects.is_empty(),
+                        "version": receipt.packages.get(&change.package).map(|p| &p.version)}));
+                }
+                first_name.get_or_insert(change.package.clone());
+                all.push(*written);
+            }
+            Attempt::NotInRelease(package, why) => {
+                eprintln!("{why}");
+                outcomes.push(serde_json::json!({"recipe": named, "name": package,
+                    "ok": true, "changed": false, "not_in_release": true, "reason": why}));
+            }
+            Attempt::Failed(error) if action == "update" => {
+                let reason = format!("{error:#}");
+                if cli.machine_events {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event": "step", "recipe": named,
+                            "step": "install", "status": "failed", "msg": reason})
+                    );
+                }
+                eprintln!("{named} was not updated: {reason}");
+                outcomes.push(serde_json::json!({"recipe": named, "name": named,
+                    "ok": false, "error": reason}));
+                not_made.push((named, reason));
+            }
+            Attempt::Failed(error) => return Err(error),
+            Attempt::Run(_) => unreachable!("a run is installed above"),
         }
-        all.push(written);
     }
     let changed = action == "remove" || all.iter().any(|w| !w.expects.is_empty());
     let mut effects = if changed {
@@ -1587,7 +2199,7 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
     } else {
         Effects::unchanged()
     };
-    let first = all[0].name.clone();
+    let first = first_name.unwrap_or(first_named);
     let after = effects.receipt.take().unwrap_or(receipt);
     let mut value = serde_json::json!({"action": action, "package": first,
         "packages": all.iter().flat_map(|w| w.expects.keys()).collect::<Vec<_>>(),
@@ -1597,6 +2209,16 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
     let merged = Written::merge(all);
     if let (Some(map), serde_json::Value::Object(more)) = (value.as_object_mut(), merged.json()) {
         map.extend(more);
+    }
+    let outcome_count = outcomes.len();
+    if action == "update" {
+        value["outcomes"] = serde_json::Value::Array(outcomes);
+        value["failed"] = serde_json::Value::Array(
+            not_made
+                .iter()
+                .map(|(package, error)| serde_json::json!({"package": package, "error": error}))
+                .collect(),
+        );
     }
     value["effects"] = effects.json();
     let verb = match action {
@@ -1619,14 +2241,34 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
     if action != "remove" && !names.is_empty() && !merged.present.is_empty() {
         text.push_str(&format!(" Already there: {}.", merged.present.join(", ")));
     }
+    for (name, why) in &not_made {
+        text.push_str(&format!("\n{name} was not updated: {why}"));
+    }
     finish(cli, value, text)?;
-    effects.result()
+    let mut problems = Vec::new();
+    if !not_made.is_empty() {
+        problems.push(format!(
+            "{} of {} recipes were not updated: {}",
+            not_made.len(),
+            outcome_count,
+            not_made
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Err(error) = effects.result() {
+        problems.push(format!("{error:#}"));
+    }
+    anyhow::ensure!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
 }
 
-/// More recipes named on an install command line.
+/// More recipes named on an install or update command line.
 fn more_recipes(cli: &Cli) -> Vec<PathBuf> {
     match &cli.command {
-        Commands::Install { more, .. } => more.clone(),
+        Commands::Install { more, .. } | Commands::Update { more, .. } => more.clone(),
         _ => Vec::new(),
     }
 }
@@ -1990,7 +2632,7 @@ fn operation_of(cli: &Cli) -> String {
     };
     match &cli.command {
         Commands::Install { recipe, more, .. } => format!("install {}", names(recipe, more)),
-        Commands::Update { recipe, .. } => format!("update {}", recipe.display()),
+        Commands::Update { recipe, more, .. } => format!("update {}", names(recipe, more)),
         Commands::Remove { recipe, .. } => format!("remove {}", recipe.display()),
         Commands::ApplyRelease { folder, .. } => format!("apply-release {}", folder.display()),
         Commands::RecordBase { release } => format!("record-base --release {}", release.display()),

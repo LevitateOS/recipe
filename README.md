@@ -63,6 +63,18 @@ package was installed from. When the running root has software the other root's
 receipt lacks, a change prints one line naming it; `recab copy` makes the other
 root a copy of the running system. It is information only.
 
+`recipe --system updates` says what `recipe --system update` would change in the
+other root, and `recipe --system history` lists the system changes that were
+made, newest first, each with the root it went into. Both read Recipe's own
+records under `/var/lib/recipe` (the `/var` both roots share), without recab or
+a lock: `system-history.jsonl`, one JSON object per package a change wrote or
+removed, and `system-recipes.json`, what each installed recipe asked for, by
+recipe digest. The receipt cannot hold the latter, because an older Recipe
+refuses a receipt field it does not know; software installed before Recipe kept
+it reports that what a newer recipe asks for is not known, which is not the same
+as nothing. Both files are readable by everyone; a record that cannot be written
+is a warning and never fails or undoes the change.
+
 `recab copy` overwrites the other root, and with it the system changes Recipe
 wrote there. Recipe keeps a record of those changes in `other-root.json` in its
 package root (on the shared `/var`: `/var/lib/recipe`). Before any system-scope
@@ -117,18 +129,23 @@ recab; `system` outputs (a desktop, say) install there like anywhere else. Witho
 
 ## System software in a root that is not running
 
-`--system --root DIR` writes a system change into DIR and reads `installed` and
-`state` from it: an installer's target before the first boot, or an image
-tree. It does what a change to the other root does, without recab and without the
-`other-root.json` record; `--root` given the booted root of an A/B system is refused.
+`--system --root DIR` writes a system change into DIR and reads `installed`,
+`state`, `updates` and `history` from it: an installer's target before the first
+boot, or an image tree. It does what a change to the other root does, without
+recab and without the `other-root.json` record; `--root` given the booted root of
+an A/B system is refused. Its own records (`system-recipes.json`,
+`system-history.jsonl`) go into DIR/var/lib/recipe.
 
 ```sh
 recipe --system --root /mnt install plasma printing firefox   # one run; each group written once
 recipe --system --root /mnt installed
+recipe --system --root /mnt updates
+recipe --system --root /mnt history
 ```
 
 **Several recipes, each once.** A system-scope `install` takes any number of
-recipes and installs them in order in one run. Before producing anything, Recipe
+recipes and installs them in order in one run; `update` takes several too, each
+on its own. Before producing anything, Recipe
 tells the producer what the root already holds; a recipe, or a dependency, that the
 root's receipt holds at the same recipe digest and version is not produced or written
 again, in the same run and across runs (with or without `--no-persist-state`). The
@@ -137,8 +154,16 @@ the modules it imports, by their names beside the recipe), not the folder it lie
 in: the install medium's copy and a release's copy of the same recipe match. The
 JSON lists every package written (`packages`) and every one already there
 (`present`). A runtime dependency's `system` output is written into the root, not
-staged into its consumer's inputs. (`update` and `remove` take one recipe; an update
-to what the root already holds writes nothing.)
+staged into its consumer's inputs. (`remove` takes one recipe; an update to what
+the root already holds writes nothing.)
+
+**Several updates, each on its own.** `recipe update A B` and
+`recipe --system update A B` update each recipe in order; one failure neither
+undoes nor stops the others. With `--machine-events` the first `plan` event lists
+all of them with their steps, each failure is a `step` event whose status is
+failed, and the result names every recipe with its outcome (`outcomes`) and the
+ones not updated (`failed`). The command exits nonzero when one failed. A single
+recipe answers as before, with its own finished run.
 
 **Root effects.** After a successful system change to a root, if the root ships
 `/usr/lib/recipe/effects.rhai`, Recipe runs it once against that root and writes its
@@ -463,7 +488,10 @@ sudo recipe remove ripgrep
 
 `update` installs the version the recipe as fetched names, replacing the installed
 one. It never edits a recipe and never installs a version the recipe does not
-name. A reviewed newer recipe can be placed in the user's override catalog
+name. Several recipes update in one run (`recipe update ripgrep fd`), each on its
+own: one failure neither undoes nor stops the others, the result names every one
+with its outcome, and the exit is not zero when one failed. A reviewed newer
+recipe can be placed in the user's override catalog
 independently of an OS image update. Explicit `--recipes-path` or `$RECIPE_PATH`
 selects only that catalog; otherwise the XDG recipe directory overrides matching
 shipped recipe filenames. `recipe updates --upstream [NAME...]` asks upstream
@@ -525,8 +553,14 @@ holds on disk beside its files (`on_disk`: downloads, build) and an
 packages `recipe update` would change, from the receipts, the collection and
 the sources as last fetched, and lists under `changes` every NEEDS field in
 which the newer recipe differs from what was recorded (`added` and `raised`
-mean it may use more; `null` when the receipt predates the record).
-`recipe storage` reports everything Recipe holds, by kind.
+mean it may use more; `null` when the receipt predates the record, with
+`changes_known` false). `recipe --system updates` says the same for the root a
+system change goes to (the other root on A/B, the running root without A/B, or
+`--root DIR`), reading what each installed recipe asked for from
+`/var/lib/recipe/system-recipes.json` by recipe digest; for a package installed
+before that was kept, `changes` is `null`, `changes_known` is false and
+`unknown_changes` names it. `recipe storage` reports everything Recipe holds, by
+kind.
 `recipe history [--json]` lists what was done to the store,
 newest first (install, update, remove),
 from `history.jsonl` in the package root: one JSON object per line with `at`
@@ -534,7 +568,11 @@ from `history.jsonl` in the package root: one JSON object per line with `at`
 one does not apply. It is written under the store's lock after each change; a
 failure to write it is reported on stderr and does not undo the change. It keeps
 the newest entries (about 256 KiB when it passes 512 KiB). `--json` (and piped
-output) prints `{"schema_version": 1, "history": [...]}`.
+output) prints `{"schema_version": 1, "history": [...]}`. `recipe --system
+history [--json]` lists the system changes that were made, from
+`/var/lib/recipe/system-history.jsonl` (or `DIR/var/lib/recipe/` with
+`--root`), each entry with the root it went into (`root`: the slot's name on
+A/B, the root's path otherwise).
 With `--machine-events`, a failed
 install used to carry `"refused": {"endpoint", "declared"}` when Ginux's log of
 that run recorded a denied connection. The public lifecycle's audit lines do

@@ -56,11 +56,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, help_heading = "Installed software")]
     pub(crate) no_activate: bool,
 
-    /// System scope: install, update, remove and list software for the computer's root. On an A/B system the change is written into the other (unlocked) root and becomes active when that root is booted; the booted root is never written.
+    /// System scope: install, update, remove and report on software for the computer's root. On an A/B system the change is written into the other (unlocked) root and becomes active when that root is booted; the booted root is never written.
     #[arg(long, global=true, conflicts_with_all=["no_activate","package_root"], help_heading="Installed software")]
     pub(crate) system: bool,
 
-    /// With --system: write the system change into DIR, a root that is not running (an installer's /mnt, an image tree), and read installed/state from it. No recab call, no A/B record. Given before the command: `recipe --system --root /mnt install NAME`.
+    /// With --system: write the system change into DIR, a root that is not running (an installer's /mnt, an image tree), and read installed, state, updates and history from it. No recab call, no A/B record. Given before the command: `recipe --system --root /mnt install NAME`.
     #[arg(
         long,
         value_name = "DIR",
@@ -243,12 +243,17 @@ pub(crate) enum Commands {
         keep: KeepFlags,
     },
 
-    /// Update an installed package to the version pinned by its current recipe
+    /// Update installed packages to the versions pinned by their current recipes
     #[command(
-        after_help = "Example:\n  recipe update ripgrep\n\nUses the current catalog recipe, or the installed source path if no catalog entry\nexists. It does not edit version pins or fetch an unverified latest release.\nThe previous package remains active until the replacement is active; then it is\ndeleted."
+        after_help = "Examples:\n  recipe update ripgrep\n  recipe update ripgrep fd\n  sudo recipe --system update ripgrep fd\n\nUses the current catalog recipe, or the installed source path if no catalog entry\nexists. It does not edit version pins or fetch an unverified latest release.\nThe previous package remains active until the replacement is active; then it is\ndeleted. Several names update each on its own: one failure neither undoes nor\nstops the others, the plan event lists them all, each failure is a step with\nstatus failed, the result names every one with its outcome, and the exit is not\nzero when one failed."
     )]
     Update {
+        /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
         recipe: PathBuf,
+
+        /// More recipes updated in the same run, each on its own.
+        #[arg(value_name = "MORE")]
+        more: Vec<PathBuf>,
 
         #[command(flatten)]
         keep: KeepFlags,
@@ -283,7 +288,7 @@ pub(crate) enum Commands {
 
     /// Say which installed packages 'recipe update' would change, and what the newer recipe may use that the installed one may not
     #[command(
-        after_help = "Examples:\n  recipe updates\n  recipe updates --json\n  recipe updates --upstream\n  recipe updates --upstream ripgrep\n\nReads what is on this computer: the installed receipts and the recipes of the\ncollection and the sources as they were last fetched. Nothing is fetched and\nnothing is run; 'recipe refresh' fetches the sources' lists first. A package\nhas an update when its recipe names another version, or when its source\npublishes another recipe file for it. \"changes\" compares NEEDS with what was\nrecorded when the package was installed, and is null when nothing was.\n\nWith --upstream (and optionally recipe names) Recipe also asks upstream, only now\nand only for this command: GitHub's newest release for a recipe with UPSTREAM, or\nthe recipe's latest() run on the host. It tells \"upstream has X, this recipe\ninstalls Y\" in a list of its own and never changes a recipe or installs a version\nthe recipe does not name. A failed question is an error field, not a failure."
+        after_help = "Examples:\n  recipe updates\n  recipe updates --json\n  recipe updates --upstream\n  recipe updates --upstream ripgrep\n  sudo recipe --system updates\n\nReads what is on this computer: the installed receipts and the recipes of the\ncollection and the sources as they were last fetched. Nothing is fetched and\nnothing is run; 'recipe refresh' fetches the sources' lists first. A package\nhas an update when its recipe names another version, or when its source\npublishes another recipe file for it. \"changes\" compares NEEDS with what was\nrecorded when the package was installed, and is null when nothing was (an\nolder install); \"changes_known\" says which, so that not known never reads as\nnothing asked for.\n\nWith --upstream (and optionally recipe names) Recipe also asks upstream, only now\nand only for this command: GitHub's newest release for a recipe with UPSTREAM, or\nthe recipe's latest() run on the host. It tells \"upstream has X, this recipe\ninstalls Y\" in a list of its own and never changes a recipe or installs a version\nthe recipe does not name. A failed question is an error field, not a failure.\n\nWith --system: what 'recipe --system update' would change in the root system\nchanges go to (the other root on an A/B system, the running one without A/B, or\nthe tree --root names), in the shape of 'recipe updates --json'. The NEEDS an\ninstalled system recipe asked for are kept in /var/lib/recipe by recipe digest;\nfor software installed before that, they are not known. --upstream applies to\nthe software of one user, not to a system root."
     )]
     Updates {
         /// Also ask upstream (GitHub, or the recipe's latest()) which version is newest; the only way a command here reaches the network for it
@@ -297,7 +302,7 @@ pub(crate) enum Commands {
 
     /// Show what was done to the installed software, newest first
     #[command(
-        after_help = "Examples:\n  recipe history\n  recipe history --json\n\nLists installs, updates and removals, from the log in the package root. The log\nkeeps the newest entries. With --json (and when piped) it prints\n{\"schema_version\": 1, \"history\": [...]}; each entry has at (seconds since 1970),\nwhat, package, from, to and source, null where one does not apply."
+        after_help = "Examples:\n  recipe history\n  recipe history --json\n  sudo recipe --system history\n\nLists installs, updates and removals, from the log in the package root. The log\nkeeps the newest entries. With --json (and when piped) it prints\n{\"schema_version\": 1, \"history\": [...]}; each entry has at (seconds since 1970),\nwhat, package, from, to and source, null where one does not apply.\n\nWith --system: the system changes Recipe recorded, in /var/lib/recipe (or, with\n--root DIR, in DIR/var/lib/recipe), readable by everyone, with the root each one\nwent into. It needs neither recab nor a lock."
     )]
     History,
 

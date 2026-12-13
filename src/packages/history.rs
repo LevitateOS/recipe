@@ -33,6 +33,10 @@ pub struct HistoryEntry {
     pub to: Option<String>,
     /// For a recipe of a remote source: the source's name.
     pub source: Option<String>,
+    /// For a system change: the root it went into (the slot's name on an A/B
+    /// system, the root's path otherwise). Absent in a store's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 impl HistoryEntry {
@@ -51,6 +55,29 @@ impl HistoryEntry {
             from: text(from),
             to: text(to),
             source: text(source),
+            root: None,
+        }
+    }
+
+    /// One system change that went into `root` (a slot's name on an A/B
+    /// system, the root's path otherwise), for the system log under
+    /// `/var/lib/recipe`.
+    pub fn system(
+        root: &str,
+        what: &str,
+        package: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Self {
+        let text = |value: Option<&str>| value.map(str::to_owned);
+        Self {
+            at: now_seconds(),
+            what: what.to_owned(),
+            package: Some(package.to_owned()),
+            from: text(from),
+            to: text(to),
+            source: None,
+            root: Some(root.to_owned()),
         }
     }
 }

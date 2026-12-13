@@ -392,6 +392,8 @@ impl Runner<'_> {
                     continue;
                 }
                 output["producer"] = serde_json::json!({"version":1,"recipe":node.recipe,"recipe_digest":digest,"architecture":invocation.options.execution.target_arch,
+                    "file_sha256": node.source_digests.get(&node.recipe),
+                    "needs": node.needs,
                     "dependencies":node.dependencies.iter().filter(|d|!d.build_only).map(|d| d.recipe.clone()).collect::<Vec<_>>()});
                 if node.recipe == *main_recipe || runtime.contains(&node.recipe) {
                     packages.push(output);

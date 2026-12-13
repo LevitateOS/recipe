@@ -46,7 +46,8 @@ pub(super) fn require_sha256(recipe: &Path, expected: Option<&str>) -> Result<()
 }
 
 /// The package a change is about, as a front end names it: without its source
-/// and without `.rhai`.
+/// and without `.rhai`. None for an update of several recipes: each of them
+/// ends with its own events, and the result names every one.
 fn changed_package(command: &Commands) -> Option<String> {
     let recipe = match command {
         Commands::Install { recipe, .. }
@@ -57,13 +58,29 @@ fn changed_package(command: &Commands) -> Option<String> {
         | Commands::Cleanup {
             recipe: Some(recipe),
             ..
-        } => recipe.file_stem()?.to_str()?.to_owned(),
+        } => recipe,
         _ => return None,
     };
-    Some(match recipe.split_once(':') {
+    if let Commands::Update { more, .. } = command
+        && !more.is_empty()
+    {
+        return None;
+    }
+    Some(change_name(recipe))
+}
+
+/// A recipe named on the command line, as a front end shows it: without its
+/// source and without `.rhai`.
+fn change_name(recipe: &Path) -> String {
+    let text = recipe
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    match text.split_once(':') {
         Some((source, name)) if levitate_recipe::catalog::is_source_name(source) => name.to_owned(),
-        _ => recipe,
-    })
+        _ => text,
+    }
 }
 
 pub(crate) fn execute(mut cli: Cli) -> Result<()> {
@@ -357,74 +374,165 @@ fn run(cli: Cli) -> Result<()> {
             )?;
         }
 
-        Commands::Update { recipe, keep } => {
+        Commands::Update { recipe, more, keep } => {
             anyhow::ensure!(
                 !no_activate,
                 "update manages active packages; use install --no-activate for producers"
             );
-            let installed = installed_package(&package_store, &recipe)?
-                .with_context(|| format!("package {} is not installed", recipe.display()))?;
-            // A package fetched from a remote source is updated from that
-            // source, unless the command names another.
-            let named = match &installed.source {
-                Some(source)
-                    if !explicit_collection && recipe.as_os_str() == installed.name.as_str() =>
-                {
-                    PathBuf::from(format!("{source}:{}", installed.name))
-                }
-                _ => recipe,
+            let names: Vec<PathBuf> = std::iter::once(recipe).chain(more).collect();
+            let env = UpdateEnv {
+                store: &package_store,
+                lookup: &lookup,
+                sources: &all_sources,
+                options: &engine_options,
+                recipes_path,
+                events: list_json || machine_events,
+                explicit_collection,
+                any: (any_libc, any_system),
+                keep: keep.choice(),
+                // One recipe answers as it always did, with its JSON failure
+                // record where the caller asked for JSON; several recipes
+                // answer together, so a failure is their `outcomes` entry.
+                json_answer: if names.len() == 1 {
+                    json_output.as_deref()
+                } else {
+                    None
+                },
+                // The global decision (--json, or stdout piped), for every
+                // leaf that asks whether the caller reads JSON.
+                json,
             };
-            let recipe_path = resolve_recipe_path(&named, &lookup).or_else(|error| {
-                if explicit_collection {
-                    Err(error)
-                } else {
-                    resolve_recipe_path(&installed.recipe, &lookup)
-                }
-            })?;
-            // The keep option, as for install.
-            let keep = remember_keep(engine_options.state_dir, &installed.name, keep.choice())?;
-            if installed.source.is_some() && recipe_path == installed.recipe {
-                let freed = if keep {
-                    0
-                } else {
-                    clean_installed(&recipe_path, recipes_path, &engine_options).0
-                };
-                let mut result = serde_json::json!({"name": installed.name, "version": installed.version,
-                    "operation": "update", "current": true, "profile": package_store.profile_path(),
-                    "steps": [], "outputs": {}, "dependencies": []});
-                finish_run(&mut result, State::Installed, freed, keep);
-                emit_result(&result, json_output.as_deref(), json, "Package is current")?;
+            if let [only] = names.as_slice() {
+                let result = update_one(&env, only)?;
+                let current = result["current"] == true;
+                emit_result(
+                    &result,
+                    json_output.as_deref(),
+                    json,
+                    if current {
+                        "Package is current"
+                    } else {
+                        "Package updated"
+                    },
+                )?;
                 return Ok(());
             }
-            check_libc(
-                &recipe_path,
-                recipes_path,
-                "update",
-                &PathBuf::from(&installed.name),
-                (any_libc, any_system),
-                (json_output.as_deref(), json),
-            )?;
-            let engine = create_engine(&recipe_path, &engine_options)?.with_keep(keep);
-            let key = state_key(&recipe_path, &engine_options)?;
-            let activate = |result: &mut serde_json::Value| {
-                activate_package(
-                    &package_store,
-                    &recipe_path,
-                    recipes_path,
-                    &key,
-                    result,
-                    Some(&installed.name),
-                    list_json || machine_events,
+            // Several recipes, each on its own: one failure neither undoes nor
+            // stops the others. The plan event lists them all, each failure is
+            // a `step` with `failed`, and the result names every one with its
+            // outcome; the exit is not zero when one failed.
+            // Each name is resolved once: the plan reads its steps from the
+            // same recipe file the update then runs.
+            let prepared: Vec<(PathBuf, Result<(InstalledPackage, PathBuf)>)> = names
+                .iter()
+                .map(|name| (name.clone(), update_target(&env, name)))
+                .collect();
+            if machine_events {
+                let plan: Vec<serde_json::Value> = prepared
+                    .iter()
+                    .map(|(name, target)| {
+                        let steps = target
+                            .as_ref()
+                            .ok()
+                            .and_then(|(_, path)| {
+                                let folder = path.parent().unwrap_or(Path::new("/"));
+                                levitate_recipe::needs::declaration(path, Some(folder)).ok()
+                            })
+                            .map(|declaration| declaration.declared.steps())
+                            .unwrap_or_default();
+                        serde_json::json!({"name": change_name(name), "steps": steps})
+                    })
+                    .collect();
+                eprintln!("{}", serde_json::json!({"event": "plan", "recipes": plan}));
+            }
+            let mut packages = Vec::new();
+            let mut outcomes = Vec::new();
+            let mut not_made = Vec::new();
+            let mut lines = Vec::new();
+            for (name, target) in prepared {
+                let named = change_name(&name);
+                match target.and_then(|(installed, path)| update_from(&env, installed, &path)) {
+                    Ok(result) => {
+                        let package = result["name"].as_str().unwrap_or(&named).to_owned();
+                        let version = result["version"].as_str().unwrap_or("?").to_owned();
+                        let current = result["current"] == true;
+                        lines.push(if current {
+                            format!("{package} {version} is current")
+                        } else {
+                            format!("{package} updated to {version}")
+                        });
+                        packages.push(package.clone());
+                        outcomes.push(serde_json::json!({"recipe": named, "name": package,
+                            "ok": true, "current": current, "version": result["version"]}));
+                    }
+                    Err(error) => {
+                        let reason = format!("{error:#}");
+                        if machine_events {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({"event": "step", "recipe": named,
+                                    "step": "install", "status": "failed", "msg": reason})
+                            );
+                        }
+                        lines.push(format!("{named} was not updated: {reason}"));
+                        outcomes.push(serde_json::json!({"recipe": named, "name": named,
+                            "ok": false, "error": reason}));
+                        not_made.push((named, reason));
+                    }
+                }
+            }
+            let value = serde_json::json!({
+                "schema_version": levitate_recipe::catalog::SCHEMA_VERSION,
+                "operation": "update",
+                "packages": packages,
+                "outcomes": outcomes,
+                "failed": not_made
+                    .iter()
+                    .map(|(package, error)| serde_json::json!({"package": package, "error": error}))
+                    .collect::<Vec<_>>(),
+            });
+            let updated = outcomes
+                .iter()
+                .filter(|outcome| outcome["ok"] == true && outcome["current"] != true)
+                .count();
+            let summary = if not_made.is_empty() {
+                if updated == 0 {
+                    "Every package asked for is current".to_owned()
+                } else {
+                    format!("Updated {updated} package(s)")
+                }
+            } else if packages.is_empty() {
+                format!("Nothing was updated: {} failed", not_made.len())
+            } else {
+                format!(
+                    "Updated {}; {} were not updated",
+                    packages.len(),
+                    not_made.len()
                 )
             };
-            let mut result = engine.install_activating(&recipe_path, Some(&activate))?;
-            result["operation"] = "update".into();
-            if let Some(source) = &installed.source {
-                all_sources.forget(source, &installed.name, Some(&recipe_path));
+            // The command's answer is the combined result whenever the caller
+            // asked for JSON, piped standard output, or named a file for it;
+            // only a terminal with none of those gets the human lines.
+            if json || json_output.is_some() {
+                emit_result(&value, json_output.as_deref(), json, &summary)?;
+            } else {
+                for line in &lines {
+                    println!("{line}");
+                }
+                println!("{summary}");
             }
-            let freed = result["freed_bytes"].as_u64().unwrap_or(0);
-            finish_run(&mut result, State::Installed, freed, keep);
-            emit_result(&result, json_output.as_deref(), json, "Package updated")?;
+            anyhow::ensure!(
+                not_made.is_empty(),
+                "{} of {} recipes were not updated: {}",
+                not_made.len(),
+                outcomes.len(),
+                not_made
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Ok(());
         }
 
         Commands::Download { recipe } => {
@@ -1497,6 +1605,113 @@ fn print_details(value: &serde_json::Value, indent: usize) {
     }
 }
 
+/// The store, the catalog and this command's options, for one update of one
+/// package of the person's own store.
+struct UpdateEnv<'a> {
+    store: &'a PackageStore,
+    lookup: &'a Lookup<'a>,
+    sources: &'a Sources,
+    options: &'a EngineOptions<'a>,
+    recipes_path: &'a Path,
+    /// Whether the activation tells what it hides on PATH (--json, events).
+    events: bool,
+    explicit_collection: bool,
+    any: (bool, bool),
+    /// `--keep`, `--no-keep`, or the option remembered for the package.
+    keep: Option<bool>,
+    /// Where a library mismatch's JSON record goes: the command's own answer
+    /// when it updates one recipe, nowhere when it updates several.
+    json_answer: Option<&'a Path>,
+    json: bool,
+}
+
+/// The installed package an update is about, and the recipe file that
+/// updates it: the catalog's, or the one it was installed from.
+fn update_target(env: &UpdateEnv<'_>, recipe: &Path) -> Result<(InstalledPackage, PathBuf)> {
+    let installed = installed_package(env.store, recipe)?
+        .with_context(|| format!("package {} is not installed", recipe.display()))?;
+    // A package fetched from a remote source is updated from that source,
+    // unless the command names another.
+    let named = match &installed.source {
+        Some(source)
+            if !env.explicit_collection && recipe.as_os_str() == installed.name.as_str() =>
+        {
+            PathBuf::from(format!("{source}:{}", installed.name))
+        }
+        _ => recipe.to_path_buf(),
+    };
+    let recipe_path = resolve_recipe_path(&named, env.lookup).or_else(|error| {
+        if env.explicit_collection {
+            Err(error)
+        } else {
+            resolve_recipe_path(&installed.recipe, env.lookup)
+        }
+    })?;
+    Ok((installed, recipe_path))
+}
+
+/// `recipe update NAME` for one package of the person's own store. Returns the
+/// finished result; the caller prints it.
+fn update_one(env: &UpdateEnv<'_>, recipe: &Path) -> Result<serde_json::Value> {
+    let (installed, recipe_path) = update_target(env, recipe)?;
+    update_from(env, installed, &recipe_path)
+}
+
+/// Update `installed` from the recipe at `recipe_path`.
+fn update_from(
+    env: &UpdateEnv<'_>,
+    installed: InstalledPackage,
+    recipe_path: &Path,
+) -> Result<serde_json::Value> {
+    // The keep option, as for install.
+    let keep = remember_keep(env.options.state_dir, &installed.name, env.keep)?;
+    if installed.source.is_some() && recipe_path == installed.recipe {
+        let freed = if keep {
+            0
+        } else {
+            clean_installed(recipe_path, env.recipes_path, env.options).0
+        };
+        let mut result = serde_json::json!({"name": installed.name, "version": installed.version,
+            "operation": "update", "current": true, "profile": env.store.profile_path(),
+            "steps": [], "outputs": {}, "dependencies": []});
+        finish_run(&mut result, State::Installed, freed, keep);
+        return Ok(result);
+    }
+    check_libc(
+        recipe_path,
+        env.recipes_path,
+        "update",
+        &PathBuf::from(&installed.name),
+        env.any,
+        // A library mismatch's own JSON record goes out only when this
+        // command's answer is this one recipe's: stdout of several names is
+        // the combined result, and their failures are `outcomes` entries.
+        (env.json_answer, env.json && env.json_answer.is_some()),
+    )?;
+    let engine = create_engine(recipe_path, env.options)?.with_keep(keep);
+    let key = state_key(recipe_path, env.options)?;
+    let activate = |result: &mut serde_json::Value| {
+        activate_package(
+            env.store,
+            recipe_path,
+            env.recipes_path,
+            &key,
+            result,
+            Some(&installed.name),
+            env.events,
+        )
+    };
+    let mut result = engine.install_activating(recipe_path, Some(&activate))?;
+    result["operation"] = "update".into();
+    if let Some(source) = &installed.source {
+        env.sources
+            .forget(source, &installed.name, Some(recipe_path));
+    }
+    let freed = result["freed_bytes"].as_u64().unwrap_or(0);
+    finish_run(&mut result, State::Installed, freed, keep);
+    Ok(result)
+}
+
 /// Configure one executable operation through mandatory Ginux. Metadata and
 /// hashing commands do not evaluate recipe code and need no execution domain.
 struct EngineOptions<'a> {
@@ -2018,7 +2233,7 @@ fn print_updates(result: &serde_json::Value) {
 }
 
 /// One history entry as a line for a terminal: when (UTC), what, which package.
-fn history_line(entry: &levitate_recipe::packages::HistoryEntry) -> String {
+pub(super) fn history_line(entry: &levitate_recipe::packages::HistoryEntry) -> String {
     let days = (entry.at / 86_400) as i64;
     let seconds = entry.at % 86_400;
     // Civil date from days since 1970 (proleptic Gregorian).
@@ -2057,6 +2272,9 @@ fn history_line(entry: &levitate_recipe::packages::HistoryEntry) -> String {
     }
     if let Some(source) = &entry.source {
         line.push_str(&format!(" (from {source})"));
+    }
+    if let Some(root) = &entry.root {
+        line.push_str(&format!(" in root {root}"));
     }
     line
 }

@@ -39,6 +39,7 @@ use levitate_recipe::system::{self, BASE_PACKAGE};
 use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
+use super::system_records::Change as Recorded;
 use super::system_route::{
     Roots, effects, finish, immutable, load_record, now, pending_json, producer_args,
     recover_first, roots, save_record, settle, tell, timed, write_into,
@@ -482,6 +483,27 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         }
     }
     let merged = super::system_route::Written::merge(written);
+    // The base is a system change that succeeded too: one entry for it, and
+    // then the same log and records as any other change, with the root they
+    // went into.
+    let mut merged = merged;
+    if !base_current {
+        merged.history.push(Recorded {
+            what: if previous.is_some() {
+                "update".into()
+            } else {
+                "install".into()
+            },
+            package: BASE_PACKAGE.to_owned(),
+            from: previous.as_ref().map(|p| p.version.clone()),
+            to: Some(m.version.clone()),
+        });
+    }
+    let label = match &target.ab {
+        Some(roots) => roots.other_name.clone(),
+        None => root.display().to_string(),
+    };
+    merged.note(cli, &label);
     let updated: Vec<String> = merged.expects.keys().cloned().collect();
     let done = failed.is_empty() && !effects.failed();
     if running && done {

@@ -3,7 +3,7 @@
 recipe \- execute Rhai package recipes through Ginux
 .SH SYNOPSIS
 .B recipe
-[options] download|build|install|update|remove|cleanup|state recipe
+[options] download|build|install|update|remove|cleanup|state recipe...
 .br
 .B recipe
 [options] cleanup [\-\-logs]
@@ -12,10 +12,10 @@ recipe \- execute Rhai package recipes through Ginux
 [options] list|installed|updates|storage|history|index|info|hash|refresh [argument]
 .br
 .B recipe
-\-\-system [options] install|update|remove|state recipe
+\-\-system [options] install|update|remove|state recipe...
 .br
 .B recipe
-\-\-system [options] installed
+\-\-system [options] installed|updates|history
 .br
 .B recipe
 \-\-system [\-\-root DIR] apply\-release folder
@@ -168,9 +168,9 @@ downloads, publication and the deadline work as in Ginux; storage bounds are
 checked at the end of the run. Each run states which way every recipe went and why.
 .SH SYSTEM SCOPE
 Software for the computer's root, not for one user: \fB\-\-system\fR with
-install, update, remove, installed or state. Without --package-root, root
-running install, update, remove, installed or state on an A/B system takes
-the same route.
+install, update, remove, installed, state, updates or history. Without
+--package-root, root running install, update, remove, installed, state or
+updates on an A/B system takes the same route.
 .PP
 An A/B system is one whose kernel command line has recab.immutable. Its booted
 root is locked and its other root is unlocked. Recipe asks \fBrecab status
@@ -218,8 +218,8 @@ that holds it, then Recipe's own change lock. When recab runs Recipe (recab upda
 it passes its lock in RECAB_LOCK_FD and Recipe uses that one instead of taking it
 again; Recipe passes the lock on to the recab commands it runs. Every write into the
 other root is preceded by \fBrecab other\-check\fR and followed by \fBrecab
-other\-written\fR, also after a write that failed. installed and state never wait
-for either lock.
+other\-written\fR, also after a write that failed. installed, state and updates
+never wait for either lock; history takes none.
 .PP
 With --json, --system installed prints the booted root's packages and the other
 root's, and the changes not done. On a system without recab.immutable there is one
@@ -257,7 +257,8 @@ becomes a file is moved aside as .recipe\-old\-NAME first); only then are the ol
 files and folders removed, the receipt renamed and the journal deleted. A change
 cut off while staging is undone, one cut off while committing is finished, at
 the start of the next change (install, update, remove, apply\-release) or by
-\fBrecover\fR; both take the change lock. installed and state never recover: they
+\fBrecover\fR; both take the change lock. installed, state and updates never
+recover: they
 add the line "A system change (OPERATION) is running." or "... was interrupted.
 Run 'recipe \-\-system recover' to undo or finish it; the next system change does
 this too." and, with \-\-json, the field system_change (operation, state, root,
@@ -344,11 +345,17 @@ system's C library is, and the command that installs it anyway
 also prints a record whose kind is libc_mismatch.
 With \fB\-\-system\fR, see SYSTEM SCOPE.
 .TP
-.B update RECIPE
+.B update RECIPE...
 Install the version the recipe as fetched names, replacing the installed one.
 Never edits a recipe and never installs a version the recipe does not name. A
 failure preserves the old profile; the replaced files are deleted once the new
 ones are active.
+Several recipes update each on its own, in order: one failure neither undoes nor
+stops the others. With \fB\-\-machine-events\fR the first \fBplan\fR event names
+all of them with their steps, each failure is a \fBstep\fR event whose status is
+failed, and the result lists every recipe with its outcome (outcomes, failed).
+The exit status is not zero when one failed. With \fB\-\-system\fR the same
+holds for the root a system change goes to; see SYSTEM SCOPE.
 .TP
 .B remove RECIPE [\-\-keep]
 Remove the installed files by the receipt, without a recipe or Ginux, and then
@@ -376,6 +383,15 @@ error). It only tells: a recipe is never edited and a version the recipe does no
 name is never installed. A package has an update when its recipe names another version or
 its source publishes another recipe file for it. A package whose name the release
 source carries (see \fBsource\fR) is at the release's version and is never listed.
+Each row says whether what the newer recipe newly asks for is known
+(changes_known): for a package installed before Recipe recorded its NEEDS it is
+not, and changes is null, which is not the same as nothing asked for.
+With \fB\-\-system\fR: what \fBrecipe \-\-system update\fR would change in the
+root system changes go to (the other root on an A/B system, the running root
+without A/B, or the tree \fB\-\-root\fR names), in the same shape. It reads the
+root's receipt and, from /var/lib/recipe (or DIR/var/lib/recipe with
+\fB\-\-root\fR), what each installed recipe asked for, kept by recipe digest.
+--upstream applies to the software of one user, not to a system root.
 .TP
 .B history
 List what was done to the installed software, newest first: installs, updates
@@ -384,6 +400,13 @@ history.jsonl in the package root, without Ginux; a line that cannot be read is
 left out. Each entry has at (seconds since 1970), what, package, from, to and
 source, null where one does not apply. The log keeps the newest entries. With
 --json (and when piped) prints {"schema_version": 1, "history": [...]}.
+With \fB\-\-system\fR: the system changes Recipe recorded, newest first, from
+system-history.jsonl in /var/lib/recipe (on the /var both roots share), or in
+DIR/var/lib/recipe with \fB\-\-root\fR, readable by everyone. Each entry is one
+package a change wrote or removed, with the root it went into; an install, an
+update or a removal that wrote nothing records nothing, and a change a
+\fBrecab copy\fR wiped and Recipe wrote into the other root again is recorded
+again. Reading it needs neither recab nor a lock.
 .TP
 .B storage
 Show everything Recipe holds on disk, by kind, each byte counted once. With
@@ -541,17 +564,18 @@ the per-user application-data recipe directory, followed by the sources (see
 Explicit --recipes-path or RECIPE_PATH uses that directory alone.
 .TP
 .B --system
-System scope (see SYSTEM SCOPE): install, update, remove, installed and state
-act on the computer's root. install takes several recipes (recipe --system install A B C) and
-skips a recipe or dependency the root holds at the same recipe digest and version
-(the digest names the recipe's content, not the folder it lies in). On an A/B system the change is written into the other
+System scope (see SYSTEM SCOPE): install, update, remove, installed, state,
+updates and history act on the computer's root. install and update take several
+recipes (recipe --system install A B C) and skip a recipe or dependency the root
+holds at the same recipe digest and version (the digest names the recipe's
+content, not the folder it lies in). On an A/B system the change is written into the other
 (unlocked) root and becomes active when that root is booted; the booted root is
 never written.
 .TP
 .B --root DIR
 With --system, given before the command: write the change into DIR, a root that is
-not running, and read installed and state from DIR. No recab call, no A/B
-record (see SYSTEM SCOPE).
+not running, and read installed, state, updates and history from DIR. No recab
+call, no A/B record (see SYSTEM SCOPE).
 .TP
 .B --no-effects
 With --system: do not run the root's effects recipe (usr/lib/recipe/effects.rhai)
