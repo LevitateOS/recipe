@@ -1102,6 +1102,57 @@ pub(super) fn repair_modes(root: &Path, held: &Receipt) -> Result<()> {
     Ok(())
 }
 
+/// `recipe --system --root DIR repair-modes`: [`repair_modes`] alone, for the
+/// initramfs, which runs it in the root it is about to lock. DIR is always
+/// given and never chosen as a change's root is. Unlike a change, it also
+/// marks a root in which nothing was missing. It writes nothing but the bits
+/// and the mark.
+fn repair_modes_command(cli: &Cli) -> Result<()> {
+    let dir = cli.root.as_ref().context(
+        "repair-modes needs the root to repair: recipe --system --root DIR repair-modes",
+    )?;
+    let root = std::fs::canonicalize(dir)
+        .with_context(|| format!("the root {} does not exist", dir.display()))?;
+    // The change lock where there is one. It is not made: in an initramfs
+    // /var may be the root's bare folder.
+    let lock = producer_dirs(cli)?.0.join("change.lock");
+    let _change = if lock.exists() {
+        let lock = levitate_recipe::fsx::open_lease(&lock, false)?;
+        anyhow::ensure!(
+            fs2::FileExt::try_lock_exclusive(&lock).is_ok(),
+            "a system change is running; it looks for the missing bits itself"
+        );
+        Some(lock)
+    } else {
+        None
+    };
+    let text = if system::modes_checked(&root) {
+        "was looked through before; nothing was done.".to_owned()
+    } else if let Some(operation) = system::pending_change(&root) {
+        // Its files and its receipt may not be of the same moment.
+        format!(
+            "has an interrupted system change ({operation}); nothing was done. 'recipe --system recover' comes first."
+        )
+    } else {
+        let held = system::read_receipt(&root)?;
+        if held.packages.is_empty() {
+            "has no system software; nothing was done.".to_owned()
+        } else {
+            repair_modes(&root, &held)?;
+            if !system::modes_checked(&root) {
+                system::mark_modes_checked(&root)?;
+            }
+            "was looked through for missing set-user-ID and set-group-ID bits.".to_owned()
+        }
+    };
+    finish(
+        cli,
+        serde_json::json!({"action": "repair-modes", "root": root,
+            "modes_checked": system::modes_checked(&root)}),
+        format!("{} {text}", root.display()),
+    )
+}
+
 /// How the A/B record keeps a change: from a name and its details.
 type KeptChange<'a> = dyn Fn(&str, BTreeMap<String, String>) -> Option<Change> + 'a;
 
@@ -1896,6 +1947,10 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
             Commands::List => return Ok(false),
             Commands::Recover { abandon } => {
                 recover_command(cli, *abandon)?;
+                return Ok(true);
+            }
+            Commands::RepairModes => {
+                repair_modes_command(cli)?;
                 return Ok(true);
             }
             Commands::ApplyRelease { folder, reinstall } => {

@@ -112,7 +112,7 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   asks, never a person's store.
 - A set-user-ID or set-group-ID bit an administrator takes away is not given back:
   those Recipe up to 0.2.0 lost are repaired once for each root, which then holds
-  `usr/lib/recipe/modes-checked`.
+  `usr/lib/recipe/modes-checked`. No image or base archive holds that mark.
 - A stop (a signal, `--stop-on-stdin-close`) ends a system change before
   anything of the running recipe is in the root, or after all of it is.
 - On that route, with `shared` in `/run/recab/settings`, owners resolve to the

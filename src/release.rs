@@ -729,8 +729,13 @@ pub struct Recorded {
 /// [`unpack_base`] (numeric owners as they are in the tree, extended
 /// attributes but `security.selinux`, `var/` and paths another package of
 /// the tree's receipt owns left out) as the package `base` in the tree's
-/// receipt, and mark the tree's modes as checked ([`system::modes_checked`]).
-/// It is the last step before the image is made from the tree.
+/// receipt. It is the last step before the image is made from the tree.
+///
+/// The tree gets no mark that its modes were checked
+/// ([`system::modes_checked`]), and one it holds goes: the base archive is
+/// made from the same tree, and Recipe up to 0.2.0 writes everything in it
+/// that it does not know to leave out. With the mark, a root whose bits that
+/// same Recipe lost would pass for one that has them.
 pub fn record_base(tree: &Path, manifest: &Path) -> Result<Recorded> {
     let bytes = fs::read(manifest).with_context(|| format!("reading {}", manifest.display()))?;
     let installed: Installed = serde_json::from_slice(&bytes)
@@ -934,10 +939,16 @@ pub fn record_base(tree: &Path, manifest: &Path) -> Result<Recorded> {
         .packages
         .insert(BASE_PACKAGE.into(), base_package(&release, files));
     system::write_receipt(tree, &receipt)?;
-    system::mark_modes_checked(tree)?;
+    match fs::remove_file(tree.join(system::MODES_CHECKED)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("removing the tree's mark that its modes were checked");
+        }
+        _ => {}
+    }
+    metadata.entries.remove(system::MODES_CHECKED);
     if staged {
         // The files written here are root's in the image, like the rest.
-        for rel in [INSTALLED, system::RECEIPT, system::MODES_CHECKED] {
+        for rel in [INSTALLED, system::RECEIPT] {
             let path = tree.join(rel);
             let digest = target::hash_all(&[path.as_path()])?.remove(0);
             metadata.entries.insert(

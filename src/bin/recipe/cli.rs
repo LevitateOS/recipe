@@ -439,6 +439,14 @@ pub(crate) enum Commands {
         abandon: bool,
     },
 
+    /// With --system --root DIR: give DIR back, once, the set-user-ID and set-group-ID bits Recipe up to 0.2.0 left out
+    #[command(
+        name = "repair-modes",
+        hide = true,
+        after_help = "Example:\n  recipe --system --root / repair-modes\n\nThe initramfs of an installed system runs this in a root before it is locked\n(chroot, as root); it needs no /proc, /dev, /run, /var or recab. It looks through\nthe files of every program in DIR's receipt, gives those that are otherwise as\nthe receipt says the set-user-ID or set-group-ID bit they lack, and leaves the\nmark usr/lib/recipe/modes-checked, also when nothing was missing. Nothing else\nis changed. A root with the mark, or without a receipt, stays as it is, and so\ndoes one with an interrupted system change (recover it first). A locked root\nis refused by its filesystem."
+    )]
+    RepairModes,
+
     /// Show what a recipe declares, read without running it
     #[command(
         after_help = "Examples:\n  recipe info kitty\n  recipe info ./recipes/kitty.rhai --json\n\nReads the declarations (PACKAGE, SOURCES, FILES, PACKAGES with the pins file, ...)\nand refuses an old recipe form with the line to change. --json prints the entry\n'recipe list --json' gives for it."

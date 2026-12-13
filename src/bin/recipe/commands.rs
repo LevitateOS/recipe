@@ -130,6 +130,9 @@ fn run_own(cli: Cli) -> Result<()> {
         Commands::CheckLibraries => anyhow::bail!(
             "check-libraries reads a system root: recipe --system check-libraries (or --system --root DIR for a root that is not running)"
         ),
+        Commands::RepairModes => anyhow::bail!(
+            "repair-modes repairs a system root: recipe --system --root DIR repair-modes"
+        ),
         Commands::Recover { .. } => anyhow::bail!(
             "recover finishes or undoes an interrupted system change: recipe --system recover (or --system --root DIR for a root that is not running)"
         ),
@@ -921,6 +924,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::ApplyRelease { .. }
         | Commands::RecordBase { .. }
         | Commands::CheckLibraries
+        | Commands::RepairModes
         | Commands::Recover { .. } => {
             unreachable!("system commands are handled by the system route")
         }

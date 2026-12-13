@@ -2271,14 +2271,30 @@ pub fn without_set_id(root: &Path, receipt: &Receipt) -> Result<Vec<String>> {
 }
 
 /// Give the files `paths` of the root at `root` the mode its `receipt` says.
+/// [`without_set_id`] found their owner and content as recorded, and only the
+/// mode is set: setting an owner too would drop a file's capabilities until
+/// they are set again.
 pub fn give_set_id(root: &Path, receipt: &Receipt, paths: &[String]) -> Result<()> {
+    use std::os::{fd::AsFd, unix::fs::OpenOptionsExt};
     for path in paths {
         let entry = receipt
             .packages
             .values()
             .find_map(|package| package.files.get(path))
             .context("no package has this file")?;
-        dress(&confined(root, path, false)?, entry)?;
+        let file = confined(root, path, false)?;
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(&file)
+            .with_context(|| format!("opening {}", file.display()))?;
+        ensure!(
+            opened.metadata()?.is_file(),
+            "{} was replaced by something else",
+            file.display()
+        );
+        crate::fsx::chmod_fd(opened.as_fd(), entry.mode)
+            .with_context(|| format!("cannot set the mode of {}", file.display()))?;
     }
     Ok(())
 }

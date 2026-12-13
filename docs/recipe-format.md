@@ -1007,7 +1007,7 @@ Unchanged: `list`, `installed`, `updates` (with `--upstream`, new),
 `storage`, `history`, `info`, `index`, `validate`, `inspect`, `explain`,
 `diff`, `hash`, `source`, `refresh`, `runtime status|fetch|stage`, and the
 system scope (`--system install|update|remove|installed|state|updates|history`,
-`recover`, `check-libraries`, `--root`, `apply-release`, `record-base`,
+`recover`, `repair-modes`, `check-libraries`, `--root`, `apply-release`, `record-base`,
 `--no-effects`).
 
 Removed: `isinstalled`, `isbuilt`, `isacquired` (replaced by `state`), the

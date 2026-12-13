@@ -339,9 +339,19 @@ bits (it set the owner last, which clears them). The first `install`, `update`, 
 or `apply-release` in a root looks through the files of all programs in it, gives
 those that are otherwise as the receipt says their bits back, with a line that names
 them, and leaves the mark `usr/lib/recipe/modes-checked` in the root (a `recab copy`
-copies it; `record-base` puts it into an image's tree). In a root with the mark a
-missing bit is an administrator's edit like any other: the file is not touched, and a
-change that would replace or remove it is refused. State under `/var` is not repaired.
+copies it). In a root with the mark a missing bit is an administrator's edit like any
+other: the file is not touched, and a change that would replace or remove it is
+refused. State under `/var` is not repaired. An image's tree gets no mark, and
+`record-base` takes one away: the base archive is made from the same tree, and an old
+Recipe would write the mark into the root it damages.
+
+`recipe --system --root DIR repair-modes` does only this repair, and marks the root
+also when nothing was missing. The initramfs of an installed system runs it (as root,
+through `chroot`, with `--root /`) in a root without the mark before it locks that
+root: after an update that an old Recipe wrote, `sudo` and `su` do not work and nobody
+could start a change. It needs no `/proc`, `/dev`, `/run`, `/var`, network or recab. A
+root that has the mark, has no receipt or holds an interrupted change stays as it is;
+`recover` repairs the last one when it finishes the change.
 
 A mutable root that no longer boots after a cut-off change is recovered from the
 install medium, which carries the same Recipe: boot it, mount the root (at `/mnt`)
