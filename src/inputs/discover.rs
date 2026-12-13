@@ -583,7 +583,7 @@ fn reject_secret_bearing_host(host: &Path, name: &str) -> Result<()> {
         }
         if component.len() > 4
             && (component.ends_with(b".key")
-                || (component.ends_with(b".pem") && !public_certificate_bundle(host)))
+                || (component.ends_with(b".pem") && !public_certificate_file(host)))
         {
             bail!(
                 "input preparation failure: refusing secret-bearing input {name:?} \
@@ -594,9 +594,11 @@ fn reject_secret_bearing_host(host: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Public CA bundles are build data, unlike PEM private keys. Keep this
-/// best-effort guard bounded and never follow a host symlink to classify it.
-fn public_certificate_bundle(host: &Path) -> bool {
+/// Public CA bundles and certificate requests are build data, unlike PEM
+/// private keys. A file passes when it holds a certificate or a certificate
+/// request and no private key block. Keep this best-effort guard bounded and
+/// never follow a host symlink to classify it.
+fn public_certificate_file(host: &Path) -> bool {
     use std::io::Read;
     const LIMIT: u64 = 4 * 1024 * 1024;
     let Ok(file) = crate::fsx::open_regular(host) else {
@@ -609,7 +611,10 @@ fn public_certificate_bundle(host: &Path) -> bool {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
     };
-    text.contains("-----BEGIN CERTIFICATE-----") && !text.contains("PRIVATE KEY-----")
+    let has_public = text.contains("-----BEGIN CERTIFICATE-----")
+        || text.contains("-----BEGIN CERTIFICATE REQUEST-----")
+        || text.contains("-----BEGIN NEW CERTIFICATE REQUEST-----");
+    has_public && !text.contains("PRIVATE KEY-----")
 }
 
 /// Validate one host file and hash it by streaming (never fully buffered).
