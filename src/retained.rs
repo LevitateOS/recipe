@@ -256,9 +256,10 @@ impl Retained {
             work_max_bytes: _,
             work_overcommit: _,
             exact_identity,
-            // Shown to recipes as HOST_LIBC: what a build fetches and
-            // places depends on it.
+            // Shown to recipes as HOST_LIBC and HOST_OS_ID: what a build
+            // fetches and places depends on them.
             host_libc,
+            host_os_id,
             package_prefix,
             // The mode that ran enters below: a host run has an identity of
             // its own, and a Ginux run's identity is the one it always was.
@@ -296,7 +297,7 @@ impl Retained {
                 network_max_bytes,
                 &inputs_value,
                 &defines,
-                host_libc,
+                (host_libc, host_os_id.as_deref()),
                 target_os,
                 target_arch,
                 jobs,
@@ -320,7 +321,7 @@ impl Retained {
                 contract.catalog,
                 &contract.digest,
                 inputs,
-                (defines, host_libc),
+                (defines, host_libc, host_os_id.as_deref()),
                 target_os,
                 target_arch,
                 jobs,

@@ -66,10 +66,10 @@ pub struct Needs {
     /// overrides it for one run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_max_bytes: Option<u64>,
-    /// For a recipe with `PACKAGES`: each pins section's C library (`glibc`,
-    /// `musl`, `any`) to the bytes and number of its packages
-    /// (docs/recipe-format.md, section 2.7, decision 9). Read from the pins
-    /// file, never declared.
+    /// For a recipe with `PACKAGES`: each pins section's key (`glibc`,
+    /// `musl`, `any`, or `OS_ID glibc` for an OS-specific section) to the
+    /// bytes and number of its packages (docs/recipe-format.md, section 2.7,
+    /// decision 9). Read from the pins file, never declared.
     #[serde(skip)]
     pub pins: BTreeMap<String, Payload>,
     /// The number of `SOURCES` entries fetched on each C library: `any` for
@@ -244,18 +244,20 @@ impl Needs {
     }
 
     /// The network byte cap of a run on a system whose C library is
-    /// `host_libc`: [`download_cap`] of the declared bytes plus the pins in
-    /// use (the section of that C library, else the `any` section, as
-    /// `crate::pins::Pins::section` chooses it), in the `SOURCES` entries
+    /// `host_libc` (and whose os-release `ID` is `host_os_id`, when known):
+    /// [`download_cap`] of the declared bytes plus the pins in use (the
+    /// OS-specific section `[OS_ID LIBC FORMAT]` first, else the section of
+    /// that C library, else the `any` section, as
+    /// `crate::pins::Pins::section_for` chooses it), in the `SOURCES` entries
     /// fetched there plus those pins. Declared bytes without a `SOURCES`
     /// entry (a recipe that fetches with the download helpers) count as one
     /// file. A group without pins for this system downloads nothing and its
     /// download step refuses the run; its cap stays one byte so the network
     /// policy is still valid until then.
-    pub fn network_budget(&self, host_libc: &str) -> u64 {
-        let pins = self
-            .pins
-            .get(host_libc)
+    pub fn network_budget(&self, host_libc: &str, host_os_id: Option<&str>) -> u64 {
+        let pins = host_os_id
+            .and_then(|os| self.pins.get(&format!("{os} {host_libc}")))
+            .or_else(|| self.pins.get(host_libc))
             .or_else(|| self.pins.get("any"))
             .copied()
             .unwrap_or_default();
@@ -301,7 +303,7 @@ impl Needs {
         resolved.network_max_bytes = lower(
             "network_max_bytes",
             narrowing.network_max_bytes,
-            self.network_budget(&execution.host_libc),
+            self.network_budget(&execution.host_libc, execution.host_os_id.as_deref()),
         )?;
         let memory_bytes = self
             .memory_mib
@@ -349,6 +351,7 @@ impl Needs {
         &self,
         caller: &Narrowing,
         host_libc: &str,
+        host_os_id: Option<&str>,
     ) -> Result<Narrowing> {
         let cap = |requested: Option<u64>, declared: u64| requested.map(|n| n.min(declared));
         let memory_mib = cap(caller.memory_mib, self.memory_mib);
@@ -384,7 +387,7 @@ impl Needs {
                 .storage_max_bytes
                 .map(|n| n.min(declared_bytes).min(memory_bytes)),
             timeout_secs: cap(caller.timeout_secs, self.timeout_secs),
-            network_max_bytes: cap(caller.network_max_bytes, self.network_budget(host_libc)),
+            network_max_bytes: cap(caller.network_max_bytes, self.network_budget(host_libc, host_os_id)),
         })
     }
 
@@ -630,8 +633,15 @@ pub(crate) fn declaration_named(
             .sections
             .iter()
             .map(|section| {
+                // Keyed by OS-specific section when the pins file has one
+                // (`emberos glibc`), so a shared `[glibc rpm]` section and an
+                // OS-specific one do not collide in this map.
+                let key = match &section.os_id {
+                    Some(os) => format!("{os} {}", section.libc.as_str()),
+                    None => section.libc.as_str().to_owned(),
+                };
                 (
-                    section.libc.as_str().to_owned(),
+                    key,
                     Payload {
                         bytes: section.bytes(),
                         files: section.packages.len() as u64,

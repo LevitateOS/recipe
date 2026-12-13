@@ -76,6 +76,10 @@ impl Pin {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Section {
+    /// Optional os-release `ID` (`[emberos glibc rpm]`); `None` for shared
+    /// C-library sections (`[glibc rpm]`, `[musl apk]`, `[any rpm]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_id: Option<String>,
     pub libc: SectionLibc,
     pub format: Format,
     pub packages: Vec<Pin>,
@@ -105,18 +109,34 @@ impl Pins {
     /// The section in use on a system whose C library is `libc`
     /// (`HOST_LIBC`): its own, else the `any` section.
     pub fn section(&self, libc: &str) -> Option<&Section> {
+        self.section_for(libc, None)
+    }
+
+    /// The section in use on a system whose C library is `libc` (`HOST_LIBC`)
+    /// and os-release `ID` is `os_id` (`HOST_OS_ID`): an OS-specific section
+    /// `[OS_ID LIBC FORMAT]` first, else the shared `[LIBC FORMAT]` section,
+    /// else the `any` section.
+    pub fn section_for(&self, libc: &str, os_id: Option<&str>) -> Option<&Section> {
         let own = match libc {
             "glibc" => Some(SectionLibc::Glibc),
             "musl" => Some(SectionLibc::Musl),
             _ => None,
         };
+        if let Some(os) = os_id
+            && let Some(section) = self
+                .sections
+                .iter()
+                .find(|section| section.os_id.as_deref() == Some(os) && Some(section.libc) == own)
+        {
+            return Some(section);
+        }
         self.sections
             .iter()
-            .find(|section| Some(section.libc) == own)
+            .find(|section| section.os_id.is_none() && Some(section.libc) == own)
             .or_else(|| {
                 self.sections
                     .iter()
-                    .find(|section| section.libc == SectionLibc::Any)
+                    .find(|section| section.os_id.is_none() && section.libc == SectionLibc::Any)
             })
     }
 
@@ -165,10 +185,28 @@ impl Pins {
             if let Some(header) = line.strip_prefix('[') {
                 let header = header
                     .strip_suffix(']')
-                    .with_context(|| format!("{}: a section header is [LIBC FORMAT]", at()))?;
-                let (libc, format) = header
-                    .split_once(' ')
-                    .with_context(|| format!("{}: a section header is [LIBC FORMAT]", at()))?;
+                    .with_context(|| {
+                        format!("{}: a section header is [LIBC FORMAT] or [OS_ID LIBC FORMAT]", at())
+                    })?;
+                let parts: Vec<&str> = header.split(' ').collect();
+                let (os_id, libc, format) = match parts.as_slice() {
+                    [libc, format] => (None, *libc, *format),
+                    [os_id, libc, format] => {
+                        ensure!(
+                            !os_id.is_empty()
+                                && os_id.chars().all(|c| {
+                                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+                                }),
+                            "{}: OS_ID is lowercase letters, digits and '_', not {os_id:?}",
+                            at()
+                        );
+                        (Some((*os_id).to_owned()), *libc, *format)
+                    }
+                    _ => bail!(
+                        "{}: a section header is [LIBC FORMAT] or [OS_ID LIBC FORMAT]",
+                        at()
+                    ),
+                };
                 let libc = match libc {
                     "glibc" => SectionLibc::Glibc,
                     "musl" => SectionLibc::Musl,
@@ -189,10 +227,11 @@ impl Pins {
                     at()
                 );
                 ensure!(
-                    sections.iter().all(|section| section.libc != libc),
-                    "{}: a second [{} ...] section",
-                    at(),
-                    header.split(' ').next().unwrap_or_default()
+                    sections
+                        .iter()
+                        .all(|section| section.os_id != os_id || section.libc != libc),
+                    "{}: a second [{header}] section",
+                    at()
                 );
                 ensure!(
                     version.is_some(),
@@ -200,6 +239,7 @@ impl Pins {
                     at()
                 );
                 sections.push(Section {
+                    os_id,
                     libc,
                     format,
                     packages: Vec::new(),

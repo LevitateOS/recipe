@@ -1035,7 +1035,10 @@ fn parse_packages(value: serde_json::Value) -> Result<Packages> {
                     "glibc" => glibc = seeds,
                     "musl" => musl = seeds,
                     "glibc_i686" => glibc_i686 = seeds,
-                    _ => bail!("PACKAGES has glibc, musl and glibc_i686; not {field}"),
+                    "levitateos" | "acornos" | "emberos" => {}
+                    _ => bail!(
+                        "PACKAGES has glibc, musl, glibc_i686 or an OS id (levitateos, acornos, emberos); not {field}"
+                    ),
                 }
             }
             Ok(Packages::ByLibc {
@@ -1070,9 +1073,19 @@ fn check_pins(pins: &Pins, packages: &Packages, needs: &Needs) -> Result<()> {
                     ..
                 },
                 SectionLibc::Glibc,
-            ) => !glibc.is_empty() || !glibc_i686.is_empty() || keys.contains("glibc"),
+            ) => {
+                if let Some(os) = section.os_id.as_deref() {
+                    keys.contains(os) || !glibc.is_empty() || keys.contains("glibc")
+                } else {
+                    !glibc.is_empty() || !glibc_i686.is_empty() || keys.contains("glibc")
+                }
+            }
             (Packages::ByLibc { musl, keys, .. }, SectionLibc::Musl) => {
-                !musl.is_empty() || keys.contains("musl")
+                if let Some(os) = section.os_id.as_deref() {
+                    keys.contains(os) || !musl.is_empty() || keys.contains("musl")
+                } else {
+                    !musl.is_empty() || keys.contains("musl")
+                }
             }
         };
         ensure!(

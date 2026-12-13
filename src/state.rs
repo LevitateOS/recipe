@@ -94,16 +94,19 @@ impl Material {
 /// The state key of the last recipe of `graph` (the main recipe; its
 /// dependencies come before it, as [`crate::needs::declarations`] orders
 /// them). `prefix` is the main recipe's `PREFIX`; dependencies have none.
-/// `host_libc` is `HOST_LIBC`, the C library of the system installed on.
+/// `host_libc` is `HOST_LIBC`, the C library of the system installed on, and
+/// `host_os_id` its os-release `ID`: two glibc systems with different pins
+/// sections (LevitateOS, EmberOS) must not share a state key.
 pub fn key(
     graph: &[Declaration],
     defines: &[(String, String)],
     prefix: Option<&str>,
     host_libc: &str,
+    host_os_id: Option<&str>,
 ) -> Result<String> {
     let main = graph.last().context("empty recipe graph")?;
     let mut keys = BTreeMap::new();
-    node_key(graph, &main.recipe, defines, prefix, host_libc, &mut keys)
+    node_key(graph, &main.recipe, defines, prefix, host_libc, host_os_id, &mut keys)
 }
 
 /// The state key of every recipe of `graph`, by recipe path.
@@ -112,10 +115,11 @@ pub(crate) fn keys(
     defines: &[(String, String)],
     prefix: Option<&str>,
     host_libc: &str,
+    host_os_id: Option<&str>,
 ) -> Result<BTreeMap<PathBuf, String>> {
     let main = graph.last().context("empty recipe graph")?;
     let mut keys = BTreeMap::new();
-    let main_key = node_key(graph, &main.recipe, defines, prefix, host_libc, &mut keys)?;
+    let main_key = node_key(graph, &main.recipe, defines, prefix, host_libc, host_os_id, &mut keys)?;
     keys.insert(main.recipe.clone(), main_key);
     Ok(keys)
 }
@@ -126,6 +130,7 @@ fn node_key(
     defines: &[(String, String)],
     prefix: Option<&str>,
     host_libc: &str,
+    host_os_id: Option<&str>,
     keys: &mut BTreeMap<PathBuf, String>,
 ) -> Result<String> {
     let node = graph
@@ -137,7 +142,7 @@ fn node_key(
         let key = match keys.get(&dependency.recipe) {
             Some(key) => key.clone(),
             None => {
-                let key = node_key(graph, &dependency.recipe, defines, None, host_libc, keys)?;
+                let key = node_key(graph, &dependency.recipe, defines, None, host_libc, host_os_id, keys)?;
                 keys.insert(dependency.recipe.clone(), key.clone());
                 key
             }
@@ -155,6 +160,7 @@ fn node_key(
         defines,
         prefix,
         host_libc,
+        host_os_id,
         dependencies,
     ))?)))
 }
@@ -214,13 +220,14 @@ pub fn recorded(
     defines: &[(String, String)],
     prefix: Option<&str>,
     host_libc: &str,
+    host_os_id: Option<&str>,
 ) -> Result<Recorded> {
     let on_disk = on_disk(state_dir, destination, graph)?;
     let main = graph.last().context("empty recipe graph")?;
     let own = Scope::of(state_dir, &main.recipe, destination)?;
     let state = match &own {
         None => State::None,
-        Some(scope) => match scope.reached(&key(graph, defines, prefix, host_libc)?)? {
+        Some(scope) => match scope.reached(&key(graph, defines, prefix, host_libc, host_os_id)?)? {
             None => State::None,
             Some(Reached::Built) => State::Built,
             Some(Reached::Downloaded) => State::Downloaded,

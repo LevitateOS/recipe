@@ -35,7 +35,12 @@ pub(crate) fn download(recipe: &Path, load: &Load<'_>) -> Result<Vec<StepReport>
         output::set_event_recipe(&name);
         output::action(&format!("Downloading {name}"));
         let declared = recipe.declaration.declared.clone();
-        let (step, _) = download_step(recipe, &declared, &load.options.host_libc)?;
+        let (step, _) = download_step(
+            recipe,
+            &declared,
+            &load.options.host_libc,
+            load.options.host_os_id.as_deref(),
+        )?;
         run_cleanup(recipe, CleanupReason::Succeeded(Phase::Download))?;
         Ok(vec![step])
     })
@@ -48,6 +53,7 @@ fn download_step(
     recipe: &mut Loaded<'_>,
     declared: &crate::declarations::Declared,
     host_libc: &str,
+    host_os_id: Option<&str>,
 ) -> Result<(StepReport, builtin::Fetched), EngineError> {
     let name = recipe.name.clone();
     let step = Phase::Download.name();
@@ -58,7 +64,7 @@ fn download_step(
         ));
     }
     start_step(&name, Phase::Download);
-    match builtin::download(declared, host_libc) {
+    match builtin::download(declared, host_libc, host_os_id) {
         Ok(fetched) => {
             let status = if fetched.fetched == 0 {
                 output::step_event(
@@ -117,7 +123,12 @@ pub(crate) fn install(
 
         output::action(&format!("Building {name}"));
         let host_libc = &load.options.host_libc;
-        let (download, fetched) = download_step(recipe, &declared, host_libc)?;
+        let (download, fetched) = download_step(
+            recipe,
+            &declared,
+            host_libc,
+            load.options.host_os_id.as_deref(),
+        )?;
         let mut steps = vec![download];
 
         // The work of a recipe without `build` is part of install: it is

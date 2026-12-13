@@ -906,6 +906,7 @@ fn state_key(recipe: &Path, options: &EngineOptions<'_>) -> Result<String> {
         &defines,
         prefix.as_deref(),
         &options.execution.host_libc,
+        options.execution.host_os_id.as_deref(),
     )
 }
 
@@ -990,6 +991,7 @@ fn recorded_state(
         &defines,
         prefix.as_deref(),
         &options.execution.host_libc,
+        options.execution.host_os_id.as_deref(),
     )
 }
 
@@ -2248,6 +2250,7 @@ fn recorded_in_list(recipe: &Path, store: &PackageStore, options: &EngineOptions
             &[],
             prefix.as_deref(),
             &options.execution.host_libc,
+            options.execution.host_os_id.as_deref(),
         )?
         .state)
     })();

@@ -11,13 +11,15 @@
 //! then finds its loader on any system, and the facts say where it was tried.
 //!
 //! `ABOUT.systems` lists the systems a recipe is made for, by os-release `ID`
-//! (`levitateos`, `acornos`): it runs only where the root's `ID` is listed.
+//! (`levitateos`, `acornos`, `emberos`): it runs only where the root's `ID` is listed.
 //! The same decision, with its own override (`--any-system`), covers it.
 //!
 //! The system that decides is the root the package is installed into: `/`, or
 //! for a system change the root it is written into (`detect_root`). Recipe
 //! hands that root to the producer it starts in `RECIPE_HOST_LIBC_ROOT`, so
-//! `HOST_LIBC` describes the target, not the machine Recipe runs on.
+//! `HOST_LIBC` describes the target, not the machine Recipe runs on, and
+//! `HOST_OS_ID` is that target's os-release `ID` (it selects OS-specific
+//! pins sections, docs/recipe-format.md section 2.7).
 
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
@@ -210,7 +212,7 @@ fn parse_systems(value: &serde_json::Value) -> Result<Vec<String>> {
             }
             _ => bail!(
                 "ABOUT.systems names {item}; an os-release ID is lowercase letters, digits, \
-                 '.', '_' and '-' (levitateos, acornos)"
+                 '.', '_' and '-' (levitateos, acornos, emberos)"
             ),
         }
     }

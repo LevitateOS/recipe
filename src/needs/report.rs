@@ -45,11 +45,14 @@ pub fn inspect(
     let ginux = crate::ginux::Ginux::from_env()?;
     let mut dependency_contracts = Vec::new();
     for node in nodes.iter().take(nodes.len() - 1) {
+        let defaults = crate::ExecutionOptions::default();
         let effective = node.needs.resolve(
-            &node
-                .needs
-                .dependency_narrowing(narrowing, &crate::ExecutionOptions::default().host_libc)?,
-            &crate::ExecutionOptions::default(),
+            &node.needs.dependency_narrowing(
+                narrowing,
+                &defaults.host_libc,
+                defaults.host_os_id.as_deref(),
+            )?,
+            &defaults,
         )?;
         let receipt = contract::inspect(&ginux, &effective)?;
         dependency_contracts.push(serde_json::json!({"declaration":node,"contract":receipt,

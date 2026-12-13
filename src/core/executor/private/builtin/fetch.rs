@@ -50,12 +50,12 @@ pub(crate) struct Fetched {
 }
 
 /// The download step (section 2.4, section 2.6 step 1).
-pub(crate) fn download(declared: &Declared, host_libc: &str) -> Result<Fetched> {
+pub(crate) fn download(declared: &Declared, host_libc: &str, host_os_id: Option<&str>) -> Result<Fetched> {
     let name = &declared.package.name;
     let section = match (&declared.packages, &declared.pins) {
         (None, _) => None,
         (Some(_), None) => bail!("{name} declares PACKAGES but its pins file was not read"),
-        (Some(_), Some(pins)) => match pins.section(host_libc) {
+        (Some(_), Some(pins)) => match pins.section_for(host_libc, host_os_id) {
             Some(section) if !section.packages.is_empty() => Some(section),
             _ => {
                 let has: Vec<&str> = pins

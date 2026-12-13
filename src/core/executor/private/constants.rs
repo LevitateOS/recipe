@@ -31,7 +31,7 @@ pub(crate) fn of(declaration: &crate::needs::Declaration, load: &Load<'_>) -> Re
         .declared
         .pins
         .as_ref()
-        .and_then(|pins| pins.section(&options.host_libc))
+        .and_then(|pins| pins.section_for(&options.host_libc, options.host_os_id.as_deref()))
         .map(|section| section.format.as_str());
     // `enable_service` chooses systemd or OpenRC by it.
     crate::helpers::tree::set_package_format(format);
@@ -106,10 +106,15 @@ pub(crate) fn of(declaration: &crate::needs::Declaration, load: &Load<'_>) -> Re
         deps.insert(name.into(), value);
     }
 
+    let host_os_id = options
+        .host_os_id
+        .as_deref()
+        .map_or(Dynamic::UNIT, |id| id.into());
     Ok(Map::from([
         ("PREFIX".into(), prefix),
         ("JOBS".into(), i64::from(options.jobs).into()),
         ("HOST_LIBC".into(), options.host_libc.as_str().into()),
+        ("HOST_OS_ID".into(), host_os_id),
         ("PACKAGE_FORMAT".into(), package_format),
         ("INPUTS".into(), inputs.into()),
         ("DEFINES".into(), defines.into()),

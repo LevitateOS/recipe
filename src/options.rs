@@ -68,6 +68,11 @@ pub struct ExecutionOptions {
     /// by the coordinator: the worker runs in an image with a C library of its own.
     #[serde(default = "unknown_libc")]
     pub host_libc: String,
+    /// The os-release `ID` of the system the package will be installed on
+    /// (`crate::clibrary`), shown to the recipe as `HOST_OS_ID` and used to
+    /// pick OS-specific pins sections (`[OS_ID LIBC FORMAT]`).
+    #[serde(default)]
+    pub host_os_id: Option<String>,
     /// Where each recipe of the graph runs (`crate::execution`): `auto` runs
     /// a recipe that starts no program on the host, `ginux` keeps every
     /// recipe in Ginux, `host` requires the host. Coordinator only: never
@@ -80,6 +85,7 @@ fn unknown_libc() -> String {
 }
 impl Default for ExecutionOptions {
     fn default() -> Self {
+        let host = crate::clibrary::detect();
         Self {
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
@@ -98,7 +104,8 @@ impl Default for ExecutionOptions {
             mirrors: crate::mirrors::from_env(),
             exact_identity: false,
             package_prefix: None,
-            host_libc: crate::clibrary::detect().libc.into(),
+            host_libc: host.libc.into(),
+            host_os_id: host.os_id,
             execution: crate::ExecutionMode::Auto,
         }
     }

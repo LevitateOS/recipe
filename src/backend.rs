@@ -106,6 +106,7 @@ impl Runner<'_> {
             &invocation.options.defines,
             invocation.options.execution.package_prefix.as_deref(),
             &invocation.options.execution.host_libc,
+            invocation.options.execution.host_os_id.as_deref(),
         )?;
         let mut executions = Vec::with_capacity(graph.len());
         let mut placements = Vec::with_capacity(graph.len());
@@ -133,6 +134,7 @@ impl Runner<'_> {
                 execution.narrowing = node.needs.dependency_narrowing(
                     &invocation.options.execution.narrowing,
                     &invocation.options.execution.host_libc,
+                    invocation.options.execution.host_os_id.as_deref(),
                 )?;
             }
             let effective = node.needs.resolve(&execution.narrowing, &execution)?;
