@@ -604,12 +604,14 @@ const RERUN = true;
 
 The recipe is run every time it is asked for; a result is never reused and
 it is never "built". Only `root-effects` needs it: it rebuilds a root's
-caches after every system change. Its input `root` is that root
-(`--effects-root ROOT`): the root's top-level folders (but `var`, `boot`,
-`home`, `root`, `tmp`, `run`, `proc`, `sys`, `dev`, `mnt`, `media`, `srv`,
-`lost+found`) are copied under `/inputs/root` like any input (the public Ginux
+caches after every system change that went beyond Recipe's profile. Its input
+`root` is that root (`--effects-root ROOT`): the root's top-level folders (but
+`var`, `boot`, `home`, `root`, `tmp`, `run`, `proc`, `sys`, `dev`, `mnt`,
+`media`, `srv`, `lost+found`, and without `usr/lib/recipe`, `usr/share/recipe`,
+`usr/lib/firmware`, `lib/firmware`, `usr/lib/modules`, `usr/lib/locale`,
+`usr/share/locale`, `usr/lib64/firefox`) are copied under `/inputs/root` like any input (the public Ginux
 lifecycle has no read-only bind), its top-level links are kept and its
-top-level files left out; such a run keeps its state like any other run
+top-level files copied too; such a run keeps its state like any other run
 (README, "Root effects").
 
 ### 2.11 `deps`, `build_deps`
@@ -1428,7 +1430,7 @@ form, whatever the number of names, and beside them what it did to the root:
 | `package`, `state` | the first program of the run and its state in the root afterwards |
 | `packages` | every package written, dependencies included |
 | `present` | what the root already held |
-| `effects` | the root's effects recipe and library cache: `status` (`done`, `none`, `skipped`, `unchanged`, `failed`), `library_cache` |
+| `effects` | the root's effects recipe and library cache: `status` (`done`, `none`, `skipped`, `unchanged` when nothing beyond Recipe's profile was written, `failed`), `library_cache` |
 | `kept_config`, `new_config_beside`, `accounts_created`, `var_seeded`, `freed_bytes` | what it left alone, made and freed |
 | `root`, `receipt` | one root: where it was written |
 | `other_root`, `other_mount`, `running_root`, `active_now`, `in_other_root` | A/B: the same |
@@ -1489,7 +1491,8 @@ With `--machine-events`, one JSON object per line with an `event` field:
 - `stoppable`: `value`, and with `false` also `part` (what is being done, as a
   sentence) and `seconds` (about how long it takes at most): from here a stop
   waits, until the event with `true`. Only a `--system` `install`, `update` or
-  `remove` emits it, around each write into the root and around its effects:
+  `remove` emits it, around each write into the root and around its effects
+  (there `seconds` follows from the size of the root's files that are copied):
   `{"event":"stoppable","value":false,"part":"Writing bat into the other root","seconds":10}`.
 - `done`: `recipe`; the last event of a run that succeeded. Of a run asked for
   several, each recipe has one, and the last has `recipe` null.

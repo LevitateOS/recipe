@@ -110,8 +110,8 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   `history` never write: they take a waiting part as there.
 - The receipt is true on every road out of a change, failed or stopped; every
   system change a root holds is in the history (`system-history.jsonl`), once,
-  and its effects ran or are owed (`usr/lib/recipe/effects-due`), also when the
-  command was killed; and
+  and its effects, where it has any, ran or are owed
+  (`usr/lib/recipe/effects-due`), also when the command was killed; and
   `installed`, `updates` and `history` read the system's records for anyone who
   asks, never a person's store.
 - A set-user-ID or set-group-ID bit an administrator takes away is not given back:

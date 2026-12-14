@@ -189,7 +189,7 @@ fn space(root: &Path) -> Result<(u64, u64)> {
     Ok((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
 }
 
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} bytes");
@@ -1036,7 +1036,7 @@ pub(super) fn apply(
 /// has looked for lost bits and given them back before.
 pub fn written(root: &Path, effects_due: bool) -> Result<()> {
     if effects_due {
-        mark(root, EFFECTS_DUE)?;
+        mark_effects_due(root)?;
     }
     if !modes_checked(root) {
         mark(root, MODES_CHECKED)?;
@@ -1064,6 +1064,11 @@ pub fn modes_checked(root: &Path) -> bool {
 pub fn mark_modes_checked(root: &Path) -> Result<()> {
     sync_root(root)?;
     mark(root, MODES_CHECKED)
+}
+
+/// The caches of the root at `root` are to be rebuilt, until [`effects_ran`].
+pub fn mark_effects_due(root: &Path) -> Result<()> {
+    mark(root, EFFECTS_DUE)
 }
 
 /// Whether the caches of the root at `root` lack a change that is in it.
@@ -1493,6 +1498,8 @@ pub struct Record {
     pub value: serde_json::Value,
     /// When the change began: it may have been recorded since.
     pub started_at: u64,
+    /// [`Plan::beyond_profile`] of the change.
+    pub beyond_profile: bool,
 }
 
 /// What [`recover`] did.
@@ -1633,6 +1640,7 @@ pub fn recover(root: &Path, state_root: &Path, abandon: bool) -> Result<Recovere
     let record = Record {
         value: journal.record.clone(),
         started_at: journal.started_at,
+        beyond_profile: plan.beyond_profile(),
     };
     let now = sha256_file(&confined(root, RECEIPT, false)?)?;
     if !journal.receipt_after_sha256.is_empty()
@@ -1658,6 +1666,10 @@ pub fn recover(root: &Path, state_root: &Path, abandon: bool) -> Result<Recovere
         }
         remove_temps(&layout)?;
         sync_filesystems(root, &layout)?;
+        // What it had put in place stays.
+        if journal.phase == "committing" && plan.beyond_profile() {
+            mark_effects_due(root)?;
+        }
         remove_journal(&journal_path)?;
         return Ok(Recovered::Abandoned { operation });
     }

@@ -33,13 +33,24 @@ const MAX_INPUT_ENTRIES: u64 = 100_000;
 /// root's effects recipe read-only (README, "Root effects").
 pub(crate) const SYSTEM_ROOT_INPUT: &str = "root";
 
-/// Top-level folders of a [`SYSTEM_ROOT_INPUT`] that are not staged: run-time
-/// data, mount points, home folders and the boot partition. The effects
-/// recipe reads only `etc/`, `usr/` and the root's loader and libraries;
-/// these may be large (a whole desktop's `var/`), change while they are read
-/// (`var/log`, mounted `proc`, `sys`, `dev`), or hold this very run's scratch
-/// pool (`var/tmp` of an installer's target).
-const SYSTEM_ROOT_LEFT_OUT: [&str; 13] = [
+/// Folders of a [`SYSTEM_ROOT_INPUT`] that are not staged.
+///
+/// The top-level ones are run-time data, mount points, home folders and the
+/// boot partition. The effects recipe reads only `etc/`, `usr/` and the root's
+/// loader and libraries; these may be large (a whole desktop's `var/`), change
+/// while they are read (`var/log`, mounted `proc`, `sys`, `dev`), or hold this
+/// very run's scratch pool (`var/tmp` of an installer's target).
+///
+/// The deeper ones hold nothing a cache is made from, and are half of a
+/// desktop. A run's programs see them only below `/inputs/root`, where none
+/// looks: locales and modules are looked up under the run's own `/usr`.
+/// `usr/lib/recipe` (Recipe's profile, its receipt) is out so that a change of
+/// the profile alone cannot change a cache ([`crate::system::Plan::beyond_profile`]).
+/// Before a folder is added: no link in `usr/share/icons`, `fonts`, `mime`,
+/// `applications` or the library folders may lead into it, or the icon cache
+/// loses a name. Alpine's firefox has such icons, so `usr/lib/firefox` is
+/// staged; Fedora's has none.
+const SYSTEM_ROOT_LEFT_OUT: [&str; 21] = [
     "var",
     "boot",
     "home",
@@ -53,6 +64,14 @@ const SYSTEM_ROOT_LEFT_OUT: [&str; 13] = [
     "media",
     "srv",
     "lost+found",
+    "lib/firmware",
+    "usr/lib/firmware",
+    "usr/lib/locale",
+    "usr/lib/modules",
+    "usr/lib/recipe",
+    "usr/lib64/firefox",
+    "usr/share/locale",
+    "usr/share/recipe",
 ];
 
 /// Extra directory inputs that are whole filesystem trees: absolute links in
@@ -65,27 +84,44 @@ fn filesystem_tree(name: &str) -> bool {
         || name == crate::domain::DEPENDENCY_TOOLS
 }
 
-/// Whether `entry` of a [`SYSTEM_ROOT_INPUT`] is left out, the one rule for
-/// what of a system root is staged. A top-level folder of
-/// [`SYSTEM_ROOT_LEFT_OUT`] is, but only a real folder: a top-level link
+/// Whether `entry` of the [`SYSTEM_ROOT_INPUT`] at `root` is left out, the one
+/// rule for what of a system root is staged. A folder of
+/// [`SYSTEM_ROOT_LEFT_OUT`] is, but only a real folder: a link in its place
 /// (`lib -> usr/lib`) is kept, as the effects recipe finds the loader through
 /// it. So is what the secret-bearing guard refuses (`etc/pki/tls/cert.pem`, a
 /// link to the CA bundle; a host's private keys): a whole root is never
 /// refused for its key material, and the effects recipe reads none of it.
-fn left_out_of_system_root(entry: &walkdir::DirEntry) -> bool {
+fn left_out_of_system_root(root: &Path, entry: &walkdir::DirEntry) -> bool {
     if entry.depth() == 0 {
         return false;
     }
-    if entry.depth() == 1
-        && entry.file_type().is_dir()
-        && entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| SYSTEM_ROOT_LEFT_OUT.contains(&name))
+    if entry.file_type().is_dir()
+        && entry.path().strip_prefix(root).is_ok_and(|relative| {
+            SYSTEM_ROOT_LEFT_OUT
+                .iter()
+                .any(|folder| relative == Path::new(folder))
+        })
     {
         return true;
     }
     reject_secret_bearing_host(entry.path(), SYSTEM_ROOT_INPUT).is_err()
+}
+
+/// The bytes and the files a run given the system root `root` copies
+/// ([`SYSTEM_ROOT_INPUT`]).
+pub fn system_root_size(root: &Path) -> Result<(u64, u64)> {
+    let (mut bytes, mut files) = (0, 0);
+    for entry in walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| !left_out_of_system_root(root, entry))
+    {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            bytes += entry.metadata()?.len();
+            files += 1;
+        }
+    }
+    Ok((bytes, files))
 }
 
 /// Kind and link bytes participate in the retained input identity.
@@ -138,12 +174,14 @@ pub struct Discovered {
 /// Discover and hash the full input set without copying anything yet.
 /// `declared_objects` is the recipe's `NEEDS.storage_max_objects`: with a
 /// filesystem-tree input, the entry cap is that or [`MAX_INPUT_ENTRIES`],
-/// whichever is larger; otherwise [`MAX_INPUT_ENTRIES`].
+/// whichever is larger; otherwise [`MAX_INPUT_ENTRIES`]. Without `contents`
+/// the extra inputs are checked but not read: their digests are zero.
 pub fn discover_inputs(
     recipe: &Path,
     search_path: Option<&Path>,
     extra_inputs: &[ExtraInput],
     declared_objects: u64,
+    contents: bool,
 ) -> Result<Discovered> {
     let max_entries = if extra_inputs
         .iter()
@@ -175,6 +213,7 @@ pub fn discover_inputs(
         .insert((recipe_canonical.clone(), MAIN_NAME.to_owned()));
     collector.collect_executable(&recipe_canonical, MAIN_NAME, &recipe_source, 0)?;
 
+    collector.contents = contents;
     for extra in extra_inputs {
         crate::domain::validate_input_name(&extra.name)?;
         let meta = std::fs::symlink_metadata(&extra.path)?;
@@ -188,7 +227,7 @@ pub fn discover_inputs(
                 .into_iter()
                 .filter_entry(|entry| {
                     if system_root {
-                        return !left_out_of_system_root(entry);
+                        return !left_out_of_system_root(&extra.path, entry);
                     }
                     filesystem_tree
                         || entry.depth() != 1
@@ -337,6 +376,8 @@ struct Collector<'a> {
     total: u64,
     host_dirs: Vec<PathBuf>,
     max_entries: u64,
+    /// Files are read and hashed ([`discover_inputs`]).
+    contents: bool,
 }
 
 impl<'a> Collector<'a> {
@@ -349,6 +390,7 @@ impl<'a> Collector<'a> {
             total: 0,
             host_dirs: Vec::new(),
             max_entries,
+            contents: true,
         }
     }
 
@@ -387,7 +429,7 @@ impl<'a> Collector<'a> {
             );
         }
         let staged = if kind == InputKind::File {
-            validate_and_hash(name, host)?
+            validate_and_hash(name, host, self.contents)?
         } else {
             reject_secret_bearing_host(host, name)?;
             use std::os::unix::fs::PermissionsExt;
@@ -617,8 +659,9 @@ fn public_certificate_file(host: &Path) -> bool {
     has_public && !text.contains("PRIVATE KEY-----")
 }
 
-/// Validate one host file and hash it by streaming (never fully buffered).
-fn validate_and_hash(name: &str, host: &Path) -> Result<StagedInput> {
+/// Validate one host file and, with `contents`, hash it by streaming (never
+/// fully buffered); without, only make sure it can be opened.
+fn validate_and_hash(name: &str, host: &Path, contents: bool) -> Result<StagedInput> {
     let meta = std::fs::symlink_metadata(host).with_context(|| {
         format!(
             "input preparation failure: cannot stat input {name:?} at {}",
@@ -651,7 +694,14 @@ fn validate_and_hash(name: &str, host: &Path) -> Result<StagedInput> {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o777
     };
-    let sha256 = hash_file(host, size)?;
+    let sha256 = if contents {
+        hash_file(host, size)?
+    } else {
+        crate::fsx::open_regular(host).with_context(|| {
+            format!("input preparation failure: cannot open {}", host.display())
+        })?;
+        [0; 32]
+    };
     Ok(StagedInput {
         kind: InputKind::File,
         name: name.to_string(),

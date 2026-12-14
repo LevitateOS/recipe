@@ -38,6 +38,7 @@ pub(crate) use config::InstanceConfig;
 
 /// Name of the rendered instance config inside the staging directory.
 const CONFIG_FILE: &str = "config.toml";
+pub use discover::system_root_size;
 pub(crate) use discover::{ExtraInput, InputKind, SYSTEM_ROOT_INPUT, StagedInput, discover_inputs};
 pub(crate) use env::{allowlisted_env, invocation_id};
 
@@ -121,6 +122,7 @@ pub fn prepare_invocation(
         search_path,
         &staged_inputs,
         declaration.needs.storage_max_objects,
+        true,
     )?;
 
     for node in &graph {
@@ -334,11 +336,14 @@ pub(crate) fn bind_inputs(
                 require_inputs,
             )
             .with_context(|| format!("inputs for {}", node.recipe.display()))?;
+        // Only the recipes' digests are compared here; the inputs' bytes are
+        // read when the run that gets them is prepared.
         let discovered = discover_inputs(
             &node.recipe,
             search,
             &bindings[&node.recipe],
             node.needs.storage_max_objects,
+            false,
         )
         .with_context(|| format!("input/source closure for {}", node.recipe.display()))?;
         for (source, digest) in &node.source_digests {

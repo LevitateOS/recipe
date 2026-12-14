@@ -424,7 +424,7 @@ pub(super) fn settle(cli: &Cli, roots: &Roots, skip: Option<&str>) -> Result<Set
     if rewrote
         && !goes_on
         && let Err(error) = system::read_receipt(&roots.other)
-            .and_then(|held| effects(cli, &roots.other, &held).result())
+            .and_then(|held| effects(cli, &roots.other, site.place.as_str(), &held).result())
     {
         eprintln!("recipe: warning: {error:#}");
     }
@@ -1291,7 +1291,7 @@ fn write_produced(
     let receipt = std::mem::take(&mut plan.receipt);
     // It is in the root: say so in every record before anything else.
     let remembered = record(cli, site, records, None, &receipt);
-    system::written(root, !cli.no_effects)?;
+    system::written(root, plan.beyond_profile())?;
     // Commands of the system profile that come before the root's own on
     // PATH are told once (root-safety design, section 7).
     for found in levitate_recipe::packages::hidden_in_system_profile(
@@ -1388,7 +1388,7 @@ fn remove_from(
     system::apply(root, None, &[], &plan, serde_json::to_value(&records)?)?;
     let receipt = std::mem::take(&mut plan.receipt);
     let remembered = record(cli, site, records, None, &receipt);
-    system::written(root, !cli.no_effects)?;
+    system::written(root, plan.beyond_profile())?;
     tell(&plan, &[]);
     if had_session && !has_session(root) {
         eprintln!(
@@ -2158,11 +2158,11 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
     let _marks = super::recab_lock::WriteMarks::new();
     // A change first undoes or finishes an interrupted one in the other
     // root; a report only tells of it and writes nothing there.
-    let journal = if reporting {
-        pending_report(cli, &roots.other, _report_lock.is_some())
+    let (journal, finished) = if reporting {
+        let journal = pending_report(cli, &roots.other, _report_lock.is_some());
+        (journal, false)
     } else {
-        recover_first(cli, &Site::other(&roots))?;
-        false
+        (false, recover_first(cli, &Site::other(&roots))?)
     };
     let Settled { failed, rewrote } = if busy {
         eprintln!(
@@ -2195,6 +2195,7 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
                     "{package} was in the other root and is gone, and writing it again failed: {why}\nThe system change you asked for was not made."
                 );
             }
+            let rewrote = rewrote || finished;
             if !forget_waiting(cli, &roots, rewrote)? {
                 change(cli, &Site::other(&roots), Some(&roots), rewrote)?
             }
@@ -2434,7 +2435,8 @@ fn holds(held: &Receipt, recipe: &Path) -> bool {
 /// roots of an A/B system. Every recipe is a change of its own: an update goes
 /// on after a failure, an install ends at it. A stop takes effect before
 /// anything of the running recipe is written, else before the next recipe.
-/// `rewrote`: the root was written before this already ([`settle`]).
+/// `rewrote`: the root was written before this already ([`settle`],
+/// [`recover_first`]).
 fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> Result<()> {
     let (action, names) = asked(&cli.command).context("not a change")?;
     let mut held = system::read_receipt(site.root)?;
@@ -2610,9 +2612,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
         // An earlier change's effects failed or were cut off.
         || system::effects_due(site.root);
     let mut effects = if changed {
-        let _unstoppable =
-            unstoppable(cli, &format!("Rebuilding the caches of {}", site.place), 60);
-        effects(cli, site.root, &held)
+        effects(cli, site.root, &site.place, &held)
     } else {
         Effects::unchanged()
     };
@@ -2742,7 +2742,7 @@ fn forget_waiting(cli: &Cli, roots: &Roots, rewrote: bool) -> Result<bool> {
         "running_root": roots.booted_name, "active_now": false, "in_other_root": false});
     outcomes.fill(&mut value);
     let effects = if rewrote {
-        effects(cli, &roots.other, &other)
+        effects(cli, &roots.other, "the other root", &other)
     } else {
         Effects::unchanged()
     };
@@ -2956,8 +2956,8 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
     };
     // An interrupted change is undone or finished first (the change lock is
     // held).
-    recover_first(cli, &site)?;
-    change(cli, &site, None, false)
+    let finished = recover_first(cli, &site)?;
+    change(cli, &site, None, finished)
 }
 
 /// Where a root keeps the recipe that rebuilds its whole-root caches.
@@ -2989,7 +2989,7 @@ pub(super) struct Effects {
 
 /// What running the root's effects recipe did.
 enum Run {
-    /// Nothing changed, so nothing ran.
+    /// Nothing the caches are made from changed, so nothing ran.
     Unchanged,
     /// `--no-effects`.
     Skipped,
@@ -3098,22 +3098,26 @@ impl Cache {
     }
 }
 
-/// After a system change to `root`: run the root's effects recipe (unless
-/// `--no-effects`), then rebuild the root's glibc library cache. The cache is
-/// rebuilt with or without `--no-effects`: that option defers the effects
-/// recipe to a caller's last change, and the cache is not part of that
-/// recipe; it takes a moment, and every change leaves the root's libraries
-/// findable. When the other root may not be written now, nothing runs and it
-/// all stays due.
+/// After a system change to `root` (`place`, for a person): run the root's
+/// effects recipe if it is due ([`system::effects_due`]; a change of Recipe's
+/// profile alone makes it not so) and not put off (`--no-effects`), then
+/// rebuild the root's glibc library cache. The cache is rebuilt every time:
+/// it is not part of that recipe; it takes a moment, and every change leaves
+/// the root's libraries findable. When the other root may not be written now,
+/// nothing runs and it all stays due.
 /// `held` is the root's receipt as the change left it.
-pub(super) fn effects(cli: &Cli, root: &Path, held: &Receipt) -> Effects {
+pub(super) fn effects(cli: &Cli, root: &Path, place: &str, held: &Receipt) -> Effects {
     if let Err(error) = super::recab_lock::before_write().and_then(|()| repair_modes(root, held)) {
         return Effects {
             refused: Some(error),
             ..Effects::unchanged()
         };
     }
-    let (recipe, receipt) = effects_recipe(cli, root, held);
+    let (recipe, receipt) = if system::effects_due(root) {
+        effects_recipe(cli, root, place, held)
+    } else {
+        (Run::Unchanged, None)
+    };
     let effects = Effects {
         recipe,
         cache: Cache::of(root),
@@ -3130,7 +3134,7 @@ pub(super) fn effects(cli: &Cli, root: &Path, held: &Receipt) -> Effects {
 /// one, with the root as its read-only input `root`, and write its `system`
 /// output into the root as the reserved package `system-effects`, replacing
 /// that package's previous files.
-fn effects_recipe(cli: &Cli, root: &Path, held: &Receipt) -> (Run, Option<Receipt>) {
+fn effects_recipe(cli: &Cli, root: &Path, place: &str, held: &Receipt) -> (Run, Option<Receipt>) {
     if cli.no_effects {
         return (Run::Skipped, None);
     }
@@ -3138,9 +3142,19 @@ fn effects_recipe(cli: &Cli, root: &Path, held: &Receipt) -> (Run, Option<Receip
     if !std::fs::symlink_metadata(&recipe).is_ok_and(|m| m.is_file()) {
         return (Run::None, None);
     }
-    eprintln!("Rebuilding the root's caches with /{EFFECTS_RECIPE}...");
     let mut wrote = None;
     let mut run = || -> Result<usize> {
+        let (bytes, files) = bin_support::system_root_size(root)?;
+        eprintln!(
+            "Rebuilding the root's caches with /{EFFECTS_RECIPE}: copying {} in {files} files of the root into its run first, which takes minutes on a slow disk...",
+            system::size(bytes)
+        );
+        // The copy is written three times (staged, archived, unpacked into
+        // the run): 15 MiB/s, a slow disk, gives 5 MiB/s of the root.
+        let _unstoppable = stops(cli).then(|| {
+            let part = format!("Rebuilding the caches of {place}");
+            unstoppable(cli, &part, 60 + bytes / (5 * 1024 * 1024))
+        });
         let mut args = producer_args(cli)?;
         // Staged into the run as a copy (README, "Root effects").
         args.push("--effects-root".into());
@@ -3360,8 +3374,8 @@ fn operation_of(cli: &Cli) -> String {
 
 /// Before a change writes the root of `site` (the change lock is held): undo
 /// or finish a change that was interrupted there, and say what was done. A
-/// change that is now written in full is recorded, and its effects are due
-/// with those of the change that follows. True when there was such a one.
+/// change that is now written in full is recorded, and its effects run with
+/// those of the change that follows. True when there was such a one.
 pub(super) fn recover_first(cli: &Cli, site: &Site<'_>) -> Result<bool> {
     if system::pending_change(site.root).is_none() {
         return Ok(false);
@@ -3419,7 +3433,7 @@ fn recover(cli: &Cli, site: &Site<'_>, abandon: bool) -> Result<system::Recovere
         let after = system::read_receipt(site.root)?;
         repair_modes(site.root, &after)?;
         let recorded = record(cli, site, records, Some(recovered.started_at), &after);
-        system::written(site.root, true)?;
+        system::written(site.root, recovered.beyond_profile)?;
         recorded?;
     }
     Ok(done)
@@ -3494,8 +3508,8 @@ fn recover_command(cli: &Cli, abandon: bool) -> Result<()> {
         super::recab_lock::before_write()?;
     }
     let done = recover(cli, &site, abandon)?;
-    let effects = if system::effects_due(&root) {
-        effects(cli, &root, &system::read_receipt(&root)?)
+    let effects = if done.record().is_some() || system::effects_due(&root) {
+        effects(cli, &root, &site.place, &system::read_receipt(&root)?)
     } else {
         Effects::unchanged()
     };

@@ -206,25 +206,35 @@ failure: state folders under `/var` are made before anything is written, a write
 that was cut off is undone or finished before the next recipe, and the next
 recipe writes on the receipt as it is then.
 
-**Root effects.** After a successful system change to a root, if the root ships
-`/usr/lib/recipe/effects.rhai`, Recipe runs it once against that root and writes its
+**Root effects.** After a successful system change that wrote or removed anything
+outside Recipe's profile (`usr/lib/recipe/profile`, where `package` outputs go), if the
+root ships `/usr/lib/recipe/effects.rhai`, Recipe runs it once against that root and
+writes its
 `system` output into the root as the reserved package `system-effects`, replacing that
 package's previous files (they are caches other programs regenerate in place, so the
 administrator-edit check does not apply to them). That recipe rebuilds whole-root caches (GSettings schemas,
 GIO modules, pixbuf loaders, MIME and icon caches, fonts, desktop database, ...),
-which package scripts would have rebuilt; the OS provides it. Its contract:
+which package scripts would have rebuilt; the OS provides it. A change of the
+profile alone does not run it: no such cache is made from the profile, which is not
+in the recipe's input either. Its contract:
 
 - it receives the root, read-only, as its input `root`
   (`NEEDS.inputs: #{ root: "directory" }`, as `INPUTS.root`; the system scope
   passes it with `--effects-root ROOT`), without the root's top-level folders
   `var`, `boot`, `home`, `root`, `tmp`, `run`, `proc`, `sys`, `dev`, `mnt`,
-  `media`, `srv` and `lost+found`, and runs where its helpers put it (in Ginux
-  when it runs the root's own programs). Every other top-level folder (`usr`,
-  `etc`, and `lib`, `bin`, `sbin` where they are folders) is copied into the
-  run as for any input (the public Ginux lifecycle has no read-only bind, so a
-  whole root costs its size in disk and time on every run, with every file
-  hashed, without files the secret-bearing guard refuses, such as key material
-  and `etc/pki/tls/cert.pem`, and with the top-level files); top-level links
+  `media`, `srv` and `lost+found`, and without these large folders that no
+  cache is made from: `usr/lib/recipe`, `usr/share/recipe`, `usr/lib/firmware`,
+  `lib/firmware`, `usr/lib/modules`, `usr/lib/locale`, `usr/share/locale` and
+  `usr/lib64/firefox` (`SYSTEM_ROOT_LEFT_OUT` in `src/inputs/discover.rs`; an
+  effects recipe that needs one of them needs it taken off that list first).
+  It runs where its helpers put it (in Ginux when it runs the root's own
+  programs). Everything else (the rest of `usr`, `etc`, and of `lib`, `bin`,
+  `sbin` where they are folders) is copied into the run as for any input (the
+  public Ginux lifecycle has no read-only bind, so each run costs the size of
+  those files in time, and several times that size in disk under Recipe's
+  state folder while it runs; Recipe prints the size before it starts copying),
+  with every file hashed, without files the secret-bearing guard refuses, such
+  as key material and `etc/pki/tls/cert.pem`, and with the top-level files; top-level links
   (`lib -> usr/lib`) are kept as links. A file system mounted below one of
   those folders is not in it. The recipe cannot change the root: it only ever
   sees the copy, and runs as Ginux's unprivileged host user (uid 65534 on the
@@ -241,18 +251,21 @@ which package scripts would have rebuilt; the OS provides it. Its contract:
 - its `system` output may be empty (a root with nothing to rebuild): that is a success;
 - a failed effects run is reported (JSON `effects: {"status": "failed", "error"}`,
   exit status nonzero, "the system change is written, but rebuilding the root's
-  caches ... failed") and does not undo the change. From the moment a change is
-  written until its effects and library cache have run, the root holds
-  `usr/lib/recipe/effects-due`; the next system change, also one that has nothing
-  to write itself (the same command again), and `recover` run them then. When recab
+  caches ... failed") and does not undo the change. From the moment a change that
+  went beyond the profile is written until its effects and library cache have run,
+  the root holds `usr/lib/recipe/effects-due`; the next system change, also one of the
+  profile alone and one that has nothing to write itself (the same command again),
+  and `recover` run them then. When recab
   refuses the write into the other root then, nothing runs, it all stays due, and the
   exit status is 21 as for a refused change. A stop or a Ctrl-C does not cut them off;
-- `--no-effects` skips it, for a caller that runs it itself once at the end (an image
+- `--no-effects` puts it off, for a caller that runs it once at the end (an image
   builder installing many groups: install them with `--no-effects`, then run one
-  last change without it). JSON `effects.status` is `done`, `none` (no effects
-  recipe), `skipped`, `unchanged` (nothing was written) or `failed`.
+  last change without it): the effects stay due. JSON `effects.status` is `done`,
+  `none` (no effects recipe), `skipped` (`--no-effects`), `unchanged` (nothing the
+  caches are made from was written) or `failed`.
 
-**Library cache.** After the effects, Recipe rebuilds the root's glibc library cache
+**Library cache.** After every system change (and its effects, if they ran), Recipe
+rebuilds the root's glibc library cache
 `/etc/ld.so.cache` itself, with or without `--no-effects`, because the cache must be
 written inside the root: it runs the root's own `ldconfig` (`usr/sbin` or `usr/bin`,
 found inside the root) as `ldconfig -X -i -r ROOT`, which writes the cache and
@@ -295,8 +308,8 @@ power cut or crash leaves the journal:
   to `recipe --system recover --abandon`.
 
 A change that recovery leaves written in full (finished, or found already done)
-then gets what every change gets: the root's effects recipe and its library
-cache, also in the install-medium rescue (`recipe --system --root /mnt recover`).
+then gets what every change gets: the root's effects recipe (if it went beyond
+the profile) and its library cache, also in the install-medium rescue (`recipe --system --root /mnt recover`).
 
 Recovery runs only under the change lock: at the start of every change, and with
 `recipe --system [--root DIR] recover [--abandon]`. Only root can open the lock

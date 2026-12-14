@@ -69,7 +69,7 @@ pub(crate) struct Cli {
     )]
     pub(crate) root: Option<PathBuf>,
 
-    /// With --system: do not run the root's effects recipe (usr/lib/recipe/effects.rhai) after the change; for a caller that runs it itself once at the end.
+    /// With --system: do not run the root's effects recipe (usr/lib/recipe/effects.rhai) after the change; it stays due, for a caller whose last change runs it once.
     #[arg(long, requires = "system", help_heading = "Installed software")]
     pub(crate) no_effects: bool,
 
@@ -161,7 +161,7 @@ pub(crate) struct Cli {
     #[arg(help_heading = "Recipe inputs")]
     pub(crate) inputs: Vec<String>,
 
-    /// Give the recipe the system root PATH as its read-only input `root`, copied into the run like --input root=PATH (top-level links kept, run-time folders and top-level files left out; the run keeps its state unless --no-persist-state is given). `--system` passes it to the root's effects recipe.
+    /// Give the recipe the system root PATH as its read-only input `root`, copied into the run like --input root=PATH (top-level links kept; run-time folders and the large folders no cache is made from, such as firmware and locales, left out; the run keeps its state unless --no-persist-state is given). `--system` passes it to the root's effects recipe.
     #[arg(long, global = true, value_name = "PATH", conflicts_with = "system")]
     #[arg(help_heading = "Recipe inputs")]
     pub(crate) effects_root: Option<PathBuf>,

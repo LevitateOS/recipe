@@ -104,6 +104,7 @@ pub mod bin_support {
     pub use crate::core::output::{info, warning};
     pub use crate::domain::WORKER_ENTRY_ARG;
     pub use crate::helpers::internal::hash::{FileHashes, compute_all_hashes};
+    pub use crate::inputs::system_root_size;
     pub use crate::invocation_log::retained as retained_invocation;
     pub use crate::worker::records::{MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTIC_RECORDS};
     pub use crate::worker::run_worker;

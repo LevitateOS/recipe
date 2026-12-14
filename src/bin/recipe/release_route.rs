@@ -336,7 +336,7 @@ fn apply_base(
         })?;
         // It is in the root: recorded before anything that can fail.
         record(cli, &site, records, None, &based.plan.receipt)?;
-        system::written(&target.root, !cli.no_effects)?;
+        system::written(&target.root, true)?;
         let created: Vec<(String, system::Account)> = payload
             .package
             .accounts
@@ -632,7 +632,10 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     step(&mut record, "effects")?;
     step_event(cli, 4, "Rebuilding the root's caches");
     super::recab_lock::before_write()?;
-    let effects = effects(cli, &root, &receipt);
+    // Whatever was written: an update by an older Recipe may have left the
+    // root without the mark.
+    system::mark_effects_due(&root)?;
+    let effects = effects(cli, &root, &target.place, &receipt);
     let merged = super::system_route::Written::merge(written);
     let updated: Vec<String> = merged.expects.keys().cloned().collect();
     let done = failed.is_empty() && !effects.failed();

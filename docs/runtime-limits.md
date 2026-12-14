@@ -71,8 +71,10 @@ running on Ginux's public workflow, and they are real:
   name the address. There is no UDP, listener or proxy.
 - **Live system roots are copied, not bound.** `--system` and a root's effects
   recipe get their roots as copies of the folders they need (no read-only
-  bind). That costs the size of the root in disk and time per run, and loses no
-  safety.
+  bind). That costs the size of those folders in time per run, and several
+  times that size in disk while it runs, and loses no safety. A root's effects
+  recipe gets its root without the large folders no cache is made from, and does
+  not run for a change of Recipe's profile alone (README, "Root effects").
 - **The offline cache reaches a run only by declared pin.** Recipe injects the
   cache payloads of the `download` pins the recipe declares; a download whose
   digest the recipe computes at run time does not find the cache (relevant to

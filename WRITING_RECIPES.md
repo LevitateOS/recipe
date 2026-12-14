@@ -606,23 +606,25 @@ carries the modules its recipes import.
 
 An OS ships `/usr/lib/recipe/effects.rhai` in its base to rebuild whole-root
 caches after Recipe changes system software in that root (package scripts never
-run). After every successful system change Recipe runs it once against the root
-it changed:
+run). After every successful system change that went beyond Recipe's profile
+(`usr/lib/recipe/profile`) Recipe runs it once against the root it changed:
 
 ```rhai
 const RECIPE_API = 1;
 const NEEDS = #{ inputs: #{ root: "directory" }, outputs: #{ system: "directory" } };
 const PACKAGE = #{ name: "root-effects", version: "1", description: "Caches of a root" };
 const RERUN = true;
-// INPUTS.root is the changed root, read-only. Write only the cache files
-// under `out`; Recipe finishes the system tree afterwards.
+// INPUTS.root is the changed root, read-only, without the folders README,
+// "Root effects", names (the profile, firmware, kernel modules, locales, ...).
+// Write only the cache files under `out`; Recipe finishes the system tree
+// afterwards.
 fn build(src, out) { /* ... */ }
 ```
 
 Its `system` output is written into the root as the reserved package
 `system-effects`. `RERUN = true` means the recipe is run every time it is asked
 for and never "built". A recipe that runs the root's own programs runs in Ginux.
-A failure is reported and does not undo the change; `--no-effects` skips the run
+A failure is reported and does not undo the change; `--no-effects` puts the run off
 (README, "Root effects").
 
 ## UPSTREAM and latest()

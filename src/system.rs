@@ -18,9 +18,9 @@ pub const RECEIPT: &str = "usr/lib/recipe/system.json";
 mod journal;
 pub use journal::{
     EFFECTS_DUE, JOURNAL, MODES_CHECKED, Record as RecoveredRecord, Recovered,
-    describe as describe_change, effects_due, effects_ran, mark_modes_checked, modes_checked,
-    pending as pending_change, pending_line as pending_change_line, recover, skip_space_check,
-    written,
+    describe as describe_change, effects_due, effects_ran, mark_effects_due, mark_modes_checked,
+    modes_checked, pending as pending_change, pending_line as pending_change_line, recover, size,
+    skip_space_check, written,
 };
 pub const PROFILE: &str = "usr/lib/recipe/profile";
 /// The reserved package a root's effects recipe (`usr/lib/recipe/effects.rhai`)
@@ -753,6 +753,22 @@ pub struct Plan {
     /// undone. Filled in by [`apply`] and kept in the journal.
     #[serde(default)]
     pub new_dirs: Vec<String>,
+}
+
+impl Plan {
+    /// Whether the change writes or removes anything outside Recipe's profile
+    /// ([`PROFILE`]). Only then are the root's caches due: its effects recipe
+    /// is given the root without the profile.
+    pub fn beyond_profile(&self) -> bool {
+        self.accounts.is_some()
+            || self
+                .wanted
+                .keys()
+                .chain(&self.removals)
+                .chain(&self.dirs)
+                .chain(self.stale_new.iter().map(|(path, _)| path))
+                .any(|path| !Path::new(path).starts_with(PROFILE))
+    }
 }
 
 /// Where a configuration file the administrator changed is kept: a file or
