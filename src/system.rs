@@ -2212,12 +2212,9 @@ pub fn observe(
 /// order: a change of owner clears the set-user-ID and set-group-ID bits and
 /// file capabilities.
 fn dress(path: &Path, entry: &Entry) -> Result<()> {
-    use std::os::{fd::AsFd, unix::fs::OpenOptionsExt};
-    let opened = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    use std::os::fd::AsFd;
+    let opened =
+        crate::fsx::open_path(path).with_context(|| format!("opening {}", path.display()))?;
     dress_open(opened.as_fd(), path, entry)
 }
 
@@ -2329,7 +2326,7 @@ pub fn without_set_id(root: &Path, receipt: &Receipt) -> Result<Vec<String>> {
 /// mode is set: setting an owner too would drop a file's capabilities until
 /// they are set again.
 pub fn give_set_id(root: &Path, receipt: &Receipt, paths: &[String]) -> Result<()> {
-    use std::os::{fd::AsFd, unix::fs::OpenOptionsExt};
+    use std::os::fd::AsFd;
     for path in paths {
         let entry = receipt
             .packages
@@ -2337,11 +2334,8 @@ pub fn give_set_id(root: &Path, receipt: &Receipt, paths: &[String]) -> Result<(
             .find_map(|package| package.files.get(path))
             .context("no package has this file")?;
         let file = confined(root, path, false)?;
-        let opened = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(&file)
-            .with_context(|| format!("opening {}", file.display()))?;
+        let opened =
+            crate::fsx::open_path(&file).with_context(|| format!("opening {}", file.display()))?;
         ensure!(
             opened.metadata()?.is_file(),
             "{} was replaced by something else",

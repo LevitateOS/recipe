@@ -208,6 +208,22 @@ pub(crate) fn openat(
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Open what is at `path` itself, a link included, as an `O_PATH` descriptor:
+/// it names the inode without reading it.
+///
+/// Not `OpenOptions::custom_flags`, which drops the access-mode bits: musl,
+/// which the released program is built for, counts `O_PATH` among them.
+pub(crate) fn open_path(path: &Path) -> std::io::Result<File> {
+    let name = cstring(path.as_os_str().as_encoded_bytes())?;
+    let fd = check(unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    })?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 /// Open the directory `path` itself for reading, refusing a final link.
 pub(crate) fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
     let name = cstring(path.as_os_str().as_encoded_bytes())?;
