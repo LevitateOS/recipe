@@ -620,6 +620,14 @@ pub fn remove(root: &str, path: &str) -> Result<(), Box<EvalAltResult>> {
     recipe_result(target::remove(Path::new(root), Path::new(path)))
 }
 
+pub fn move_file(root: &str, from: &str, to: &str) -> Result<(), Box<EvalAltResult>> {
+    recipe_result(target::move_file(
+        Path::new(root),
+        Path::new(from),
+        Path::new(to),
+    ))
+}
+
 pub fn unpack_tree(archive: &str, root: &str) -> Result<(), Box<EvalAltResult>> {
     recipe_result((|| {
         let root = Path::new(root);

@@ -337,6 +337,11 @@ pub fn register_all(engine: &mut Engine, programs: bool) {
     helper!(engine, "target_remove", |root: &str, path: &str| {
         target::remove(&write(root)?, path)
     });
+    helper!(
+        engine,
+        "target_move",
+        |root: &str, from: &str, to: &str| target::move_file(&write(root)?, from, to)
+    );
     helper!(engine, "target_finalize", |root: &str| target::finalize(
         &write(root)?
     ));

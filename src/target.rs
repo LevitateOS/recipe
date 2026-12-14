@@ -852,6 +852,39 @@ pub fn remove(root: &Path, path: &Path) -> Result<()> {
     save(root, &manifest)
 }
 
+/// Move the file at `from` to the free path `to`, with its recorded metadata
+/// (mode, owner, extended attributes). `to`'s directory must exist.
+pub fn move_file(root: &Path, from: &Path, to: &Path) -> Result<()> {
+    let source = resolve_member(root, &relative(from)?)?;
+    let dest = resolve_member(root, &relative(to)?)?;
+    let name = |path: &Path| -> Result<String> {
+        Ok(path
+            .strip_prefix(root)?
+            .to_str()
+            .context("non-UTF8 target path")?
+            .to_owned())
+    };
+    let observed = current(&source).with_context(|| format!("cannot move {}", source.display()))?;
+    ensure!(
+        observed.kind == "file",
+        "{} is a {}; only a file can be moved",
+        from.display(),
+        observed.kind
+    );
+    ensure!(
+        fs::symlink_metadata(&dest).is_err(),
+        "cannot move {} to {}, which exists",
+        from.display(),
+        to.display()
+    );
+    let mut manifest = load(root)?;
+    fs::rename(&source, &dest)
+        .with_context(|| format!("moving {} to {}", source.display(), dest.display()))?;
+    let entry = manifest.entries.remove(&name(&source)?).unwrap_or(observed);
+    manifest.entries.insert(name(&dest)?, entry);
+    save(root, &manifest)
+}
+
 /// Archive extraction into a target root, one member at a time: the one place
 /// that decides where a member lands (through the root's links, as
 /// [`Resolver`] resolves them at that moment), what it replaces (a

@@ -69,13 +69,14 @@ pub const ENGINE_CONSTANTS: [&str; 8] = [
 ];
 
 /// Archive formats a source may have, with the file name endings that say it.
-const ARCHIVES: [(&str, &[&str]); 6] = [
+const ARCHIVES: [(&str, &[&str]); 7] = [
     ("tar.gz", &[".tar.gz", ".tgz"]),
     ("tar.xz", &[".tar.xz", ".txz"]),
     ("tar.bz2", &[".tar.bz2", ".tbz2"]),
     ("tar.zst", &[".tar.zst", ".tzst"]),
     ("zip", &[".zip"]),
     ("rpm", &[".rpm"]),
+    ("deb", &[".deb"]),
 ];
 
 /// The source name `src.packages` takes in a recipe with `PACKAGES`.
@@ -808,7 +809,7 @@ fn parse_sources(value: serde_json::Value, needs: &Needs) -> Result<BTreeMap<Str
                     Some(format) => {
                         ensure!(
                             ARCHIVES.iter().any(|(name, _)| *name == format),
-                            "{what}.format is one of tar.gz, tar.xz, tar.bz2, tar.zst, zip, rpm; not {format:?}"
+                            "{what}.format is one of tar.gz, tar.xz, tar.bz2, tar.zst, zip, rpm, deb; not {format:?}"
                         );
                         ensure!(
                             unpack,

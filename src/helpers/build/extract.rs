@@ -223,7 +223,7 @@ fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>
 }
 
 /// Supported archive formats: canonical name, accepted aliases and suffixes.
-const FORMATS: [(&str, &[&str], &[&str]); 7] = [
+const FORMATS: [(&str, &[&str], &[&str]); 8] = [
     ("tar.gz", &["tgz"], &[".tar.gz", ".tgz"]),
     ("tar.xz", &["txz"], &[".tar.xz", ".txz"]),
     ("tar.bz2", &["tbz2"], &[".tar.bz2", ".tbz2"]),
@@ -231,6 +231,7 @@ const FORMATS: [(&str, &[&str], &[&str]); 7] = [
     ("zip", &[], &[".zip"]),
     ("tar", &[], &[".tar"]),
     ("apk", &[], &[".apk"]),
+    ("deb", &[], &[".deb"]),
 ];
 
 /// Extract a tar archive, decompressed as `format` names.
@@ -294,6 +295,145 @@ fn extract_apk(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult
     }
 
     Ok(())
+}
+
+/// Extract a Debian package.
+///
+/// A deb is an `ar` archive with `debian-binary`, `control.tar.*` and
+/// `data.tar.*` members. Only `data.tar.gz`, `data.tar.xz` and `data.tar.zst`
+/// are unpacked; the control files are ignored. The data tar is unpacked with
+/// the same path checks as the tar path, so the same unsafe paths, link
+/// targets and symlink swaps are refused. No ar dependency: the members here
+/// have short names, so a small reader is enough.
+fn extract_deb(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = crate::helpers::confine::open_read(archive_path)
+        .map_err(|e| format!("cannot open {}: {}", archive_path.display(), e))?;
+    let total = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect {}: {}", archive_path.display(), e))?
+        .len();
+
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("deb read error for {}: {}", archive_path.display(), e))?;
+    if &magic != b"!<arch>\n" {
+        return Err(format!(
+            "not a deb file (ar magic missing): {}",
+            archive_path.display()
+        )
+        .into());
+    }
+
+    // A deb holds three members; a corrupt header must not loop forever.
+    const MAX_MEMBERS: usize = 32;
+    let mut data: Option<(u64, u64, String)> = None;
+    let mut members = 0usize;
+    loop {
+        let mut header = [0u8; 60];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => {
+                return Err(format!("deb read error for {}: {}", archive_path.display(), e).into());
+            }
+        }
+        members += 1;
+        if members > MAX_MEMBERS {
+            return Err(format!(
+                "deb has too many members (over {MAX_MEMBERS}): {} is corrupt, fetch it again",
+                archive_path.display()
+            )
+            .into());
+        }
+        if &header[58..60] != b"`\n" {
+            return Err(format!(
+                "deb member header is corrupt: {} is corrupt, fetch it again",
+                archive_path.display()
+            )
+            .into());
+        }
+        let name = String::from_utf8_lossy(&header[0..16])
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        let size_text = String::from_utf8_lossy(&header[48..58]).trim().to_owned();
+        let size: u64 = size_text.parse().map_err(|_| {
+            format!(
+                "deb member {name:?} has a bad size: {} is corrupt, fetch it again",
+                archive_path.display()
+            )
+        })?;
+        // The member must fit in what is left of the file.
+        let at = file
+            .stream_position()
+            .map_err(|e| format!("deb read error for {}: {}", archive_path.display(), e))?;
+        if size > total.saturating_sub(at) {
+            return Err(format!(
+                "deb member {name:?} is larger than the archive: {} is corrupt, fetch it again",
+                archive_path.display()
+            )
+            .into());
+        }
+        if name == "debian-binary" || name.starts_with("control.tar") {
+            // Ignored: the version stamp and the package scripts and metadata.
+            // Package scripts never run.
+        } else if name.starts_with("data.tar") {
+            if data.is_some() {
+                return Err(format!(
+                    "deb has two data archives: {} is corrupt, fetch it again",
+                    archive_path.display()
+                )
+                .into());
+            }
+            let kind = if name.ends_with(".gz") {
+                "gz"
+            } else if name.ends_with(".xz") {
+                "xz"
+            } else if name.ends_with(".zst") || name.ends_with(".zstd") {
+                "zst"
+            } else {
+                return Err(format!(
+                    "deb data {name:?} is not data.tar.gz, data.tar.xz or data.tar.zst: {}",
+                    archive_path.display()
+                )
+                .into());
+            };
+            data = Some((at, size, kind.to_owned()));
+        } else {
+            return Err(format!(
+                "deb member {name:?} is not debian-binary, control.tar.* or data.tar.*: {} is corrupt, fetch it again",
+                archive_path.display()
+            )
+            .into());
+        }
+        // Members are padded to an even byte.
+        let next = at + size + (size % 2);
+        file.seek(SeekFrom::Start(next))
+            .map_err(|e| format!("deb read error for {}: {}", archive_path.display(), e))?;
+    }
+
+    let Some((at, size, kind)) = data else {
+        return Err(format!(
+            "deb has no data.tar.* member: {} is corrupt, fetch it again",
+            archive_path.display()
+        )
+        .into());
+    };
+    file.seek(SeekFrom::Start(at))
+        .map_err(|e| format!("deb read error for {}: {}", archive_path.display(), e))?;
+    let member = file.take(size);
+    match kind.as_str() {
+        "gz" => extract_tar(flate2::read::GzDecoder::new(member), dest),
+        "xz" => extract_tar(xz2::read::XzDecoder::new(member), dest),
+        "zst" => extract_tar(
+            zstd::stream::read::Decoder::new(member)
+                .map_err(|e| format!("zstd init error: {}", e))?,
+            dest,
+        ),
+        _ => unreachable!(),
+    }
 }
 
 /// Extract a zip archive
@@ -439,6 +579,7 @@ pub fn extract_with_format(
     let result = match canonical {
         "zip" => extract_zip(archive_path, dest_path),
         "apk" => extract_apk(archive_path, dest_path),
+        "deb" => extract_deb(archive_path, dest_path),
         tar => extract_tar_file(archive_path, dest_path, tar),
     };
 

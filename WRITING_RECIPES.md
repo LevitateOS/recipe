@@ -210,7 +210,7 @@ or file and `licence*` for licence files.
 | `sha256` | 64 hex digits, required with `url` |
 | `file` | the saved file's name; default the last part of the URL's path (needed when the URL ends in a query; allowed characters are letters, digits, `.`, `_`, `+`, `-`) |
 | `unpack` | `false` keeps the download as one file even when it looks like an archive |
-| `format` | `tar.gz`, `tar.xz`, `tar.bz2`, `tar.zst`, `zip` or `rpm`, when the file name does not say it |
+| `format` | `tar.gz`, `tar.xz`, `tar.bz2`, `tar.zst`, `zip`, `rpm` or `deb`, when the file name does not say it |
 | `strip` | `false` keeps a single top folder |
 | `libc` | `"glibc"` or `"musl"`: only fetched on that C library |
 | `git`, `commit` | a Git repository and a full commit id, instead of `url` and `sha256` |
@@ -222,7 +222,9 @@ done when the file is there and matches. The offline cache (`RECIPE_CACHE_DIR`,
 (`RECIPE_MIRRORS`, by default the LevitateOS mirror) when the URL no longer
 serves the pinned file (README, "Mirror"). An archive is unpacked into its own
 folder (the endings `.tgz`, `.txz`, `.tbz2` and `.tzst` count; `.tar` and `.apk`
-stay single files), an `rpm` source natively without scripts, a `git` source is
+stay single files), an `rpm` source natively without scripts, a `deb` source
+natively without scripts (its `data.tar.gz`, `data.tar.xz` or `data.tar.zst`
+is unpacked, its control files ignored), a `git` source is
 checked out at `commit`. In `build(src, out)`, `src.NAME` is the path of the
 unpacked folder, of the single file or of the checkout.
 

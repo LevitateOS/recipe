@@ -305,7 +305,7 @@ const SOURCES = #{
 | `sha256` | 64 hex digits. Required for `url`. |
 | `file` | the saved file's name; default the last part of the URL's path. Needed when the URL ends in a query (`muse`). |
 | `unpack` | `false` keeps the download as one file even when it looks like an archive. |
-| `format` | `tar.gz`, `tar.xz`, `tar.bz2`, `tar.zst`, `zip` or `rpm`, when the file name does not say it. |
+| `format` | `tar.gz`, `tar.xz`, `tar.bz2`, `tar.zst`, `zip`, `rpm` or `deb`, when the file name does not say it. |
 | `strip` | `false` keeps a single top folder (see below). |
 | `libc` | `"glibc"` or `"musl"`: only fetched on that C library (answer 6). |
 | `git`, `commit` | a Git repository and a full commit id, instead of `url` and `sha256` (answer 7). |
@@ -326,7 +326,10 @@ How a source arrives:
   is not part of `NEEDS.network` and of no identity (the README, "Mirror").
 - An archive (by `format`, else by the file name's ending) is unpacked into
   its own folder. An `rpm` source is unpacked natively, without scripts, like
-  `target_extract_rpm`. Anything else stays one file.
+  `target_extract_rpm`. A `deb` source is unpacked natively, without scripts:
+  its `ar` archive's `data.tar.gz`, `data.tar.xz` or `data.tar.zst` is
+  unpacked with the tar path's limits and refusals, its control files ignored.
+  Anything else stays one file.
 - A `git` source is checked out at `commit`, with the checks `git_checkout`
   makes today. Its download is the checkout.
 - In `build(src, out)`, `src.NAME` is the path of the unpacked folder, of the

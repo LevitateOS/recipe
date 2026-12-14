@@ -57,6 +57,8 @@ The native recipe helpers are:
   explicit intended removal in manifest version 2. The system consumer permits
   it only for paths previously owned by this producer; it never grants deletion
   of base files, administrator edits or another package's surviving selection.
+- `target_move(root, from, to)`: move a file to a free path in an existing
+  directory of the tree, with its recorded mode, owner and extended attributes.
 - `target_finalize(root)`: resolve target accounts, discard absent package ghosts,
   record generated paths, preserve hardlink identity, and bind metadata to final
   payload bytes. Call after recipe policy changes, at the end of `build`, for a
