@@ -999,7 +999,7 @@ the keep option on holds material too.
 | `recipe build NAME` | download what is missing, then build; does not install |
 | `recipe install NAME...` | every missing step, then cleanup unless kept. Several names install each on its own |
 | `recipe update NAME...` | installs the version the recipe as fetched names, replacing the installed one; never edits a recipe. Several names update each on its own |
-| `recipe remove NAME` | removes the installed files by the receipt, then whatever is left of its downloads and build material |
+| `recipe remove NAME...` | removes the installed files by the receipt, then whatever is left of its downloads and build material. Several names remove each on its own |
 | `recipe cleanup NAME` | deletes the program's downloads and build material; the installed program stays |
 | `recipe cleanup NAME --downloads` | its downloads only |
 | `recipe cleanup NAME --build` | its build material only (kept results) |
@@ -1389,17 +1389,18 @@ returned `ctx`.
 
 A failed run exits nonzero. `install` and `update` then print
 `{"failure": {...}}` when the program was not made for this system
-(`libc_mismatch`, `system_mismatch`). With `--approve`, `install`, `update`, `build`
-and `download` print it (`not_approved`, with `recipes`: `name`, `path`,
+(`libc_mismatch`, `system_mismatch`). With `--approve`, `install`, `update`, `build`,
+`download` and `cleanup` print it (`not_approved`, with `recipes`: `name`, `path`,
 `approval` as it is now, `given`) when a recipe that would run is not approved.
 
 `update`, and `install` for one's own store, always print a result, of one name or several, also when one or all
 failed, and `outcomes` in it has one entry per recipe asked for, in order (a
-name given twice is one recipe):
+name given twice is one recipe). `remove` of several names does the same; of one
+name it prints its finished run, without `outcomes`, and nothing when it failed:
 
 | `outcomes` entry | Fields |
 |---|---|
-| done | `recipe` (the name asked for), `name` (the package), `ok` `true`, `changed` (`false` when it was current already), `version` |
+| done | `recipe` (the name asked for), `name` (the package), `ok` `true`, `changed` (`false` when it was current already, or for a removal not installed), `version` |
 | not changed, because the system release no longer carries it (`--system`) | the same with `changed` `false`, and `not_in_release` `true` and `reason` |
 | failed | `recipe`, `name`, `ok` `false`, `error`: the cause, in the words that are on standard error |
 | stopped | the same with `stopped` `true`: it was running when the stop came and nothing of it was written, or it was not begun |

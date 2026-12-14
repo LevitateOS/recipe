@@ -171,15 +171,16 @@ staged into its consumer's inputs. (`remove` takes one recipe; an update to what
 the root already holds writes nothing.)
 
 **Several updates, each on its own.** `recipe update A B`, `recipe install A B`
-(for one's own store) and
+and `recipe remove A B` (for one's own store) and
 `recipe --system update A B` change each recipe in order; one failure neither
 undoes nor stops the others; a name given twice is one recipe. With
 `--machine-events` the first `plan` event lists all of them with their steps,
 each failure is a `step` event whose status is failed and whose step is the one
 that failed, each recipe has its own `done` or `failed`, and the run ends with
 one whose recipe is null. The result names every
-recipe with its outcome, in one form for both commands and for one name or
-several, also when one or all failed (docs/recipe-format.md, section 8.6):
+recipe with its outcome, in one form for all of them and for one name or
+several, also when one or all failed; only `remove` of one name answers with its
+finished run alone (docs/recipe-format.md, section 8.6):
 
 ```json
 {"schema_version": 1, "operation": "update",
@@ -1112,11 +1113,11 @@ existing prepared artifacts.
   kept index and the cache. The receipt records `source`, `commit` and the
   recipe file's `sha256`. `update NAME` follows the receipt's source and runs
   nothing when the source has not changed; `remove` deletes the kept copies.
-- `--approve NAME=DIGEST` (`install`, `update`, `build`, `download`;
-  repeatable) runs only recipes that were looked at: what a person saw in a front
+- `--approve NAME=DIGEST` (`install`, `update`, `build`, `download` and `cleanup`
+  with a name; repeatable) runs only recipes that were looked at: what a person saw in a front
   end is what runs. Given once, it is needed for every recipe that would run, the
-  dependencies (`deps`, `build_deps`) included; `download` runs the named recipe
-  alone. One with another digest, or not named, stops the whole command before
+  dependencies (`deps`, `build_deps`) included; `download` and `cleanup` run the named
+  recipe alone. One with another digest, or not named, stops the whole command before
   anything starts, also the other programs of an install of several and also when
   the program is installed already. The error, and with `--json` the `failure` of
   kind `not_approved`, names each with its digest, so that a front end can ask

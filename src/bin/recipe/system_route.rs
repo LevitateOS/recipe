@@ -2096,6 +2096,12 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
     if !wanted {
         return Ok(false);
     }
+    if let Commands::Remove { more, .. } = &cli.command {
+        anyhow::ensure!(
+            more.is_empty(),
+            "a system change removes one program at a time; give 'recipe --system remove' one name. Nothing was removed."
+        );
+    }
     // It would hold for the recipes named and not for the rest of the change.
     anyhow::ensure!(
         cli.command.approvals().is_empty(),

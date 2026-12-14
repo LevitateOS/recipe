@@ -322,13 +322,18 @@ pub(crate) enum Commands {
     )]
     Storage,
 
-    /// Remove an installed program by its receipt, and its downloads and build material
+    /// Remove installed programs by their receipts, and their downloads and build material
     #[command(
-        after_help = "Examples:\n  recipe remove ripgrep\n  recipe remove ripgrep --keep\n  recipe remove ./producer.rhai --no-activate\n\nThe installed files are removed by the receipt; no recipe code runs and no\nGinux is needed. Then whatever is left of the program's downloads and build\nmaterial is deleted, unless --keep. A program that is not installed loses only\nits material."
+        after_help = "Examples:\n  recipe remove ripgrep\n  recipe remove ripgrep fd\n  recipe remove ripgrep --keep\n  recipe remove ./producer.rhai --no-activate\n\nThe installed files are removed by the receipt; no recipe code runs and no\nGinux is needed. Then whatever is left of the program's downloads and build\nmaterial is deleted, unless --keep. A program that is not installed loses only\nits material.\n\nSeveral names remove each on its own, as 'recipe install' installs several: one\nfailure neither undoes nor stops the others, and the exit is not zero when one\nfailed. With --json their result has \"outcomes\": one entry per program with\nrecipe, name and ok, and changed (false when it was not installed) and version,\nor error. (--system removes one program at a time.)"
     )]
     Remove {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
         recipe: PathBuf,
+
+        /// More programs removed in the same run, each on its own.
+        #[arg(value_name = "MORE")]
+        more: Vec<PathBuf>,
+
         /// Remove only the installed program; keep its downloads and build material.
         #[arg(long)]
         keep: bool,
@@ -350,6 +355,9 @@ pub(crate) enum Commands {
         /// The diagnostic logs of finished runs, instead of any program's material.
         #[arg(long, conflicts_with_all = ["recipe", "downloads", "build"])]
         logs: bool,
+
+        #[command(flatten)]
+        approvals: Approvals,
     },
 
     /// Print a program's state: none, downloaded, built or installed
@@ -488,13 +496,14 @@ impl Commands {
             Commands::Install { approvals, .. }
             | Commands::Update { approvals, .. }
             | Commands::Download { approvals, .. }
-            | Commands::Build { approvals, .. } => &approvals.approve,
+            | Commands::Build { approvals, .. }
+            | Commands::Cleanup { approvals, .. } => &approvals.approve,
             _ => &[],
         }
     }
 }
 
-/// `--approve` of install, update, build and download
+/// `--approve` of install, update, build, download and cleanup
 /// (`levitate_recipe::approval`).
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct Approvals {
@@ -503,8 +512,8 @@ pub(crate) struct Approvals {
     /// For a program that shows a person a recipe and starts the command on
     /// their yes: what they saw is what runs, or nothing is started. Given
     /// once, it must be given for every recipe that would run, those this one
-    /// needs (deps, build_deps) included; download runs the named recipe
-    /// alone. A recipe that has another digest, or is not named, stops the
+    /// needs (deps, build_deps) included; download and cleanup run the named
+    /// recipe alone. A recipe that has another digest, or is not named, stops the
     /// whole command before anything starts, and the error names it with its
     /// digest. With several names, so does one wrong digest for all of them.
     ///

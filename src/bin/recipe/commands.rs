@@ -47,7 +47,12 @@ fn changed_package(command: &Commands) -> Option<Option<String>> {
         } => recipe,
         _ => return None,
     };
-    let several = matches!(command, Commands::Install { more, .. } | Commands::Update { more, .. } if !more.is_empty());
+    let several = matches!(
+        command,
+        Commands::Install { more, .. }
+        | Commands::Update { more, .. }
+        | Commands::Remove { more, .. } if !more.is_empty()
+    );
     Some((!several).then(|| change_name(recipe)))
 }
 
@@ -354,7 +359,7 @@ fn run(cli: Cli) -> Result<()> {
                 "install",
                 single,
                 prepared,
-                |(_, path)| path,
+                |(_, path)| Some(path),
                 |(requested, path)| install_from(&env, &requested, &path),
                 &engine_options,
                 &Answer {
@@ -403,7 +408,7 @@ fn run(cli: Cli) -> Result<()> {
                 "update",
                 names.len() == 1,
                 prepared,
-                |(_, path)| path,
+                |(_, path)| Some(path),
                 |(installed, path)| update_from(&env, installed, &path),
                 &engine_options,
                 &Answer {
@@ -522,101 +527,43 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Commands::Remove { recipe, keep } => {
-            // The installed files go by the receipt; no recipe code runs.
-            let removed = match (!no_activate)
-                .then(|| installed_package(&package_store, &recipe))
-                .transpose()?
-                .flatten()
-            {
-                Some(installed) => {
-                    let removed = package_store.remove(&installed.name)?;
-                    if let Some(source) = &removed.source {
-                        all_sources.forget(source, &removed.name, None);
-                    }
-                    Some(removed)
-                }
-                None => None,
+        Commands::Remove { recipe, more, keep } => {
+            let names: Vec<PathBuf> = std::iter::once(recipe).chain(more).collect();
+            let env = RemoveEnv {
+                store: &package_store,
+                lookup: &lookup,
+                sources: &all_sources,
+                options: &engine_options,
+                recipes_path,
+                activate: !no_activate,
+                keep,
             };
-            // The recipe the program was installed from names its material;
-            // a program that is not installed is looked up by name.
-            let recipe_path = match &removed {
-                Some(removed) if removed.recipe.is_file() => Some(removed.recipe.clone()),
-                Some(_) => resolve_recipe_path(&recipe, &lookup).ok(),
-                None => Some(resolve_recipe_path(&recipe, &lookup)?),
-            };
-            let mut freed = removed
-                .as_ref()
-                .and_then(|removed| removed.size_bytes)
-                .unwrap_or(0);
-            let mut held = false;
-            if let Some(recipe_path) = &recipe_path {
-                let engine = create_engine(recipe_path, &engine_options)?;
-                let graph = levitate_recipe::needs::declarations(recipe_path, Some(recipes_path))?;
-                if keep {
-                    let on_disk = levitate_recipe::state::on_disk(
-                        engine_options.state_dir,
-                        engine.destination(),
-                        &graph,
-                    )?;
-                    held = on_disk.downloads + on_disk.build > 0;
-                } else {
-                    let material = levitate_recipe::state::cleanup(
-                        engine_options.state_dir,
-                        engine.destination(),
-                        &graph,
-                        levitate_recipe::state::Material::All,
-                    )?;
-                    held = material > 0;
-                    freed += material;
+            if let [name] = names.as_slice() {
+                let (result, _) = remove_from(&env, name)?;
+                emit_result(&result, json_output.as_deref(), json, "Removed")?;
+                return Ok(());
+            }
+            // A name given twice is one program.
+            let mut prepared: Vec<(String, Result<PathBuf>)> = Vec::new();
+            for name in names {
+                let named = change_name(&name);
+                if !prepared.iter().any(|(other, _)| *other == named) {
+                    prepared.push((named, Ok(name)));
                 }
             }
-            // `recipe remove NAME` forgets the keep option (decision 22).
-            let forget = removed
-                .as_ref()
-                .map(|removed| removed.name.clone())
-                .or_else(|| {
-                    recipe_path.as_ref().and_then(|path| {
-                        levitate_recipe::needs::declaration(path, Some(recipes_path))
-                            .ok()
-                            .map(|declaration| declaration.name().to_owned())
-                    })
-                });
-            if let Some(name) = forget {
-                levitate_recipe::state::set_keep(engine_options.state_dir, &name, false)?;
-            }
-            anyhow::ensure!(
-                removed.is_some() || held,
-                "{} is not installed in this profile, and Recipe keeps no downloads or build material of it",
-                recipe.display()
+            return run_each(
+                "remove",
+                false,
+                prepared,
+                |_| None,
+                |name| remove_from(&env, &name),
+                &engine_options,
+                &Answer {
+                    json,
+                    json_output: json_output.as_deref(),
+                    machine_events,
+                },
             );
-            let declared = recipe_path.as_ref().and_then(|path| {
-                levitate_recipe::needs::declaration(path, Some(recipes_path)).ok()
-            });
-            let name = removed
-                .as_ref()
-                .map(|removed| removed.name.clone())
-                .or_else(|| declared.as_ref().map(|d| d.name().to_owned()));
-            let version = removed
-                .as_ref()
-                .map(|removed| removed.version.clone())
-                .or_else(|| {
-                    declared
-                        .as_ref()
-                        .and_then(|d| d.version().map(str::to_owned))
-                });
-            let state = match (&recipe_path, keep) {
-                (Some(recipe_path), true) => {
-                    let engine = create_engine(recipe_path, &engine_options)?;
-                    recorded_state(recipe_path, &engine, &engine_options)?.state
-                }
-                _ => State::None,
-            };
-            let mut result = serde_json::json!({"operation": "remove", "name": name,
-                "version": version, "steps": [], "outputs": {}, "dependencies": [],
-                "profile": package_store.profile_path()});
-            finish_run(&mut result, state, freed, keep);
-            emit_result(&result, json_output.as_deref(), json, "Removed")?;
         }
 
         Commands::Cleanup {
@@ -624,8 +571,14 @@ fn run(cli: Cli) -> Result<()> {
             downloads,
             build,
             logs,
+            approvals,
         } => {
             use levitate_recipe::state::Material;
+            // Without a name no recipe runs, so there is none to approve.
+            anyhow::ensure!(
+                recipe.is_some() || approvals.approve.is_empty(),
+                "--approve goes with a recipe name: without one, cleanup runs no recipe. Nothing was started."
+            );
             let what = match (downloads, build) {
                 (true, _) => Material::Downloads,
                 (_, true) => Material::Build,
@@ -653,6 +606,11 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 Some(recipe) => {
                     let recipe_path = resolve_recipe_path(&recipe, &lookup)?;
+                    // Before the deletions: only the named recipe's own
+                    // cleanup() runs, those it needs only lose material.
+                    let alone =
+                        require_approved(&engine_options, [recipe_path.as_path()], false);
+                    answer_refusal("cleanup", alone, json_output.as_deref(), json)?;
                     let engine = create_engine(&recipe_path, &engine_options)?;
                     let graph =
                         levitate_recipe::needs::declarations(&recipe_path, Some(recipes_path))?;
@@ -1557,10 +1515,11 @@ struct Answer<'a> {
     machine_events: bool,
 }
 
-/// An install or update of each recipe in `prepared` on its own: one failure
-/// neither undoes nor stops the others. Each is the name asked for and what it
-/// turned out to be; `path` is the recipe file of that, and `run` makes the
-/// change, returning its finished result and whether anything changed.
+/// An install, update or removal of each recipe in `prepared` on its own: one
+/// failure neither undoes nor stops the others. Each is the name asked for and
+/// what it turned out to be; `path` is the recipe file of that (none for a
+/// removal, which runs no recipe), and `run` makes the change, returning its
+/// finished result and whether anything changed.
 /// `single`: one recipe was asked for, so its run's result is the answer and
 /// its failure the command's.
 ///
@@ -1570,12 +1529,13 @@ fn run_each<T>(
     operation: &'static str,
     single: bool,
     prepared: Vec<(String, Result<T>)>,
-    path: impl Fn(&T) -> &Path,
+    path: impl Fn(&T) -> Option<&Path>,
     run: impl Fn(T) -> Result<(serde_json::Value, bool)>,
     options: &EngineOptions<'_>,
     answer: &Answer<'_>,
 ) -> Result<()> {
     let install = operation == "install";
+    let remove = operation == "remove";
     // The answer is JSON whenever the caller asked for it, piped standard
     // output, or named a file for it; only a terminal with none of those gets
     // the human lines.
@@ -1583,7 +1543,7 @@ fn run_each<T>(
     let mut outcomes = Outcomes::new(operation, single);
     let found = prepared
         .iter()
-        .filter_map(|(_, target)| target.as_ref().ok().map(&path));
+        .filter_map(|(_, target)| target.as_ref().ok().and_then(&path));
     if let Err(refused) = require_approved(options, found, true) {
         for (named, target) in prepared {
             let why = target
@@ -1610,8 +1570,8 @@ fn run_each<T>(
                 let steps = target
                     .as_ref()
                     .ok()
-                    .and_then(|target| {
-                        let path = path(target);
+                    .and_then(&path)
+                    .and_then(|path| {
                         let folder = path.parent().unwrap_or(Path::new("/"));
                         levitate_recipe::needs::declaration(path, Some(folder)).ok()
                     })
@@ -1636,6 +1596,8 @@ fn run_each<T>(
                 let version = result["version"].as_str();
                 let shown = version.unwrap_or("?");
                 lines.push(match (install, changed) {
+                    _ if remove && changed => format!("{package} {shown} removed"),
+                    _ if remove => format!("{package} was not installed; its material was deleted"),
                     (true, true) => format!("{package} {shown} installed"),
                     (true, false) => format!("{package} {shown} was installed already"),
                     (false, true) => format!("{package} updated to {shown}"),
@@ -1658,7 +1620,11 @@ fn run_each<T>(
                 if answer.machine_events && !(install && single) {
                     failed_step(
                         &named,
-                        bin_support::failed_step(&error).unwrap_or("install"),
+                        bin_support::failed_step(&error).unwrap_or(if remove {
+                            "remove"
+                        } else {
+                            "install"
+                        }),
                         &error,
                     );
                     if !single {
@@ -1675,6 +1641,8 @@ fn run_each<T>(
     outcomes.fill(&mut value);
     if reads_json || (single && ok) {
         let summary = match (install, ok, changed) {
+            (_, false, _) if remove => "Not everything was removed".to_owned(),
+            (_, true, changed) if remove => format!("Removed {changed} package(s)"),
             (true, false, _) => "Not everything was installed".to_owned(),
             (false, false, _) => "Not everything was updated".to_owned(),
             (true, true, 0) if single => "Already installed".to_owned(),
@@ -1695,7 +1663,11 @@ fn run_each<T>(
         for line in &lines {
             println!("{line}");
         }
-        let done = if install { "Installed" } else { "Updated" };
+        let done = match operation {
+            "install" => "Installed",
+            "remove" => "Removed",
+            _ => "Updated",
+        };
         println!("{done} {changed} package(s)");
     }
     outcomes.result()
@@ -1879,6 +1851,119 @@ fn update_from(
     let freed = result["freed_bytes"].as_u64().unwrap_or(0);
     finish_run(&mut result, State::Installed, freed, keep);
     Ok((result, true))
+}
+
+/// The store, the catalog and this command's options, for one removal from the
+/// person's own store.
+struct RemoveEnv<'a> {
+    store: &'a PackageStore,
+    lookup: &'a Lookup<'a>,
+    sources: &'a Sources,
+    options: &'a EngineOptions<'a>,
+    recipes_path: &'a Path,
+    activate: bool,
+    /// The downloads and build material stay.
+    keep: bool,
+}
+
+/// Remove the program `recipe` names. Returns the finished result, and whether
+/// it was installed; of a program that was not, only its material goes.
+fn remove_from(env: &RemoveEnv<'_>, recipe: &Path) -> Result<(serde_json::Value, bool)> {
+    // The installed files go by the receipt; no recipe code runs.
+    let removed = match env
+        .activate
+        .then(|| installed_package(env.store, recipe))
+        .transpose()?
+        .flatten()
+    {
+        Some(installed) => {
+            let removed = env.store.remove(&installed.name)?;
+            if let Some(source) = &removed.source {
+                env.sources.forget(source, &removed.name, None);
+            }
+            Some(removed)
+        }
+        None => None,
+    };
+    // The recipe the program was installed from names its material;
+    // a program that is not installed is looked up by name.
+    let recipe_path = match &removed {
+        Some(removed) if removed.recipe.is_file() => Some(removed.recipe.clone()),
+        Some(_) => resolve_recipe_path(recipe, env.lookup).ok(),
+        None => Some(resolve_recipe_path(recipe, env.lookup)?),
+    };
+    let mut freed = removed
+        .as_ref()
+        .and_then(|removed| removed.size_bytes)
+        .unwrap_or(0);
+    let mut held = false;
+    if let Some(recipe_path) = &recipe_path {
+        let engine = create_engine(recipe_path, env.options)?;
+        let graph = levitate_recipe::needs::declarations(recipe_path, Some(env.recipes_path))?;
+        if env.keep {
+            let on_disk = levitate_recipe::state::on_disk(
+                env.options.state_dir,
+                engine.destination(),
+                &graph,
+            )?;
+            held = on_disk.downloads + on_disk.build > 0;
+        } else {
+            let material = levitate_recipe::state::cleanup(
+                env.options.state_dir,
+                engine.destination(),
+                &graph,
+                levitate_recipe::state::Material::All,
+            )?;
+            held = material > 0;
+            freed += material;
+        }
+    }
+    // `recipe remove NAME` forgets the keep option (decision 22).
+    let forget = removed
+        .as_ref()
+        .map(|removed| removed.name.clone())
+        .or_else(|| {
+            recipe_path.as_ref().and_then(|path| {
+                levitate_recipe::needs::declaration(path, Some(env.recipes_path))
+                    .ok()
+                    .map(|declaration| declaration.name().to_owned())
+            })
+        });
+    if let Some(name) = forget {
+        levitate_recipe::state::set_keep(env.options.state_dir, &name, false)?;
+    }
+    anyhow::ensure!(
+        removed.is_some() || held,
+        "{} is not installed in this profile, and Recipe keeps no downloads or build material of it",
+        recipe.display()
+    );
+    let declared = recipe_path
+        .as_ref()
+        .and_then(|path| levitate_recipe::needs::declaration(path, Some(env.recipes_path)).ok());
+    let name = removed
+        .as_ref()
+        .map(|removed| removed.name.clone())
+        .or_else(|| declared.as_ref().map(|d| d.name().to_owned()));
+    let version = removed
+        .as_ref()
+        .map(|removed| removed.version.clone())
+        .or_else(|| {
+            declared
+                .as_ref()
+                .and_then(|d| d.version().map(str::to_owned))
+        });
+    let state = match (&recipe_path, env.keep) {
+        (Some(recipe_path), true) => {
+            let engine = create_engine(recipe_path, env.options)?;
+            recorded_state(recipe_path, &engine, env.options)?.state
+        }
+        _ => State::None,
+    };
+    let mut result = serde_json::json!({"operation": "remove", "name": name,
+        "version": version, "steps": [], "outputs": {}, "dependencies": [],
+        "profile": env.store.profile_path()});
+    finish_run(&mut result, state, freed, env.keep);
+    Ok((result, removed.is_some()))
 }
 
 /// Configure one executable operation through mandatory Ginux. Metadata and
