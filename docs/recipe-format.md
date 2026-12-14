@@ -992,7 +992,7 @@ the keep option on holds material too.
 |---|---|
 | `recipe download NAME` | the download step only |
 | `recipe build NAME` | download what is missing, then build; does not install |
-| `recipe install NAME` | every missing step, then cleanup unless kept |
+| `recipe install NAME...` | every missing step, then cleanup unless kept. Several names install each on its own |
 | `recipe update NAME...` | installs the version the recipe as fetched names, replacing the installed one; never edits a recipe. Several names update each on its own |
 | `recipe remove NAME` | removes the installed files by the receipt, then whatever is left of its downloads and build material |
 | `recipe cleanup NAME` | deletes the program's downloads and build material; the installed program stays |
@@ -1150,7 +1150,10 @@ Each recipe:
 | `steps` | the steps it has, from `download`, `build`, `install`, `cleanup` |
 | `functions` | the functions it defines, from `build`, `configure`, `verify`, `latest` |
 | `upstream` | `UPSTREAM` as written; `{"latest": true}` when it defines `latest()`; else `null` |
+| `sha256` | the recipe file's SHA-256 |
+| `runs_in` | where the recipe itself runs, `host` or `ginux`; `null` when a remote source's index does not say |
 | `runs_here`, `not_runnable_reason`, `not_runnable_override` | as today |
+| `account_reason` | why this account cannot run it for itself: it or a recipe it needs runs in Ginux and the account cannot use Ginux, or root has no id to run it as; else `null` |
 | `state` | `none`, `downloaded`, `built` or `installed`, on this system |
 | `installed_version` | the installed version, or `null` |
 | `keep` | whether the keep option is on |
@@ -1381,9 +1384,11 @@ returned `ctx`.
 
 A failed run exits nonzero. `install` and `update` then print
 `{"failure": {...}}` when the program was not made for this system
-(`libc_mismatch`, `system_mismatch`).
+(`libc_mismatch`, `system_mismatch`). With `--approve`, `install`, `update`, `build`
+and `download` print it (`not_approved`, with `recipes`: `name`, `path`,
+`approval` as it is now, `given`) when a recipe that would run is not approved.
 
-`update` always prints a result, of one name or several, also when one or all
+`update`, and `install` for one's own store, always print a result, of one name or several, also when one or all
 failed, and `outcomes` in it has one entry per recipe asked for, in order (a
 name given twice is one recipe):
 
@@ -1400,10 +1405,10 @@ after a stop that left something undone, 21 when recab refused and every failure
 is that refusal (A/B, see the README; also when only the caches that were still due
 failed, for it), else 1.
 
-For one's own store an update of one program that succeeded is its finished run,
+For one's own store an update or install of one program that succeeded is its finished run,
 the table above, with `outcomes` added. One that failed is
 `schema_version`, `operation` and `outcomes`, with `failure` beside them for a
-mismatch. Several names answer together:
+mismatch or a recipe not approved. Several names answer together:
 
 ```json
 {"schema_version": 1, "operation": "update",

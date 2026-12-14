@@ -89,9 +89,13 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   replaces is deleted once the new one is active. `storage` and `history` are
   Recipe's own concept.
 - `recipe list --json` carries, for a front end, each recipe's `ABOUT`, `NEEDS`,
-  `runs_here` and `not_runnable_reason`, and at the top `host_libc`. A recipe
-  whose declared C library this system cannot run is refused at install, unless
-  `--any-libc` says otherwise.
+  `sha256`, `runs_here`, `not_runnable_reason`, `runs_in` and `account_reason`, and at the top
+  `host_libc`. A recipe whose declared C library this system cannot run is
+  refused at install, unless `--any-libc` says otherwise. `runs_here` is
+  about the computer; that an account cannot use Ginux is `account_reason`.
+- With `--approve` only the recipes named there run, dependencies included, each
+  with the digest given over every file it is compiled from; otherwise nothing
+  starts.
 - **System scope** (`--system`, or root without `--package-root`) on an A/B
   system (`recab.immutable` on the kernel command line): the booted root is
   locked and Recipe never writes into, remounts or unlocks it. Changes go into

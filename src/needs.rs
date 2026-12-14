@@ -527,6 +527,15 @@ impl Declaration {
         self.declared.package.version.as_deref()
     }
 
+    /// The SHA-256 of the recipe file alone, of the bytes this declaration was
+    /// read from.
+    pub fn file_sha256(&self) -> &str {
+        self.source_digests
+            .get(&self.recipe)
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
     /// The recipe's code wherever its folder lies: each file it is compiled
     /// from (`source_digests`: the recipe, its pins, the base it extends, the
     /// modules it imports) by its name relative to the recipe's folder, to
@@ -535,23 +544,48 @@ impl Declaration {
     /// content; this, never `source_digests` (keyed by where the files lie),
     /// is what names a result.
     pub fn content(&self) -> Result<BTreeMap<String, String>> {
-        let folder = self.recipe.parent().unwrap_or(Path::new("/"));
-        let name = |path: &Path| -> String {
-            match path.strip_prefix(folder) {
-                Ok(relative) => relative.to_string_lossy().into_owned(),
-                // A base or module found on the search path, outside the
-                // folder: its file name; the recipe names it already.
-                Err(_) => path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            }
-        };
         Ok(self
             .source_digests
             .iter()
-            .map(|(path, digest)| (name(path), digest.clone()))
+            .map(|(path, digest)| (self.content_name(path), digest.clone()))
             .collect())
+    }
+
+    /// A file of `source_digests` by its name relative to the recipe's folder.
+    fn content_name(&self, path: &Path) -> String {
+        let folder = self.recipe.parent().unwrap_or(Path::new("/"));
+        match path.strip_prefix(folder) {
+            Ok(relative) => relative.to_string_lossy().into_owned(),
+            // A base or module found on the search path, outside the
+            // folder: its file name; the recipe names it already.
+            Err(_) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// What `--approve` is compared with (`crate::approval`): one SHA-256 over
+    /// every file the recipe is compiled from, each by the name
+    /// [`Declaration::content`] gives it, so the same recipe has the same
+    /// digest wherever its folder lies. The recipe file comes first. Two files
+    /// found under one name both count, which [`Declaration::content`] cannot
+    /// say.
+    pub fn approval(&self) -> String {
+        use sha2::Digest;
+        let mut others: Vec<(String, &str)> = self
+            .source_digests
+            .iter()
+            .filter(|(path, _)| **path != self.recipe)
+            .map(|(path, digest)| (self.content_name(path), digest.as_str()))
+            .collect();
+        // Stable: files of one name stay in the order of their paths.
+        others.sort_by(|one, other| one.0.cmp(&other.0));
+        let files = serde_json::json!([
+            [self.content_name(&self.recipe), self.file_sha256()],
+            others
+        ]);
+        hex::encode(sha2::Sha256::digest(files.to_string()))
     }
 
     /// What names the recipe that produced a package (a receipt's

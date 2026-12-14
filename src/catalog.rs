@@ -25,7 +25,19 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// `recipe list`, not here: an index lists the same entry for every system.
 pub fn entry(recipe: &Path, search_path: Option<&Path>) -> Result<serde_json::Value> {
     let declaration = crate::needs::declaration(recipe, search_path)?;
-    Ok(entry_of(&declaration))
+    Ok(entry_of_file(&declaration, search_path))
+}
+
+/// [`entry_of`] a recipe file on this computer, with where it runs and the
+/// SHA-256 of the file. (An index has it under `files`.)
+pub fn entry_of_file(
+    declaration: &crate::needs::Declaration,
+    search_path: Option<&Path>,
+) -> serde_json::Value {
+    let mut entry = entry_of(declaration);
+    entry["runs_in"] = crate::execution::runs_in(&declaration.recipe, search_path).into();
+    entry["sha256"] = declaration.file_sha256().into();
+    entry
 }
 
 /// The entry of a declaration already read.
@@ -277,6 +289,7 @@ pub fn index(folder: &Path) -> Result<Index> {
             continue;
         }
         let mut value = entry_of(&compiled);
+        value["runs_in"] = crate::execution::runs_in(&compiled.recipe, Some(folder)).into();
         if value["name"] != *stem {
             problems.push(format!(
                 "{recipe}: declares the name {}; a recipe is looked up by its file name, so they must agree",

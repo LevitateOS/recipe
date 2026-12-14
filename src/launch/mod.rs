@@ -53,6 +53,8 @@ pub(crate) struct Invocation<'a> {
     /// are published ([`Finish`]); None for every other run (dependencies,
     /// the other operations).
     pub finish: Option<&'a Finish<'a>>,
+    /// The recipes the caller allows to run; None allows every one.
+    pub approved: Option<&'a crate::approval::Approved>,
 }
 
 /// The end of a successful install of the main recipe (docs/recipe-format.md,

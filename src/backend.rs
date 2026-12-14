@@ -66,6 +66,15 @@ impl Runner<'_> {
         }
         let install = operation == crate::worker::records::Operation::Install;
         let builds = operation.builds();
+        // Compared with what `all` was read from; `run_single` refuses a
+        // recipe that is no longer that.
+        if let Some(approved) = invocation.approved {
+            let main = all.last().map(|main| &main.recipe);
+            approved.check(
+                all.iter()
+                    .filter(|node| builds || Some(&node.recipe) == main),
+            )?;
+        }
         if invocation.options.execution.machine_events
             && (builds || operation == crate::worker::records::Operation::Download)
         {

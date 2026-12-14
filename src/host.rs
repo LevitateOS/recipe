@@ -45,8 +45,8 @@
 mod identity;
 mod snapshot;
 
-pub(crate) use identity::clear_capabilities;
 use identity::{Gate, Limits};
+pub(crate) use identity::{clear_capabilities, root_problem};
 use snapshot::{check_storage, unpack_snapshot, write_snapshot_of};
 
 use std::fs::{self, File};

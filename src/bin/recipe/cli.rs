@@ -227,19 +227,18 @@ pub(crate) enum Commands {
     Diff { old: PathBuf, new: PathBuf },
     /// Do every step still missing (download, build, install) and activate the package output, if declared
     #[command(
-        after_help = "Examples:\n  recipe install ripgrep\n  recipe install ./hello.rhai\n  recipe install ./producer.rhai --no-activate\n\nRecipe decides what is done from its own records: downloads kept by SHA-256, a\nkept result with the current identity whose files still match, the receipt. A\nprogram installed from the same recipe file is not installed again. A directory\noutput named package is activated atomically in the selected package root's\nprofile; other outputs are published. OS builders use --no-activate. A failure\npreserves the old profile."
+        after_help = "Examples:\n  recipe install ripgrep\n  recipe install ripgrep fd\n  recipe install ./hello.rhai\n  recipe install ./producer.rhai --no-activate\n  recipe install bat --approve bat=DIGEST\n\nRecipe decides what is done from its own records: downloads kept by SHA-256, a\nkept result with the current identity whose files still match, the receipt. A\nprogram installed from the same recipe file is not installed again. A directory\noutput named package is activated atomically in the selected package root's\nprofile; other outputs are published. OS builders use --no-activate. A failure\npreserves the old profile.\n\nSeveral names install each on its own: one failure neither undoes nor stops the\nothers, the plan event lists them all, each failure is a step with status failed,\nand the exit is not zero when one failed. (A --system install ends at its first\nfailure.)\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed (false\nwhen it was installed already) and version, or error (and stopped, when a stop\nkept it from being done)."
     )]
     Install {
         /// Recipe path or recipe name. If the file is not found directly, recipe will also look in --recipes-path and try appending `.rhai`.
         recipe: PathBuf,
 
-        /// With --system: more recipes installed in the same run, each written once; one the root already holds from the same recipe (digest and version) is skipped.
+        /// More recipes installed in the same run, each on its own. With --system each is written once, and one the root already holds from the same recipe (digest and version) is skipped.
         #[arg(value_name = "MORE")]
         more: Vec<PathBuf>,
 
-        /// Run only if the recipe file has this SHA-256: what was looked at is what runs.
-        #[arg(long, value_name = "HASH")]
-        sha256: Option<String>,
+        #[command(flatten)]
+        approvals: Approvals,
 
         #[command(flatten)]
         keep: KeepFlags,
@@ -258,6 +257,9 @@ pub(crate) enum Commands {
         more: Vec<PathBuf>,
 
         #[command(flatten)]
+        approvals: Approvals,
+
+        #[command(flatten)]
         keep: KeepFlags,
     },
 
@@ -268,6 +270,9 @@ pub(crate) enum Commands {
     Download {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
         recipe: PathBuf,
+
+        #[command(flatten)]
+        approvals: Approvals,
     },
 
     /// Download what is missing, then build; the result is kept, not installed
@@ -277,6 +282,9 @@ pub(crate) enum Commands {
     Build {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
         recipe: PathBuf,
+
+        #[command(flatten)]
+        approvals: Approvals,
 
         #[command(flatten)]
         keep: KeepFlags,
@@ -355,7 +363,7 @@ pub(crate) enum Commands {
 
     /// List recipe declarations in the selected collection, not installed applications
     #[command(
-        after_help = "Examples:\n  recipe list\n  recipe list --recipes-path ./recipes\n  recipe list --json\n\n--json prints one entry per recipe for a front end: name, version, description,\nABOUT, NEEDS, dependency names, steps, functions, upstream, and the state on this\nsystem. Nothing is run and no Ginux is needed. A recipe that cannot be read is reported under \"problems\"."
+        after_help = "Examples:\n  recipe list\n  recipe list --recipes-path ./recipes\n  recipe list --json\n\n--json prints one entry per recipe for a front end: name, version, description,\nABOUT, NEEDS, dependency names, steps, functions, upstream, and the state on this\nsystem, the recipe file's SHA-256, whether this system can run it (runs_here,\nelse not_runnable_reason), where the recipe runs (runs_in: host or ginux; null\nfor a recipe of a remote source whose index does not say) and why this account\ncannot run it for itself (account_reason, null when it can). Nothing is run and no Ginux is needed. A recipe that cannot be read is reported under \"problems\"."
     )]
     List,
 
@@ -456,7 +464,7 @@ pub(crate) enum Commands {
 
     /// Show what a recipe declares, read without running it
     #[command(
-        after_help = "Examples:\n  recipe info kitty\n  recipe info ./recipes/kitty.rhai --json\n\nReads the declarations (PACKAGE, SOURCES, FILES, PACKAGES with the pins file, ...)\nand refuses an old recipe form with the line to change. --json prints the entry\n'recipe list --json' gives for it."
+        after_help = "Examples:\n  recipe info kitty\n  recipe info ./recipes/kitty.rhai --json\n\nReads the declarations (PACKAGE, SOURCES, FILES, PACKAGES with the pins file, ...)\nand refuses an old recipe form with the line to change. --json prints the entry\n'recipe list --json' gives for it, without its state here, and also\nthe digest --approve takes (approval) and the files it covers beside the recipe,\neach with its SHA-256 (also_reads)."
     )]
     Info {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
@@ -471,6 +479,41 @@ pub(crate) enum Commands {
         /// File path to hash.
         file: PathBuf,
     },
+}
+
+impl Commands {
+    /// What `--approve` gave; empty for a command without it.
+    pub(crate) fn approvals(&self) -> &[(String, String)] {
+        match self {
+            Commands::Install { approvals, .. }
+            | Commands::Update { approvals, .. }
+            | Commands::Download { approvals, .. }
+            | Commands::Build { approvals, .. } => &approvals.approve,
+            _ => &[],
+        }
+    }
+}
+
+/// `--approve` of install, update, build and download
+/// (`levitate_recipe::approval`).
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct Approvals {
+    /// Run only recipes that were looked at: NAME must still be what DIGEST stands for (repeatable).
+    ///
+    /// For a program that shows a person a recipe and starts the command on
+    /// their yes: what they saw is what runs, or nothing is started. Given
+    /// once, it must be given for every recipe that would run, those this one
+    /// needs (deps, build_deps) included; download runs the named recipe
+    /// alone. A recipe that has another digest, or is not named, stops the
+    /// whole command before anything starts, and the error names it with its
+    /// digest. With several names, so does one wrong digest for all of them.
+    ///
+    /// NAME is the recipe's name without a source. DIGEST is the `approval` of
+    /// `recipe info NAME --json`. It covers every file the recipe is compiled
+    /// from: the recipe, its pins file (NAME.pins), the base it extends and the
+    /// modules they import. Not for a system change.
+    #[arg(long, value_name = "NAME=DIGEST", value_parser = levitate_recipe::approval::parse)]
+    pub(crate) approve: Vec<(String, String)>,
 }
 
 #[derive(Subcommand)]

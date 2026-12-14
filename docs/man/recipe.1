@@ -158,7 +158,10 @@ carry_libraries, or that uses eval, Fn with a computed name or a dynamic import,
 runs in Ginux. Every other recipe runs on the host as an ordinary process of the
 invoking user (run by root: under a uid and gid of its own from 1879048192 up,
 without groups or capabilities, in /var/lib/recipe/host-runs): no Ginux, image or sudo rule is
-needed. There Recipe's helpers resolve every path beneath the run's inputs
+needed. In a user namespace whose id map has none of those ids, such as a container
+of a rootless engine, root's run is refused with the way forward; an ordinary
+account installs for itself there. On the host Recipe's helpers resolve every path
+beneath the run's inputs
 (read-only), work and out and refuse paths using .., the HTTP client reaches
 only NEEDS.network at pinned addresses (a host name resolving to a loopback or
 private address is refused) within network_max_bytes, the program helpers are
@@ -368,16 +371,16 @@ A mutable root that no longer boots: boot the install medium, mount the root at
 /mnt and run \fBrecipe \-\-system \-\-root /mnt recover\fR. \-\-json prints root,
 recovered (none, done, undone, finished, abandoned), operation and message.
 .TP
-.B download RECIPE
+.B download RECIPE [\-\-approve NAME=DIGEST]
 The download step only: fetch the recipe's sources and the pins for this system
 into the download store (the offline cache is used first). Nothing is unpacked.
 .TP
-.B build RECIPE
+.B build RECIPE [\-\-approve NAME=DIGEST]...
 Download what is missing, then build: unpack the sources and packages, place
 FILES, run build or configure, finish a system tree and run verify. The result is
 kept, not installed. The materials stay until install or cleanup.
 .TP
-.B install RECIPE
+.B install RECIPE... [\-\-approve NAME=DIGEST]...
 Run every missing step in order (download, build, install), then cleanup unless
 the keep option is on, and publish the named products.
 A directory output named package activates regular bin/COMMAND and share/PATH
@@ -388,9 +391,23 @@ When they differ, Recipe prints what the build is linked against, what this
 system's C library is, and the command that installs it anyway
 (\fB\-\-any\-libc\fR), and exits with a nonzero status; with \fB\-\-json\fR it
 also prints a record whose kind is libc_mismatch.
+Several recipes install each on its own, with the events, the result and the exit
+status \fBupdate\fR describes; changed is false for one that was installed
+already. With \-\-no\-activate install takes one recipe.
+.IP
+\fB\-\-approve NAME=DIGEST\fR (install, update, build, download;
+repeatable) runs only recipes that were looked at. Given once, it is needed for
+every recipe that would run, dependencies included (download runs the named
+recipe alone). One that has another digest, or that is not named, stops the whole
+command before anything starts; the error, and with \-\-json the failure of kind
+not_approved, names each with its digest. DIGEST is approval in
+\fBrecipe info NAME \-\-json\fR. It covers every file the recipe is compiled
+from: the recipe, NAME.pins, the base it extends and the modules they import. Not
+with \-\-system.
+.IP
 With \fB\-\-system\fR, see SYSTEM SCOPE.
 .TP
-.B update RECIPE...
+.B update RECIPE... [\-\-approve NAME=DIGEST]...
 Install the version the recipe as fetched names, replacing the installed one.
 Never edits a recipe and never installs a version the recipe does not name. A
 failure preserves the old profile; the replaced files are deleted once the new
@@ -541,9 +558,8 @@ shipped source is switched off, not removed. \fBSOURCE:NAME\fR names one
 source's recipe wherever a recipe name is accepted. Naming a recipe of a
 remote source downloads it with the recipes it needs, each file checked
 against the index; \fBinstall\fR and \fBupdate\fR keep the copy under the
-package root and record source, commit and SHA-256 in the receipt. With
-\fBinstall \-\-sha256 HASH\fR, nothing runs unless the recipe file has that
-checksum. An explicit \fB\-\-recipes\-path\fR uses no sources.
+package root and record source, commit and SHA-256 in the receipt.
+An explicit \fB\-\-recipes\-path\fR uses no sources.
 .IP
 The release source, named \fBsystem\fR, is built in: the group recipes of the
 system release run by the root a system change targets (the other root on A/B,
@@ -840,8 +856,9 @@ run), dependencies (per dependency that ran: name, state, steps), contract
 (the compiled contract digest) and network_usage (what the worker counted for
 Recipe's own downloads; unobserved for programs).
 A failed run exits nonzero; install and update print {"failure": {...}} for a
-program that was not made for this system (libc_mismatch, system_mismatch).
-update always prints a result, with outcomes (see \fBupdate\fR); for several names,
+program that was not made for this system (libc_mismatch, system_mismatch), and
+with build and download for a recipe that \-\-approve does not allow (not_approved).
+install and update always print a result, with outcomes (see \fBupdate\fR); for several names,
 or one that failed, it is schema_version, operation and outcomes. A system change
 (--system install, update, remove) prints schema_version, operation and outcomes,
 also when it failed, and what it did to the root: package, packages (written),

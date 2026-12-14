@@ -170,8 +170,9 @@ JSON lists every package written (`packages`) and every one already there
 staged into its consumer's inputs. (`remove` takes one recipe; an update to what
 the root already holds writes nothing.)
 
-**Several updates, each on its own.** `recipe update A B` and
-`recipe --system update A B` update each recipe in order; one failure neither
+**Several updates, each on its own.** `recipe update A B`, `recipe install A B`
+(for one's own store) and
+`recipe --system update A B` change each recipe in order; one failure neither
 undoes nor stops the others; a name given twice is one recipe. With
 `--machine-events` the first `plan` event lists all of them with their steps,
 each failure is a `step` event whose status is failed and whose step is the one
@@ -187,7 +188,7 @@ several, also when one or all failed (docs/recipe-format.md, section 8.6):
 ```
 
 The command exits nonzero when one failed. `--system` adds what it did to the
-root, and one's own update of one program its finished run. `update` does not
+root, and one's own update or install of one program its finished run. `update` does not
 install: a program the root or the store does not hold is a failure.
 
 **Stopping a system change.** A signal, or the closed standard input with
@@ -596,7 +597,8 @@ sudo recipe remove ripgrep
 one. It never edits a recipe and never installs a version the recipe does not
 name. Several recipes update in one run (`recipe update ripgrep fd`), each on its
 own: one failure neither undoes nor stops the others, the result names every one
-with its outcome, and the exit is not zero when one failed. A reviewed newer
+with its outcome, and the exit is not zero when one failed. `recipe install
+ripgrep fd` installs several the same way. A reviewed newer
 recipe can be placed in the user's override catalog
 independently of an OS image update. Explicit `--recipes-path` or `$RECIPE_PATH`
 selects only that catalog; otherwise the XDG recipe directory overrides matching
@@ -747,7 +749,9 @@ anything runs:
   image, the recipe runs as an ordinary process of the invoking user (when
   Recipe runs as root, under a uid/gid of its own from 0x70000000 up, with no
   groups and no capabilities; its directories are then under
-  `/var/lib/recipe/host-runs`). It needs
+  `/var/lib/recipe/host-runs`; in a user namespace whose id map has none of those
+  ids, such as a container of a rootless engine, root is refused with the way
+  forward, and an ordinary account installs for itself as anywhere). It needs
   no Ginux, no image, no sudo rule and no particular kernel.
   Recipe confines it: every file helper resolves its path beneath the run's
   own directories (inputs read-only, work and out read-write; no `..`) and
@@ -1000,13 +1004,25 @@ existing prepared artifacts.
   `state` on this system and its `keep` option, plus `runs_here` and `not_runnable_reason`
   (whether this system's C library can run it, from the same comparison
   `install` makes, and the message `install` would give, else null; the index
-  does not carry them). The top level has `host_libc`, this system's C library
+  does not carry them). `runs_in` says where the recipe itself runs, `host` or
+  `ginux`, and is null for a recipe of a remote source whose index was written
+  before Recipe recorded it. When the recipe or one it needs runs in Ginux and this
+  account cannot use Ginux (no `ginux` CLI, or neither root nor the sudoers rule),
+  `account_reason` says so, its first line in one sentence; it is also set for
+  root where root has no id to run a recipe as, and null when nothing keeps this
+  account from running it for itself. `runs_here` does not change with it: it
+  says what this computer can run, for whoever installs it. `sha256` is the
+  digest of the recipe file. The top level has `host_libc`, this system's C library
   (`glibc`, `musl` or `unknown`). It needs no Ginux, and a recipe that
   cannot be read is reported under `problems` instead of failing the list.
+- `info NAME --json` prints that entry for one recipe without its state here,
+  with `schema_version` (1), `network_note`, `approval` (the digest `--approve`
+  takes) and `also_reads`: the other files the recipe is compiled from, each with
+  `path` and `sha256`. `approval` covers them and the recipe file.
 - `index [FOLDER]` writes `index.json`, the file a source of recipes publishes
   so its recipes can be listed without downloading them: the folder's
   `repo.toml` (`name`, `title`, `about`, `address`, `keeper`, optional `uses`),
-  every `list --json` entry without its path, `runs_here` and `not_runnable_reason`, the SHA-256 and size of each
+  every `list --json` entry without its path, its own `sha256`, `runs_here`, `not_runnable_reason` and `account_reason`, the SHA-256 and size of each
   recipe file and of the files beside it that share its name, and the commit
   they are at. The folder must be in a Git repository with full history and
   the listed files committed. `--check` fails when the file is out of date.
@@ -1083,8 +1099,20 @@ existing prepared artifacts.
   kept index and the cache. The receipt records `source`, `commit` and the
   recipe file's `sha256`. `update NAME` follows the receipt's source and runs
   nothing when the source has not changed; `remove` deletes the kept copies.
-- `install --sha256 HASH` runs only when the recipe file has that checksum:
-  what a person looked at in a front end is what runs.
+- `--approve NAME=DIGEST` (`install`, `update`, `build`, `download`;
+  repeatable) runs only recipes that were looked at: what a person saw in a front
+  end is what runs. Given once, it is needed for every recipe that would run, the
+  dependencies (`deps`, `build_deps`) included; `download` runs the named recipe
+  alone. One with another digest, or not named, stops the whole command before
+  anything starts, also the other programs of an install of several and also when
+  the program is installed already. The error, and with `--json` the `failure` of
+  kind `not_approved`, names each with its digest, so that a front end can ask
+  again. DIGEST is `approval` of `recipe info NAME --json`. It covers every file
+  the recipe is compiled from: the recipe, its pins file, the base it `extends`
+  and the modules they import, each by its name beside the recipe, so the same
+  recipe has the same digest in another folder. It is made from the bytes Recipe
+  read the declaration from, and only files with those bytes are staged and run.
+  Not for `--system`, which also runs the root's effects recipe.
 
 ## Inputs and selected targets
 

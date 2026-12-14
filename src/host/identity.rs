@@ -40,7 +40,8 @@ use crate::fsx::{check, cstring, list_at, lstat_at, open_dir, open_dir_at};
 /// the host normally has these ids. A slot is held by an exclusive lock on
 /// `<host pool>/slots/<slot>.lock` for the whole run, so concurrent root runs
 /// never share an id; a slot whose id an account in /etc/passwd or
-/// /etc/group uses is never taken.
+/// /etc/group uses is never taken, nor one this user namespace does not have
+/// ([`mapped_slots`]).
 pub(crate) const RUN_ID_BASE: u32 = 0x7000_0000;
 /// How many root host runs can run at once; more wait for a free slot.
 pub(crate) const RUN_ID_SLOTS: u32 = 64;
@@ -74,6 +75,95 @@ fn delegated_ranges(path: &str) -> Vec<std::ops::Range<u64>> {
             Some(start..start.saturating_add(count))
         })
         .collect()
+}
+
+/// The ids of this process's user namespace `path` maps
+/// (`/proc/self/uid_map` or `/proc/self/gid_map`), as half-open ranges. Each
+/// line is `INSIDE OUTSIDE COUNT`; INSIDE is an id as this process names it,
+/// and an id no line covers can be neither taken (`setresuid`) nor given to a
+/// file (`chown`): the kernel answers EINVAL. Outside every user namespace
+/// one line covers all ids. None for a kernel without user namespaces, which
+/// has no such file and every id.
+fn mapped_ids(path: &str) -> Result<Option<Vec<std::ops::Range<u64>>>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {path}")),
+    };
+    text.lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse::<u64>);
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(Ok(inside)), Some(Ok(_)), Some(Ok(count))) => {
+                    Ok(inside..inside.saturating_add(count))
+                }
+                _ => bail!("{path} has a line that is no id range: {line:?}"),
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+/// The slots whose id this user namespace has, as a uid and as a gid. An
+/// error says why there is none.
+///
+/// No other id stands in for them. What a run id protects rests on nobody
+/// else having it: the recipe's code reaches whatever the id owns, and
+/// [`kill_run_processes`] kills everything that runs as it. The ids a short
+/// map does have (0 to 65535 in a container of a rootless engine) are the ones
+/// distributions give to accounts, services and `nobody`, and a service or a
+/// mounted volume uses them without an entry in `/etc/passwd`, so none of them
+/// can be shown to be free.
+fn mapped_slots() -> Result<Vec<u32>> {
+    let maps = [
+        mapped_ids("/proc/self/uid_map")?,
+        mapped_ids("/proc/self/gid_map")?,
+    ];
+    let slots: Vec<u32> = (0..RUN_ID_SLOTS)
+        .filter(|slot| {
+            let id = u64::from(RUN_ID_BASE + slot);
+            maps.iter()
+                .flatten()
+                .all(|ranges| ranges.iter().any(|range| range.contains(&id)))
+        })
+        .collect();
+    if slots.is_empty() {
+        let ranges: Vec<String> = maps
+            .iter()
+            .flatten()
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .filter(|range| !range.is_empty())
+                    .map(|range| format!("{}-{}", range.start, range.end - 1))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect();
+        bail!(
+            "Run by root, Recipe gives each recipe on the host a user and group id of its own, one \
+             of {RUN_ID_BASE}-{}, which no account, service or file has. The user namespace \
+             Recipe runs in has none of them: it has the user ids {} and the group ids {}, as in a \
+             container of a rootless engine. Recipe takes no other id, because an account, a \
+             service or a file may have it.\n\
+             Next: run 'recipe install NAME' as an ordinary account, which installs for itself and \
+             needs no such id. For root, start the container with an engine that runs as root, or \
+             with an id map that has these ids.",
+            RUN_ID_BASE + RUN_ID_SLOTS - 1,
+            ranges.first().map_or("", String::as_str),
+            ranges.last().map_or("", String::as_str),
+        );
+    }
+    Ok(slots)
+}
+
+/// Why root cannot run a recipe on the host here ([`mapped_slots`]); None
+/// when it can, and for any other account, which runs them as itself.
+pub(crate) fn root_problem() -> Option<String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    mapped_slots().err().map(|error| format!("{error:#}"))
 }
 
 /// Whether the name service (files, LDAP, sssd, …) knows `id` as a user or a
@@ -118,6 +208,7 @@ fn id_in_use(id: u32, accounts: &BTreeSet<u32>, delegated: &[std::ops::Range<u64
 /// process runs as its id, and no other run directory in `pool` is open to
 /// its group (one an earlier crashed run left open is closed).
 pub(crate) fn take_slot(pool: &Path, own: &Path) -> Result<Slot> {
+    let mapped = mapped_slots()?;
     let slots = pool.join("slots");
     crate::fsx::private_dir(&slots, false)?;
     let accounts: BTreeSet<u32> = account_ids("/etc/passwd")
@@ -128,7 +219,8 @@ pub(crate) fn take_slot(pool: &Path, own: &Path) -> Result<Slot> {
         .into_iter()
         .chain(delegated_ranges("/etc/subgid"))
         .collect();
-    let usable: Vec<u32> = (0..RUN_ID_SLOTS)
+    let usable: Vec<u32> = mapped
+        .into_iter()
         .filter(|slot| !id_in_use(RUN_ID_BASE + slot, &accounts, &delegated))
         .collect();
     if usable.is_empty() {

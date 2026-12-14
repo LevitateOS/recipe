@@ -203,6 +203,99 @@ pub fn eligibility(recipe: &Path, search_path: Option<&Path>) -> Result<Eligibil
     Ok(Eligibility { blocker: None })
 }
 
+/// Where `--execution auto` runs `recipe` itself, `host` or `ginux`, for a
+/// front end; None when it cannot be read.
+pub fn runs_in(recipe: &Path, search_path: Option<&Path>) -> Option<&'static str> {
+    let eligibility = eligibility(recipe, search_path).ok()?;
+    Some(if eligibility.host() { "host" } else { "ginux" })
+}
+
+/// A recipe as [`annotate`] looks it up: where it runs (`runs_in`; None when
+/// that is not known) and the recipes that run before it.
+pub struct Placed {
+    pub runs_in: Option<String>,
+    pub needs: Vec<String>,
+}
+
+impl Placed {
+    /// From a catalog entry (`crate::catalog::entry_of_file`, or an index's).
+    pub fn of_entry(entry: &serde_json::Value) -> Self {
+        let names = |field: &str| {
+            entry[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        Self {
+            runs_in: entry["runs_in"].as_str().map(str::to_owned),
+            needs: [names("deps"), names("build_deps")].concat(),
+        }
+    }
+}
+
+/// Give a catalog entry its `account_reason`: why this account cannot run the
+/// recipe for itself, because the recipe or one it needs runs in a way this
+/// account cannot run recipes ([`account_problem`]); null when it can, and
+/// when nothing is known against it. `runs_here` stays what it is, whether
+/// this computer can run the program at all: root may still install it for
+/// everyone. `find` gives the recipes it needs, by name; one it does not know
+/// decides nothing.
+pub fn annotate(entry: &mut serde_json::Value, find: &dyn Fn(&str) -> Option<Placed>) {
+    entry["account_reason"] = serde_json::Value::Null;
+    let name = entry["name"].as_str().unwrap_or_default().to_owned();
+    let mut seen = std::collections::BTreeSet::from([name.clone()]);
+    let mut pending = vec![(name.clone(), Placed::of_entry(entry))];
+    while let Some((recipe, placed)) = pending.pop() {
+        if let Some(way) = placed.runs_in.as_deref()
+            && let Some(problem) = account_problem(way)
+        {
+            let what = if recipe == name {
+                name
+            } else {
+                format!("{name} needs {recipe}, which")
+            };
+            let why = match way {
+                "ginux" => "runs in Ginux, and this account cannot use Ginux.",
+                _ => "runs on the host, and root cannot do that here.",
+            };
+            entry["account_reason"] = format!("{what} {why}\n{problem}").into();
+            return;
+        }
+        for needed in placed.needs {
+            if seen.insert(needed.clone())
+                && let Some(placed) = find(&needed)
+            {
+                pending.push((needed, placed));
+            }
+        }
+    }
+}
+
+/// Why this account cannot run a recipe that runs in `way` (`host` or
+/// `ginux`), in the words a run would fail with; None when it can. Asked once
+/// per process, Ginux only when a recipe needs it.
+fn account_problem(way: &str) -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static GINUX: OnceLock<Option<String>> = OnceLock::new();
+    static HOST: OnceLock<Option<String>> = OnceLock::new();
+    match way {
+        "ginux" => GINUX.get_or_init(|| {
+            crate::ginux::Ginux::from_env()
+                .and_then(|ginux| ginux.require_privilege())
+                .err()
+                .map(|error| {
+                    let text = format!("{error:#}");
+                    let prefix = format!("{}: ", crate::failure::Category::Startup.prefix());
+                    text.strip_prefix(&prefix).unwrap_or(&text).to_owned()
+                })
+        }),
+        _ => HOST.get_or_init(crate::host::root_problem),
+    }
+    .as_deref()
+}
+
 /// The earliest blocker (by line) in one compiled file; literal imports go to
 /// `modules`. Rhai keeps functions in a hash table, so the earliest line, not
 /// the first one walked, makes the report the same on every run.

@@ -25,7 +25,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::cli::{Cli, Commands};
-use super::commands::{Lookup, history_line, require_sha256, resolve_recipe_path};
+use super::commands::{Lookup, history_line, resolve_recipe_path};
 use super::outcome::{Outcomes, failed_step, past, recipe_ended};
 use super::system_records::{self, Change as Recorded};
 use levitate_recipe::sources::{self, Sources};
@@ -2096,6 +2096,11 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
     if !wanted {
         return Ok(false);
     }
+    // It would hold for the recipes named and not for the rest of the change.
+    anyhow::ensure!(
+        cli.command.approvals().is_empty(),
+        "--approve applies to software installed for one user: a system change also runs the root's effects recipe, and first finishes an earlier change that was cut off, with recipes nobody named. Nothing was started."
+    );
     let recipe = command.context(
         "--system supports install, update, remove, installed, state, updates and history",
     )?;
@@ -2823,9 +2828,6 @@ fn resolve_for(
         return update_path(package, &lookup, &sources, place);
     }
     let path = resolve_recipe_path(recipe, &lookup)?;
-    if let Commands::Install { sha256, .. } = &cli.command {
-        require_sha256(&path, sha256.as_deref())?;
-    }
     Ok(std::fs::canonicalize(path)?)
 }
 

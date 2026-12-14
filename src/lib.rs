@@ -29,6 +29,7 @@
 
 /// What a front end may show about a recipe, read without running it.
 pub mod accounts;
+pub mod approval;
 mod backend;
 mod cancellation;
 pub mod catalog;
@@ -169,6 +170,8 @@ pub struct RecipeEngine {
     /// (`RECIPE_GINUX`, `RECIPE_GINUX_STATE_ROOT`, `RECIPE_GINUX_RUN_ROOT`)
     /// when a recipe of the operation runs in Ginux (`crate::execution`).
     ginux: Option<Ginux>,
+    /// The recipes that may run (`--approve`); None lets every one.
+    approved: Option<approval::Approved>,
     /// Owns `build_dir` when it is a throwaway destination; removed on drop.
     _temporary: Option<tempfile::TempDir>,
 }
@@ -186,6 +189,7 @@ impl RecipeEngine {
             execution: ExecutionOptions::default(),
             state_dir: None,
             ginux: None,
+            approved: None,
             _temporary: None,
         }
     }
@@ -229,6 +233,13 @@ impl RecipeEngine {
     /// (`--keep`). Default is `false`: the install ends with the cleanup step.
     pub fn with_keep(mut self, keep: bool) -> Self {
         self.keep = keep;
+        self
+    }
+
+    /// Run only these recipes: an install, build or download that would run
+    /// another one fails before anything starts ([`approval::Refused`]).
+    pub fn with_approved(mut self, approved: Option<approval::Approved>) -> Self {
+        self.approved = approved;
         self
     }
 
@@ -378,6 +389,7 @@ impl RecipeEngine {
                 dependencies: &no_dependencies,
                 key: "",
                 finish,
+                approved: self.approved.as_ref(),
             },
         )
     }
