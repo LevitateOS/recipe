@@ -379,37 +379,76 @@ impl Ginux {
             let helper = self.helper.display();
             let way_forward = "Run Recipe as root (sudo recipe ...), or install the rule for the \
                  administrators' group with `recipe runtime stage --sudoers GROUP` (GROUP is \
-                 wheel, or sudo on Debian and Ubuntu) or with Recipe's installer, and add \
-                 this user to that group; recipes that start no program run on the host \
-                 without it";
-            match Command::new("sudo")
-                .args(["-n", "-l", "--"])
-                .arg(&self.helper)
-                .args(["--protocol", "1", "--state-root"])
-                .arg(&self.state_root)
-                .arg("--run-root")
-                .arg(&self.run_root)
-                .arg("status")
-                .arg(format!("recipe-{}-probe", unsafe { libc::getuid() }))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-            {
-                Ok(output) if output.status.success() => Ok(()),
-                Ok(output) => Err(format!(
-                    "Ginux runs need root or the sudoers rule {} that lets this user run \
-                     Recipe's guard {helper} through sudo without a password, and this user \
-                     has no such rule. {way_forward}. (sudo said: {})",
-                    crate::runtime::SUDOERS,
-                    tail_text(&output.stderr)
-                )),
-                Err(error) => Err(format!(
-                    "Ginux runs need root or sudo, and sudo cannot be run ({error}). \
-                     Install sudo with the sudoers rule {}, or run Recipe as root. \
-                     {way_forward}",
-                    crate::runtime::SUDOERS
-                )),
+                 wheel, or sudo on Debian and Ubuntu; AcornOS uses the doas rule written by the \
+                 builder) or with Recipe's installer, and add this user to that group; recipes \
+                 that start no program run on the host without it";
+            let probe = |program: &str, list: bool| {
+                let mut command = Command::new(program);
+                if program == "sudo" {
+                    if list {
+                        command.args(["-n", "-l", "--"]);
+                    } else {
+                        command.arg("-n");
+                    }
+                } else {
+                    command.arg("-n");
+                }
+                command
+                    .arg(&self.helper)
+                    .args(["--protocol", "1", "--state-root"])
+                    .arg(&self.state_root)
+                    .arg("--run-root")
+                    .arg(&self.run_root)
+                    .arg("status")
+                    .arg(format!("recipe-{}-probe", unsafe { libc::getuid() }))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+            };
+            if crate::process::find_program("sudo").is_some() {
+                match probe("sudo", true) {
+                    Ok(output) if output.status.success() => Ok(()),
+                    Ok(output) => Err(format!(
+                        "Ginux runs need root or the sudoers rule {} that lets this user run \
+                         Recipe's guard {helper} through sudo without a password, and this user \
+                         has no such rule. {way_forward}. (sudo said: {})",
+                        crate::runtime::SUDOERS,
+                        tail_text(&output.stderr)
+                    )),
+                    Err(error) => Err(format!(
+                        "Ginux runs need root or sudo, and sudo cannot be run ({error}). \
+                         Install sudo with the sudoers rule {}, or run Recipe as root. \
+                         {way_forward}",
+                        crate::runtime::SUDOERS
+                    )),
+                }
+            } else if crate::process::find_program("doas").is_some() {
+                match probe("doas", false) {
+                    Ok(output) => {
+                        let said = tail_text(&output.stderr);
+                        if output.status.success()
+                            || !(said.contains("command not permitted")
+                                || said.contains("Authentication required")
+                                || said.contains("not installed setuid"))
+                        {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "Ginux runs need root or a doas rule that lets this user run \
+                                 Recipe's guard {helper} without a password, and this user has \
+                                 no such rule in /etc/doas.conf. {way_forward}. (doas said: {said})"
+                            ))
+                        }
+                    }
+                    Err(error) => Err(format!(
+                        "Ginux runs need root or doas, and doas cannot be run ({error}). {way_forward}"
+                    )),
+                }
+            } else {
+                Err(format!(
+                    "Ginux runs need root, sudo or doas, and none is available. {way_forward}"
+                ))
             }
         });
         checked
