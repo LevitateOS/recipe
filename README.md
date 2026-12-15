@@ -1,5 +1,10 @@
 # Recipe
 
+Recipe exists because a new version of a program normally reaches you when a
+human maintainer has packaged it. With Recipe you don't wait: your own coding
+agent writes or updates the recipe, you read it, and you install the new version
+the day it is out.
+
 Recipe executes Rhai package recipes (the API 1 format, [`docs/recipe-format.md`](docs/recipe-format.md)).
 A recipe mostly declares what a program is and where it comes from; Recipe
 downloads, checks, unpacks, places files, installs, removes and cleans up. Code
