@@ -397,6 +397,44 @@ fn assert_success(output: &std::process::Output) {
     );
 }
 
+/// What a failed `operation` (`install`, `update`, `remove`) prints on standard
+/// output when its answer is JSON (piped output): exactly one JSON result that
+/// reports each failure (`ok` false, with its `error`) and no success, and
+/// nothing of a finished run (`outputs`). Returns the result.
+fn assert_failure_result(output: &std::process::Output, operation: &str) -> serde_json::Value {
+    assert!(
+        !output.status.success(),
+        "{operation} was reported successful"
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "standard output is not one JSON result ({error}):\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert_eq!(result["schema_version"], 1, "{result}");
+    assert_eq!(result["operation"], operation, "{result}");
+    let outcomes = result["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the result has no outcomes: {result}"));
+    assert!(!outcomes.is_empty(), "{result}");
+    for outcome in outcomes {
+        assert_eq!(
+            outcome["ok"], false,
+            "a failed run reported success: {result}"
+        );
+        assert!(
+            outcome["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{result}"
+        );
+    }
+    assert!(result.get("outputs").is_none(), "{result}");
+    result
+}
+
 // =============================================================================
 // CLI Help and Version Tests
 

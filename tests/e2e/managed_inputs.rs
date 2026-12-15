@@ -232,8 +232,13 @@ fn cli_invalid_worker_cleans_up_the_created_instance() {
 // These cases require a real Ginux and its imported compiler image (header of
 // tests/e2e.rs). Missing prerequisites are failures, never skipped tests.
 fn managed_command(recipes: &Path, operation: &str) -> Command {
+    managed_command_with_work(recipes, operation, E2E_WORK_MAX_BYTES)
+}
+
+/// [`managed_command`] with a work space of `work` (`--work-max-bytes`).
+fn managed_command_with_work(recipes: &Path, operation: &str, work: &str) -> Command {
     require_ginux();
-    let mut command = recipe_command(recipes);
+    let mut command = recipe_command_with_work(recipes, work);
     command
         .env_remove("RECIPE_WORKER")
         .env_remove("RECIPE_INVOCATION")
@@ -432,7 +437,8 @@ fn build(src, out) {
         .replace("ASSET_SIZE", &size.to_string()),
     );
     let selection = format!("asset.iso={}", asset.display());
-    let output = managed_command(&recipes, "install")
+    // The asset is staged into the run's work space: 1 GiB holds its 513 MiB.
+    let output = managed_command_with_work(&recipes, "install", "1G")
         .args(["--input", &selection])
         .output()
         .unwrap();
@@ -444,7 +450,7 @@ fn build(src, out) {
         .unwrap()
         .set_len(16 * 1024 * 1024 * 1024 + 1)
         .unwrap();
-    let rejected = managed_command(&recipes, "install")
+    let rejected = managed_command_with_work(&recipes, "install", "1G")
         .args(["--input", &selection])
         .output()
         .unwrap();
@@ -833,11 +839,7 @@ fn build(src, out) {
 "#;
     write_recipe(&recipes, "check", source);
     let output = managed_command(&recipes, "install").output().unwrap();
-    assert!(!output.status.success());
-    assert!(
-        output.stdout.is_empty(),
-        "failure emitted a successful result"
-    );
+    assert_failure_result(&output, "install");
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     for message in [
         "exit status: 23",
@@ -952,7 +954,7 @@ fn build(src, out) {
 "#;
     write_recipe(&recipes, "check", source);
     let output = managed_command(&recipes, "install").output().unwrap();
-    assert!(!output.status.success() && output.stdout.is_empty());
+    assert_failure_result(&output, "install");
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     // The staged source is not the workload's to replace: refused by the
     // contract (EACCES/EPERM/EROFS) or, if the folders are separate mounts,
@@ -1027,7 +1029,7 @@ fn build(src, out) {
 "#;
     write_recipe(&recipes, "check", source);
     let output = managed_command(&recipes, "install").output().unwrap();
-    assert!(!output.status.success() && output.stdout.is_empty());
+    assert_failure_result(&output, "install");
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostics.contains("os error 13"), "{diagnostics}");
     assert!(

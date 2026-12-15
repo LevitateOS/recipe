@@ -168,7 +168,7 @@ fn build(src, out) {{ {body} }}
             assert!(value["network_usage"].is_object() || value["network_usage"].is_null());
         } else {
             assert!(String::from_utf8_lossy(&result.stderr).contains("NEEDS.outputs"));
-            assert!(result.stdout.is_empty());
+            assert_failure_result(&result, "install");
         }
     }
     let published = std::fs::read_dir(dir.path().join("state/recipe/exports"))
@@ -530,7 +530,7 @@ passthrough()
         "{error}"
     );
     assert!(!error.contains("WORKER_SETUP_EXECUTED"), "{error}");
-    assert!(result.stdout.is_empty());
+    assert_failure_result(&result, "install");
     assert!(!dir.path().join("state/recipe/exports").exists());
     assert!(leaked_instances().is_empty());
 }

@@ -93,8 +93,7 @@ fn cli_checked_command_failure_stops_install_and_retains_diagnostics() {
         &["install", "command-options", "--no-persist-state"],
         &recipes,
     );
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_failure_result(&output, "install");
     assert!(String::from_utf8_lossy(&output.stderr).contains("COMMAND_FAILURE_PRESERVED"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("COMMAND_FAILED_DETAIL"));

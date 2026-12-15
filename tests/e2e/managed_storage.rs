@@ -252,7 +252,7 @@ fn build(src, out) { exec_checked("/usr/bin/truncate", ["-s", "268435456", out])
         ])
         .output()
         .unwrap();
-    assert!(!output.status.success() && output.stdout.is_empty());
+    assert_failure_result(&output, "install");
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostics.contains("exceed"), "{diagnostics}");
     assert!(!dir.path().join("state/recipe/exports").exists());
@@ -296,7 +296,7 @@ fn managed_storage_work_space_full_fails_with_the_storage_message() {
         .arg(dir.path().join("state"))
         .output()
         .unwrap();
-    assert!(!output.status.success() && output.stdout.is_empty());
+    assert_failure_result(&output, "install");
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     assert!(
         diagnostics.contains(
