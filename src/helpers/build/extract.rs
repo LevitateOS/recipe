@@ -522,9 +522,47 @@ fn detect_format(archive: &str) -> Option<&'static str> {
         .map(|(name, _, _)| *name)
 }
 
+/// Detect the format from the first bytes, for files without a known ending
+/// (an `--input NAME=FILE` is staged as `/inputs/NAME`). Compressed data is
+/// taken as a compressed tar; an `.apk` looks like tar.gz here.
+fn sniff_format(archive: &str) -> Option<&'static str> {
+    let mut file = crate::helpers::confine::open_read(Path::new(archive)).ok()?;
+    let mut head = [0u8; 262];
+    let mut n = 0;
+    while n < head.len() {
+        match file.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return None,
+        }
+    }
+    let head = &head[..n];
+    if head.starts_with(&[0x1f, 0x8b]) {
+        Some("tar.gz")
+    } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        Some("tar.xz")
+    } else if head.starts_with(b"BZh") {
+        Some("tar.bz2")
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Some("tar.zst")
+    } else if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        Some("zip")
+    } else if head.starts_with(b"!<arch>\n") {
+        Some("deb")
+    } else if head.len() >= 262 && &head[257..262] == b"ustar" {
+        Some("tar")
+    } else {
+        None
+    }
+}
+
 /// Extract an archive to a specific destination.
 ///
-/// Auto-detects format from filename extension.
+/// The format comes from the filename ending. When the ending tells nothing
+/// (a file given with `--input NAME=FILE` has none), the content decides:
+/// gzip, xz, bzip2 and zstd are taken as compressed tars, plus zip, deb and
+/// plain tar. An `.apk` without its ending looks like tar.gz: name it with
+/// [`extract_with_format`].
 /// Supports every format in [`FORMATS`].
 ///
 /// Uses native Rust libraries - no external tools required.
@@ -535,6 +573,7 @@ fn detect_format(archive: &str) -> Option<&'static str> {
 /// ```
 pub fn extract(archive: &str, dest: &str) -> Result<(), Box<EvalAltResult>> {
     let format = detect_format(archive)
+        .or_else(|| sniff_format(archive))
         .ok_or_else(|| format!("cannot detect archive format: {}", archive))?;
 
     extract_with_format(archive, dest, format)

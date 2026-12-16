@@ -238,3 +238,86 @@ fn cleanup(reason) {{
         assert_failure_result(&output, "install");
     }
 }
+
+#[test]
+fn cli_extract_reads_the_format_of_an_input_given_without_an_ending() {
+    let (_dir, recipes) = create_test_env();
+    let mut tar_bytes = Vec::new();
+    {
+        let mut archive = tar::Builder::new(&mut tar_bytes);
+        let content = b"sniffed payload\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "dir/file.txt", &content[..])
+            .unwrap();
+        archive.finish().unwrap();
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar_bytes).unwrap();
+    std::fs::write(recipes.join("gzipped"), gz.finish().unwrap()).unwrap();
+    let mut xz = xz2::write::XzEncoder::new(Vec::new(), 1);
+    xz.write_all(&tar_bytes).unwrap();
+    std::fs::write(recipes.join("xzipped"), xz.finish().unwrap()).unwrap();
+    std::fs::write(recipes.join("plain"), "not an archive at all\n").unwrap();
+
+    let recipe = |body: &str| {
+        write_recipe(
+            &recipes,
+            "extract-archive",
+            &format!(
+                r#"
+const RECIPE_API = 1;
+const NEEDS = #{{ inputs: #{{ gzipped: "file", xzipped: "file", plain: "file" }}, outputs: #{{ extracted: "directory" }} }};
+fn build(src, out) {{
+    {body}
+}}
+"#
+            ),
+        );
+    };
+    let command = || {
+        let mut command = recipe_command(&recipes);
+        command
+            .args([
+                "install",
+                "extract-archive",
+                "--no-persist-state",
+                "--recipes-path",
+            ])
+            .arg(&recipes);
+        for name in ["gzipped", "xzipped", "plain"] {
+            command
+                .arg("--input")
+                .arg(format!("{name}={}", recipes.join(name).display()));
+        }
+        command
+    };
+
+    recipe(
+        r#"extract(INPUTS.gzipped, join_path(out, "gz")); extract(INPUTS.xzipped, join_path(out, "xz"));"#,
+    );
+    let output = command().output().unwrap();
+    let root = extracted_root(&output);
+    for kind in ["gz", "xz"] {
+        assert_eq!(
+            std::fs::read(root.join(kind).join("dir/file.txt")).unwrap(),
+            b"sniffed payload\n"
+        );
+    }
+
+    recipe(r#"extract(INPUTS.plain, join_path(out, "plain"));"#);
+    let output = command().output().unwrap();
+    assert!(
+        !output.status.success(),
+        "a file that is no archive was unpacked"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot detect archive format"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_failure_result(&output, "install");
+}
