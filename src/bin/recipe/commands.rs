@@ -608,8 +608,7 @@ fn run(cli: Cli) -> Result<()> {
                     let recipe_path = resolve_recipe_path(&recipe, &lookup)?;
                     // Before the deletions: only the named recipe's own
                     // cleanup() runs, those it needs only lose material.
-                    let alone =
-                        require_approved(&engine_options, [recipe_path.as_path()], false);
+                    let alone = require_approved(&engine_options, [recipe_path.as_path()], false);
                     answer_refusal("cleanup", alone, json_output.as_deref(), json)?;
                     let engine = create_engine(&recipe_path, &engine_options)?;
                     let graph =
