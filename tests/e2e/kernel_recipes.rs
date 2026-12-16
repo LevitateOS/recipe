@@ -13,7 +13,12 @@ pub(super) fn copy_kernel_recipes(recipes: &Path) {
         std::fs::copy(source.join(name), recipes.join(name)).unwrap();
     }
     std::fs::create_dir_all(recipes.join("kernel")).unwrap();
-    for name in ["kernel/metadata.rhai", "kernel/make.rhai"] {
+    std::fs::create_dir_all(recipes.join("sources")).unwrap();
+    for name in [
+        "kernel/metadata.rhai",
+        "kernel/make.rhai",
+        "sources/kernel-deps-lock.rhai",
+    ] {
         std::fs::copy(source.join(name), recipes.join(name)).unwrap();
     }
 }
