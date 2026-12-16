@@ -73,7 +73,7 @@ write_file({marker:?}, "SETUP_EXECUTED"); throw "SETUP_EXECUTED";
     let value: serde_json::Value = serde_json::from_slice(&allowed.stdout).unwrap();
     assert_eq!(value["effective"]["memory_mib"], 2048);
     assert_eq!(value["effective"]["network"], serde_json::json!([]));
-    assert_eq!(value["contract"]["catalog"], 2);
+    assert_eq!(value["contract"]["catalog"], 1002);
     assert!(
         !value["contract"]["contract"]["allow"]
             .as_array()
@@ -163,7 +163,7 @@ fn build(src, out) {{ {body} }}
                 "typed bytes"
             );
             assert!(Path::new(value["outputs"]["tree"].as_str().unwrap()).is_dir());
-            assert_eq!(value["contract"]["catalog"], 2);
+            assert_eq!(value["contract"]["catalog"], 1002);
             // No grant, no usage; with a grant the worker reports what it counted.
             assert!(value["network_usage"].is_object() || value["network_usage"].is_null());
         } else {
@@ -485,7 +485,7 @@ print("WORKER_SETUP_EXECUTED");
 fn build(src, out) { write_file(out, "unreachable"); }
 "#,
     );
-    // The request the real coordinator staged (a member of the tar it injects),
+    // The request the real coordinator staged (a member of the inputs tar it injects into /inputs),
     // rewritten to an old version before the real `inject` writes it into the
     // instance; the worker must refuse it before running recipe code.
     let wrapper = ginux_wrapper(
@@ -493,20 +493,23 @@ fn build(src, out) { write_file(out, "unreachable"); }
         "old-transport",
         r#"
 import io, json, tarfile
-if VERB != 'inject': passthrough()
+if VERB != 'inject' or option('--into') != '/inputs': passthrough()
 source = option('--input')
 rewritten = source + '.old-version'
-member = 'inputs/.recipe-request.json'
+member = '.recipe-request.json'
+found = False
 with tarfile.open(source) as old, tarfile.open(rewritten, 'w', format=tarfile.GNU_FORMAT) as new:
     for info in old:
         data = old.extractfile(info).read() if info.isreg() else None
         if info.name == member:
+            found = True
             request = json.loads(data)
             assert request['version'] != 8
             request['version'] = 8
             data = json.dumps(request).encode()
             info.size = len(data)
         new.addfile(info, io.BytesIO(data) if data is not None else None)
+assert found, 'no request in the injected inputs'
 ARGS[ARGS.index('--input') + 1] = rewritten
 passthrough()
 "#,
