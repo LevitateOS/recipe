@@ -336,8 +336,11 @@ fn managed_storage_work_max_bytes_flag_raises_the_declared_work_space() {
 fn managed_storage_inputs_are_sealed_against_proc_fd_paths() {
     // `/inputs` is injected with `--seal`: root's, without write bits. The
     // path deny on `/inputs` is avoided by going through `/proc/self/fd`, so
-    // only the kernel's permission check stands: chmod gets EPERM (not the
-    // owner), a rename inside the sealed folder EACCES, a write open EACCES.
+    // the attempts must still fail: a write open with EPERM or EACCES, chmod
+    // and rename with those or ENOENT (Ginux refuses `/proc/self/fd` paths
+    // that way). ENOENT proves nothing alone, so the program then checks that
+    // the mode is unchanged, the file is still under its name and no `moved`
+    // exists.
     let (dir, recipes) = create_test_env();
     let note = dir.path().join("note.txt");
     std::fs::write(&note, "sealed").unwrap();
@@ -350,7 +353,7 @@ const RECIPE_API = 1;
 const NEEDS = #{ inputs: #{ note: "file" }, outputs: #{ report: "file" } };
 fn build(src, out) {
     let source = join_path(WORK, "seal.c");
-    write_file(source, "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(int c,char**v){int f=open(v[1],O_RDONLY);int d=open(v[2],O_RDONLY|O_DIRECTORY);if(f<0||d<0){perror(\"open\");return 1;}char p[64],a[96],b[96];snprintf(p,sizeof p,\"/proc/self/fd/%d\",f);snprintf(a,sizeof a,\"/proc/self/fd/%d/%s\",d,v[3]);snprintf(b,sizeof b,\"/proc/self/fd/%d/moved\",d);int m=chmod(p,0666);int me=errno;int r=rename(a,b);int re=errno;int w=open(p,O_WRONLY);int we=errno;printf(\"chmod=%d:%s rename=%d:%s write=%d:%s\\n\",m,m?strerror(me):\"ok\",r,r?strerror(re):\"ok\",w,w<0?strerror(we):\"ok\");return !(m&&(me==EPERM||me==EACCES)&&r&&(re==EPERM||re==EACCES)&&w<0&&(we==EPERM||we==EACCES));}\n");
+    write_file(source, "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\nstatic int refused(int e,int enoent){return e==EPERM||e==EACCES||(enoent&&e==ENOENT);}\nint main(int c,char**v){int f=open(v[1],O_RDONLY);int d=open(v[2],O_RDONLY|O_DIRECTORY);if(f<0||d<0){perror(\"open\");return 1;}\nstruct stat before,after,named,moved;if(fstat(f,&before)){perror(\"fstat\");return 1;}\nchar p[64],a[96],b[96];snprintf(p,sizeof p,\"/proc/self/fd/%d\",f);snprintf(a,sizeof a,\"/proc/self/fd/%d/%s\",d,v[3]);snprintf(b,sizeof b,\"/proc/self/fd/%d/moved\",d);\nint m=chmod(p,0666);int me=errno;int r=rename(a,b);int re=errno;int w=open(p,O_WRONLY);int we=errno;\nprintf(\"chmod=%d:%s rename=%d:%s write=%d:%s\",m,m?strerror(me):\"ok\",r,r?strerror(re):\"ok\",w,w<0?strerror(we):\"ok\");\nint same=!fstat(f,&after)&&(after.st_mode&07777)==(before.st_mode&07777);\nint there=!fstatat(d,v[3],&named,AT_SYMLINK_NOFOLLOW)&&named.st_ino==before.st_ino;\nint gone=fstatat(d,\"moved\",&moved,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT;\nprintf(\" mode_same=%d named=%d moved_absent=%d\\n\",same,there,gone);\nreturn !(m&&refused(me,1)&&r&&refused(re,1)&&w<0&&refused(we,0)&&same&&there&&gone);}\n");
     exec_checked("/usr/bin/gcc", [source, "-o", join_path(WORK, "seal")]);
     let name = INPUTS.note.split("/").pop();
     let report = exec_output(join_path(WORK, "seal"), [INPUTS.note, INPUTS.note.sub_string(0, INPUTS.note.len() - name.len() - 1), name]);
@@ -375,7 +378,8 @@ fn build(src, out) {
     assert!(
         report.starts_with("chmod=-1:")
             && report.contains(" rename=-1:")
-            && report.contains(" write=-1:"),
+            && report.contains(" write=-1:")
+            && report.contains(" mode_same=1 named=1 moved_absent=1"),
         "{report}"
     );
     assert_eq!(std::fs::read_to_string(&note).unwrap(), "sealed");

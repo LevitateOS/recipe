@@ -271,9 +271,18 @@ fn cli_kernel_removal_preserves_imported_artifact_tree() {
         let mut command = kernel_command_for_target(&recipes, "remove", recipe, "acorn");
         command.args(["--input", &format!("target={}", artifacts.display())]);
         let (output, result) = invoke_kernel(command, dir.path());
-        assert_success(&output);
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("KERNEL_PREREQUISITE_INSTALL"));
-        assert!(result.unwrap()["outputs"].as_object().unwrap().is_empty());
+        // Never installed here: remove is refused, and touches nothing.
+        assert!(
+            !output.status.success(),
+            "{recipe} removal of a never installed recipe succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("is not installed in this profile"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("KERNEL_PREREQUISITE_INSTALL"), "{stderr}");
+        assert!(result.is_none());
         assert_eq!(
             std::fs::read_to_string(&image).unwrap(),
             "immutable imported image"

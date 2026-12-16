@@ -173,6 +173,14 @@ fn upstream(answer: Option<Answer>) -> Fixture {
     }))
 }
 
+/// A grant on another loopback host for the TCP port of `fixture`: a Ginux
+/// run uses a mirror only when `NEEDS.network` declares its port (real
+/// mirrors share 443 with the upstream), and the fixtures have random ports.
+fn port_of(fixture: &Fixture) -> String {
+    let port = fixture.authority().rsplit_once(':').unwrap().1.to_owned();
+    format!("127.0.0.2:{port}")
+}
+
 /// The recipe `mirrored`: downloads `url` pinned to [`PAYLOAD`] and
 /// publishes it; `network` is its `NEEDS.network`.
 fn mirrored_recipe(recipes: &Path, url: &str, network: &[String]) {
@@ -238,7 +246,7 @@ fn managed_mirror_serves_a_pin_whose_url_answers_404() {
     mirrored_recipe(
         &recipes,
         &format!("{}/payload", upstream.origin),
-        &[upstream.authority()],
+        &[upstream.authority(), port_of(&mirror)],
     );
     let output = install(&recipes, &mirror.mirror_base()).output().unwrap();
     assert_eq!(installed(&output), String::from_utf8_lossy(PAYLOAD));
@@ -288,7 +296,7 @@ fn managed_mirror_replaces_bytes_upstream_changed_under_the_pinned_url() {
     mirrored_recipe(
         &recipes,
         &format!("{}/payload", upstream.origin),
-        &[upstream.authority()],
+        &[upstream.authority(), port_of(&mirror)],
     );
     let output = install(&recipes, &mirror.mirror_base()).output().unwrap();
     assert_eq!(installed(&output), String::from_utf8_lossy(PAYLOAD));
@@ -310,7 +318,7 @@ fn managed_mirror_serves_a_pin_whose_upstream_host_does_not_resolve() {
     mirrored_recipe(
         &recipes,
         "http://retired-upstream.invalid/payload",
-        &["retired-upstream.invalid:80".to_owned()],
+        &["retired-upstream.invalid:80".to_owned(), port_of(&mirror)],
     );
     let output = install(&recipes, &mirror.mirror_base()).output().unwrap();
     assert_eq!(installed(&output), String::from_utf8_lossy(PAYLOAD));
@@ -341,7 +349,7 @@ fn managed_unresolvable_mirror_is_left_out_and_upstream_serves() {
     mirrored_recipe(
         &recipes,
         &format!("{}/payload", upstream.origin),
-        &[upstream.authority()],
+        &[upstream.authority(), "127.0.0.2:443".to_owned()],
     );
     let output = install(&recipes, "https://mirror.invalid/m")
         .output()
@@ -365,7 +373,7 @@ fn managed_mirror_with_wrong_bytes_is_skipped_for_the_next() {
     mirrored_recipe(
         &recipes,
         &format!("{}/payload", upstream.origin),
-        &[upstream.authority()],
+        &[upstream.authority(), port_of(&wrong), port_of(&right)],
     );
     let output = install(
         &recipes,
@@ -385,7 +393,11 @@ fn managed_every_source_failing_lists_each_attempt_and_the_way_forward() {
     let first = Fixture::serve(BTreeMap::new());
     let second = Fixture::serve(BTreeMap::new());
     let url = format!("{}/payload", upstream.origin);
-    mirrored_recipe(&recipes, &url, &[upstream.authority()]);
+    mirrored_recipe(
+        &recipes,
+        &url,
+        &[upstream.authority(), port_of(&first), port_of(&second)],
+    );
     let output = install(
         &recipes,
         &format!("{} {}", first.mirror_base(), second.mirror_base()),
@@ -504,9 +516,9 @@ fn managed_recipe_declaring_eight_hosts_keeps_the_mirror_in_its_own_slot() {
     let (_dir, recipes) = create_test_env();
     let upstream = upstream(None);
     let mirror = mirror_with(PAYLOAD);
-    // Seven more literal endpoints on ports nothing else takes while the
+    // Six more literal endpoints on ports nothing else takes while the
     // listeners live.
-    let reserved = (0..7)
+    let reserved = (0..6)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect::<Vec<_>>();
     let mut network = vec![upstream.authority()];
@@ -515,6 +527,8 @@ fn managed_recipe_declaring_eight_hosts_keeps_the_mirror_in_its_own_slot() {
             .iter()
             .map(|listener| listener.local_addr().unwrap().to_string()),
     );
+    // The eighth grant is the mirror's port, on a host that is not the mirror.
+    network.push(port_of(&mirror));
     assert_eq!(network.len(), 8);
     mirrored_recipe(&recipes, &format!("{}/payload", upstream.origin), &network);
     let output = install(&recipes, &mirror.mirror_base()).output().unwrap();
