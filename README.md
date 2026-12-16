@@ -1172,7 +1172,10 @@ staging, how inputs and outputs are materialized, the rendered Ginux config, a
 Rhai or archive-crate upgrade that changes results; not for a pure speed-up),
 `GINUX_BEHAVIOUR` (bumped when a Ginux change can alter what a workload observes:
 syscall results, root layout, credentials, clocks, signals, the injected and
-extracted archive formats; 2 is the public lifecycle), the coordinator/worker records version, and the Ginux catalog
+extracted archive formats; 2 is the public lifecycle), `TARGET_BEHAVIOUR` (bumped when
+what Recipe does to the target metadata of a tree that crosses from one build into the
+next changes, such as which names stay hardlinks; it enters saved states and the OS
+builder's part keys, not its prebuilt programs'), the coordinator/worker records version, and the Ginux catalog
 and build-base contract digests Recipe pins and checks. `--exact-identity` (or
 `RECIPE_EXACT_IDENTITY=1`) also names the worker's bytes and the four Ginux files'
 (CLI, helper, image tool, runtime) bytes, so

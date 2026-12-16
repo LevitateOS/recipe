@@ -524,6 +524,9 @@ fn snapshot(root: &Path, grant_staging: bool) -> Result<Manifest> {
     let mut entries = BTreeMap::new();
     let mut inodes = HashMap::<(u64, u64), (String, String)>::new();
     let mut to_hash: Vec<(String, PathBuf)> = Vec::new();
+    // Names the loaded manifest recorded as hardlinks whose file here has an
+    // inode of its own (a copied tree), with the target they were recorded to.
+    let mut recorded: Vec<(String, String)> = Vec::new();
     for item in walkdir::WalkDir::new(root)
         .follow_links(false)
         .sort_by_file_name()
@@ -594,6 +597,11 @@ fn snapshot(root: &Path, grant_staging: bool) -> Result<Manifest> {
                 entry.link = Some(first.clone());
             } else {
                 // Hashed below, all files at once across the CPUs.
+                if entry.kind == "hardlink"
+                    && let Some(link) = entry.link.clone()
+                {
+                    recorded.push((rel.clone(), link));
+                }
                 entry.sha256 = None;
                 entry.kind = "file".into();
                 entry.link = None;
@@ -624,6 +632,7 @@ fn snapshot(root: &Path, grant_staging: bool) -> Result<Manifest> {
             entry.sha256 = Some(digest.clone());
         }
     }
+    restore_links(&mut entries, recorded);
     Ok(Manifest {
         version: if manifest.removals.is_empty() { 1 } else { 2 },
         entries,
@@ -632,6 +641,83 @@ fn snapshot(root: &Path, grant_staging: bool) -> Result<Manifest> {
         accounts: manifest.accounts,
         var_seed: manifest.var_seed,
     })
+}
+
+/// Hard links a tree lost by being copied: a tree crosses a build's border as
+/// plain copies, so a name the loaded manifest recorded as a hardlink (with
+/// the target `link`) can have an inode of its own. Names recorded to the same
+/// file form a group with that file, if it is still a file. Within a group,
+/// those that agree in digest, mode, owner and attributes are one file again:
+/// the first (L if it is among them, else the first by name) stays a file and
+/// the others become hardlinks to it; a name changed on purpose stays alone. Only recorded names are linked, never files
+/// of equal content. Entries linked to a name that becomes a hardlink are
+/// pointed at the final file, so no hardlink points at a hardlink.
+fn restore_links(entries: &mut BTreeMap<String, Entry>, recorded: Vec<(String, String)>) {
+    if recorded.is_empty() {
+        return;
+    }
+    let mut groups = BTreeMap::<String, Vec<String>>::new();
+    for (rel, link) in recorded {
+        // A target that is a hardlink through a shared inode: its file.
+        let file = match entries.get(&link) {
+            Some(e) if e.kind == "hardlink" => e.link.clone().unwrap_or(link),
+            _ => link,
+        };
+        groups.entry(file).or_default().push(rel);
+    }
+    let mut converted = HashMap::<String, String>::new();
+    let mut heads = HashSet::<String>::new();
+    for (file, mut names) in groups {
+        names.sort();
+        // The file itself, if it is still one, comes first.
+        if entries.get(&file).is_some_and(|e| e.kind == "file") {
+            names.insert(0, file);
+        }
+        // Names that agree in content and metadata are one file.
+        let mut parts = HashMap::<_, Vec<String>>::new();
+        for name in names {
+            let Some(e) = entries.get(&name).filter(|e| e.kind == "file") else {
+                continue;
+            };
+            let key = (
+                e.sha256.clone(),
+                e.mode,
+                e.uid,
+                e.gid,
+                e.xattrs.clone(),
+                e.user.clone(),
+                e.group.clone(),
+            );
+            parts.entry(key).or_default().push(name);
+        }
+        for (_, part) in parts {
+            let mut head = part[0].clone();
+            // A head that is a member of an earlier group is linked there.
+            if let Some(first) = converted.get(&head) {
+                head = first.clone();
+            }
+            heads.insert(head.clone());
+            for name in part {
+                if name == head || heads.contains(&name) {
+                    continue;
+                }
+                let entry = entries.get_mut(&name).unwrap();
+                entry.kind = "hardlink".into();
+                entry.link = Some(head.clone());
+                converted.insert(name, head.clone());
+            }
+        }
+    }
+    if converted.is_empty() {
+        return;
+    }
+    for entry in entries.values_mut() {
+        if entry.kind == "hardlink"
+            && let Some(first) = entry.link.as_ref().and_then(|l| converted.get(l))
+        {
+            entry.link = Some(first.clone());
+        }
+    }
 }
 
 /// Record a deliberate recipe mode change, independently of staging grants.

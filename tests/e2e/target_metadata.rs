@@ -94,7 +94,8 @@ fn build(src, out) {
     if trim(exec_output("id", ["-u"], #{uid: 1000, gid: 1000})) != "1000" {
         throw "child virtual identity was not selected";
     }
-    if trim(exec_output("id", ["-u"])) != "0" { throw "child changed worker identity"; }
+    // Programs in a Ginux build run as crate::domain::UID (1000), not root.
+    if trim(exec_output("id", ["-u"])) != "1000" { throw "child changed worker identity"; }
     target_extract_tar("/inputs/package", out);
     target_mode(out, "bin/through-alias", 0o5111);
     // Package clients can leave execute-only staging inodes.
@@ -244,4 +245,123 @@ fn build(src, out) {
     .unwrap();
     fs::write(merged.join("usr/bin/helper"), "different binary").unwrap();
     assert!(levitate_recipe::target::write_tar(&merged, std::io::sink()).is_err());
+}
+
+/// A hard link recorded in a tree's target metadata survives the tree being
+/// copied into a second build (names with an inode of their own there), while
+/// a name changed on purpose, and a file that merely has the same bytes, stay
+/// files of their own.
+#[test]
+fn cli_target_metadata_keeps_recorded_hardlinks_across_builds() {
+    let (dir, recipes) = create_test_env();
+    let archive = dir.path().join("package.tar");
+    let mut tar = tar::Builder::new(File::create(&archive).unwrap());
+    for (path, kind, link, data) in [
+        ("usr", tar::EntryType::Directory, None, ""),
+        ("usr/bin", tar::EntryType::Directory, None, ""),
+        ("usr/bin/a", tar::EntryType::Regular, None, "same bytes\n"),
+        ("usr/bin/b", tar::EntryType::Link, Some("usr/bin/a"), ""),
+        ("usr/bin/c", tar::EntryType::Link, Some("usr/bin/a"), ""),
+        (
+            "usr/bin/copy",
+            tar::EntryType::Regular,
+            None,
+            "same bytes\n",
+        ),
+        ("usr/bin/d", tar::EntryType::Regular, None, "set two\n"),
+        ("usr/bin/e", tar::EntryType::Link, Some("usr/bin/d"), ""),
+        ("usr/bin/f", tar::EntryType::Link, Some("usr/bin/d"), ""),
+    ] {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o755);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(0);
+        h.set_entry_type(kind);
+        h.set_size(data.len() as u64);
+        if let Some(link) = link {
+            tar.append_link(&mut h, path, link).unwrap();
+        } else {
+            tar.append_data(&mut h, path, data.as_bytes()).unwrap();
+        }
+    }
+    tar.finish().unwrap();
+    drop(tar);
+    write_recipe(
+        &recipes,
+        "first",
+        r#"
+const RECIPE_API = 1;
+const NEEDS = #{ inputs: #{ "package": "file" }, outputs: #{ rootfs: "directory" } };
+fn build(src, out) {
+    target_extract_tar("/inputs/package", out);
+    target_finalize(out);
+}
+"#,
+    );
+    write_recipe(
+        &recipes,
+        "second",
+        r#"
+const RECIPE_API = 1;
+const NEEDS = #{ inputs: #{ target: "directory" }, outputs: #{ rootfs: "directory" } };
+fn build(src, out) {
+    write_file(join_path(out, "usr/bin/c"), "changed on purpose\n");
+    write_file(join_path(out, "usr/bin/d"), "the first name changed\n");
+    target_finalize(out);
+}
+"#,
+    );
+    let run = |name: &str, input: String| {
+        let json = dir.path().join(format!("{name}.json"));
+        let out = recipe_command(&recipes)
+            .args(["install", name, "--no-persist-state"])
+            .arg("--recipes-path")
+            .arg(&recipes)
+            .arg("--build-dir")
+            .arg(dir.path().join(format!("{name}-work")))
+            .arg("--input")
+            .arg(input)
+            .arg("--json-output")
+            .arg(&json)
+            .output()
+            .unwrap();
+        assert_success(&out);
+        let ctx: serde_json::Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
+        std::path::PathBuf::from(ctx["outputs"]["rootfs"].as_str().unwrap())
+    };
+    let first = run("first", format!("package={}", archive.display()));
+    let second = run("second", format!("target={}", first.display()));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(second.join(".recipe-target-metadata.json")).unwrap())
+            .unwrap();
+    let entries = &manifest["entries"];
+    let kind = |name: &str| entries[format!("usr/bin/{name}")]["kind"].as_str().unwrap();
+    let link = |name: &str| entries[format!("usr/bin/{name}")]["link"].as_str();
+    // One of a and b is the file, the other a hardlink to it.
+    let (file, linked) = if kind("a") == "file" {
+        ("a", "b")
+    } else {
+        ("b", "a")
+    };
+    assert_eq!(kind(file), "file");
+    assert_eq!(kind(linked), "hardlink");
+    assert_eq!(link(linked), Some(format!("usr/bin/{file}").as_str()));
+    assert_eq!(kind("c"), "file");
+    assert_eq!(link("c"), None);
+    assert_eq!(kind("copy"), "file");
+    assert_eq!(link("copy"), None);
+    // The first name of a set changed: it is alone, the others still one file.
+    assert_eq!(kind("d"), "file");
+    assert_eq!(link("d"), None);
+    let (file, linked) = if kind("e") == "file" {
+        ("e", "f")
+    } else {
+        ("f", "e")
+    };
+    assert_eq!(kind(file), "file");
+    assert_eq!(kind(linked), "hardlink");
+    assert_eq!(link(linked), Some(format!("usr/bin/{file}").as_str()));
+    // The manifest still writes a tar.
+    levitate_recipe::target::write_tar(&second, std::io::sink()).unwrap();
 }

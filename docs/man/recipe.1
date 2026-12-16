@@ -802,7 +802,8 @@ Name the worker's and the four Ginux files' bytes in the saved-state identity, o
 top of their declared behaviour versions, so only byte-identical tools reuse
 saved state. Release builds use it. RECIPE_EXACT_IDENTITY=1 selects it too
 (0 or empty does not; any other value is an error). Without it, Recipe and Ginux
-enter the identity by ENGINE_BEHAVIOUR, GINUX_BEHAVIOUR, the worker records version
+enter the identity by ENGINE_BEHAVIOUR, GINUX_BEHAVIOUR, TARGET_BEHAVIOUR (what Recipe does to the
+target metadata of a tree that crosses from one build into the next), the worker records version
 and the pinned Ginux catalog and build-base digests (src/identity.rs, which
 states when each is bumped); inputs, recipe closure, defines, options and the
 root image are always named by content.

@@ -78,6 +78,19 @@ pub const GINUX_BEHAVIOUR: u32 = 2;
 /// ([`declared`]) are unaffected. Bump it with any change to those.
 pub const HOST_BEHAVIOUR: u32 = 1;
 
+/// What Recipe does to the target metadata of a tree that crosses from one
+/// build into the next (a published tree that is the input of a later build,
+/// `crate::target::inspect`): which names stay hardlinks, and which kind, mode,
+/// owner, attribute and digest the manifest then records. It enters
+/// [`Declared`], so saved states and the OS builder's part keys name it, and
+/// not [`ENGINE_BEHAVIOUR`], which the OS builder also puts into the keys of
+/// its prebuilt programs: those are compiled programs, which this does not
+/// change. Bump it with any change to how such a tree's manifest is
+/// completed that can make the next build's output differ; not for a change
+/// that only affects how fast it is made.
+// 1: hard links recorded in a loaded manifest survive a tree copied between builds.
+pub const TARGET_BEHAVIOUR: u32 = 1;
+
 /// The environment variable that selects exact identity in the CLI: `1` on,
 /// `0` or empty off; anything else is an error.
 pub const EXACT_ENV: &str = "RECIPE_EXACT_IDENTITY";
@@ -87,6 +100,7 @@ pub const EXACT_ENV: &str = "RECIPE_EXACT_IDENTITY";
 pub struct Declared {
     pub engine: u32,
     pub ginux: u32,
+    pub target: u32,
     /// The coordinator/worker record version (`RECORDS_VERSION`).
     pub transport: u32,
     /// The Ginux catalog and the build-base contract digests Recipe pins and
@@ -101,6 +115,7 @@ impl Declared {
         Self {
             engine: ENGINE_BEHAVIOUR,
             ginux: GINUX_BEHAVIOUR,
+            target: TARGET_BEHAVIOUR,
             transport: crate::worker::records::RECORDS_VERSION,
             catalog: crate::needs::contract::pins().catalog,
             base_digest_offline: crate::needs::contract::pins().base_digest_offline,
@@ -114,8 +129,14 @@ impl Declared {
 pub fn declared() -> String {
     let d = Declared::current();
     format!(
-        "recipe-engine-{} ginux-{} transport-{} catalog-{} base-{}-{}",
-        d.engine, d.ginux, d.transport, d.catalog, d.base_digest_offline, d.base_digest_network
+        "recipe-engine-{} ginux-{} target-{} transport-{} catalog-{} base-{}-{}",
+        d.engine,
+        d.ginux,
+        d.target,
+        d.transport,
+        d.catalog,
+        d.base_digest_offline,
+        d.base_digest_network
     )
 }
 
