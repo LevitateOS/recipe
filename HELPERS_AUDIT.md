@@ -107,6 +107,7 @@ facts. An interrupted step starts again from its beginning; there is no `save`,
 | `target_finalize` | `helpers/target.rs` | `target_finalize(root) -> ()` | Resolve target accounts and bind final payload bytes to the target metadata manifest; run after recipe policy. |
 | `target_finalize` | `helpers/target.rs` | `target_finalize(root, #{ owners: "apply", accounts: [lines], seed: "var" }) -> ()` | What Recipe does itself to every `system` output (a recipe does not call it on one). For such a tree: keep owner names for the root the system change writes, keep `var/` as state seeds (created there only where missing, never owned), and declare sysusers.d `u`/`g`/`m` lines to create there with the tree's own `usr/lib/sysusers.d` accounts. |
 | `target_mode` | `helpers/target.rs` | `target_mode(root, relative_path, mode:int) -> ()` | Set intended target permissions independently of writable staging grants. |
+| `target_owner` | `helpers/target.rs` | `target_owner(root, relative_path, user:String, group:String) -> ()` | Set intended target owner and group names (empty leaves one as it is); resolved against the target's account files at finalization or apply. |
 | `target_move` | `helpers/target.rs` | `target_move(root, from, to) -> ()` | Move a file of the tree to a free path, with its recorded metadata. |
 | `tree_text` | `helpers/tree.rs` | `tree_text(tree, path) -> String` | The text of a packaged file in `tree`; fails naming the file when the packages no longer ship it. |
 | `trim` | ``helpers/util/string.rs`` | `trim(s) -> String` |  |

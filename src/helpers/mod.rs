@@ -335,6 +335,16 @@ pub fn register_all(engine: &mut Engine, programs: bool) {
         "target_mode",
         |root: &str, path: &str, mode: i64| target::mode(&write(root)?, path, mode)
     );
+    helper!(
+        engine,
+        "target_owner",
+        |root: &str, path: &str, user: &str, group: &str| target::set_owner(
+            &write(root)?,
+            path,
+            user,
+            group
+        )
+    );
     helper!(engine, "target_remove", |root: &str, path: &str| {
         target::remove(&write(root)?, path)
     });

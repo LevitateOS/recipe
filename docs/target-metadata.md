@@ -53,6 +53,10 @@ The native recipe helpers are:
 - `target_mode(root, relative_path, mode)`: set intended target permissions while
   keeping staging readable/writable. Use this for deliberate mode overrides; the
   mode of a `FILES` entry and of `put` goes into the manifest the same way.
+- `target_owner(root, relative_path, user, group)`: set intended target owner
+  and group names; an empty string leaves the owner or group as it is. Names
+  resolve against the target's account files at `target_finalize`, or at apply
+  for a system output.
 - `target_remove(root, relative_path)`: remove an output member and record an
   explicit intended removal in manifest version 2. The system consumer permits
   it only for paths previously owned by this producer; it never grants deletion

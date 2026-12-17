@@ -723,6 +723,32 @@ fn restore_links(entries: &mut BTreeMap<String, Entry>, recorded: Vec<(String, S
 /// Record a deliberate recipe mode change, independently of staging grants.
 pub fn set_mode(root: &Path, path: &Path, mode: u32) -> Result<PathBuf> {
     ensure!(mode <= 0o7777, "invalid target mode");
+    set_entry(root, path, |entry| entry.mode = mode)
+}
+
+/// Record intended owner and group names for a path, resolved against the
+/// root's account files at finalization (or at apply for a system output).
+pub fn set_owner(
+    root: &Path,
+    path: &Path,
+    user: Option<&str>,
+    group: Option<&str>,
+) -> Result<PathBuf> {
+    set_entry(root, path, |entry| {
+        if let Some(user) = user {
+            entry.user = Some(user.to_owned());
+        }
+        if let Some(group) = group {
+            entry.group = Some(group.to_owned());
+        }
+    })
+}
+
+fn set_entry(
+    root: &Path,
+    path: &Path,
+    change: impl FnOnce(&mut Entry),
+) -> Result<PathBuf> {
     let path = relative(path)?;
     let resolved = resolve_member(root, &path)?;
     let rel = resolved.strip_prefix(root)?;
@@ -732,7 +758,7 @@ pub fn set_mode(root: &Path, path: &Path, mode: u32) -> Result<PathBuf> {
         .entries
         .remove(&name)
         .unwrap_or(current(&root.join(rel))?);
-    entry.mode = mode;
+    change(&mut entry);
     manifest.entries.insert(name, entry);
     save(root, &manifest)?;
     Ok(resolved)

@@ -556,6 +556,23 @@ pub fn mode(root: &str, path: &str, mode: i64) -> Result<(), Box<EvalAltResult>>
     })())
 }
 
+pub fn set_owner(
+    root: &str,
+    path: &str,
+    user: &str,
+    group: &str,
+) -> Result<(), Box<EvalAltResult>> {
+    recipe_result((|| {
+        target::set_owner(
+            Path::new(root),
+            Path::new(path),
+            (!user.is_empty()).then_some(user),
+            (!group.is_empty()).then_some(group),
+        )?;
+        Ok(())
+    })())
+}
+
 pub fn finalize(root: &str) -> Result<(), Box<EvalAltResult>> {
     recipe_result(target::finalize(Path::new(root)))
 }
