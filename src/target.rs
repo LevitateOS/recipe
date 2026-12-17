@@ -744,11 +744,7 @@ pub fn set_owner(
     })
 }
 
-fn set_entry(
-    root: &Path,
-    path: &Path,
-    change: impl FnOnce(&mut Entry),
-) -> Result<PathBuf> {
+fn set_entry(root: &Path, path: &Path, change: impl FnOnce(&mut Entry)) -> Result<PathBuf> {
     let path = relative(path)?;
     let resolved = resolve_member(root, &path)?;
     let rel = resolved.strip_prefix(root)?;
