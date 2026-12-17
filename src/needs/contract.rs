@@ -54,15 +54,15 @@ impl RuntimeKind {
             // catalog lacks `execveat` (322), `sigaltstack` (131) and `sched_getaffinity` (204),
             // which a `syscall.*` allow must admit for a Rust toolchain to run its worker; 1002
             // adds them without changing the base catalog 2 or any selector.
-            // Derived for catalog 1002 against LevitateOS/ginux 127eabd7, twice and independently
+            // Derived for catalog 1002 against LevitateOS/ginux 223de663, twice and independently
             // with the same results: Recipe's `inspect` on a recipe without and one with
             // `NEEDS.network`, whose "build-base digest changed" error reported the offline and
             // network digests, and a by-hand render of `inspection_config` validated with
             // `ginux validate`. Port lists do not change the digest.
             RuntimeKind::PublicLifecycle => &Pins {
                 catalog: 1002,
-                base_digest_network: "e1caa1c696f8f2e6f63ae46cb65368e282aaccd000313edec2ab6a3a197514da",
-                base_digest_offline: "32f20da74ff995f4cb15990d1b57c7f8a07cba293be459fce2841f37ff78ec00",
+                base_digest_network: "650aff8b0729d2222043e8a77fe0e4267ee3340ef95efe1a7a4cbb74a93c901e",
+                base_digest_offline: "4a89d21e5b8311440351d9ad392b31a85914664733ce254cb6d5a541890985b0",
             },
         }
     }
