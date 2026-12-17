@@ -30,49 +30,8 @@ const MAX_IMPORT_DEPTH: usize = 16;
 const MAX_INPUT_ENTRIES: u64 = 100_000;
 
 /// The input name of the root of a system change, which Recipe gives the
-/// root's effects recipe read-only (README, "Root effects").
+/// root's effects recipe as it is ([`ExtraInput::live`]).
 pub(crate) const SYSTEM_ROOT_INPUT: &str = "root";
-
-/// Folders of a [`SYSTEM_ROOT_INPUT`] that are not staged.
-///
-/// The top-level ones are run-time data, mount points, home folders and the
-/// boot partition. The effects recipe reads only `etc/`, `usr/` and the root's
-/// loader and libraries; these may be large (a whole desktop's `var/`), change
-/// while they are read (`var/log`, mounted `proc`, `sys`, `dev`), or hold this
-/// very run's scratch pool (`var/tmp` of an installer's target).
-///
-/// The deeper ones hold nothing a cache is made from, and are half of a
-/// desktop. A run's programs see them only below `/inputs/root`, where none
-/// looks: locales and modules are looked up under the run's own `/usr`.
-/// `usr/lib/recipe` (Recipe's profile, its receipt) is out so that a change of
-/// the profile alone cannot change a cache ([`crate::system::Plan::beyond_profile`]).
-/// Before a folder is added: no link in `usr/share/icons`, `fonts`, `mime`,
-/// `applications` or the library folders may lead into it, or the icon cache
-/// loses a name. Alpine's firefox has such icons, so `usr/lib/firefox` is
-/// staged; Fedora's has none.
-const SYSTEM_ROOT_LEFT_OUT: [&str; 21] = [
-    "var",
-    "boot",
-    "home",
-    "root",
-    "tmp",
-    "run",
-    "proc",
-    "sys",
-    "dev",
-    "mnt",
-    "media",
-    "srv",
-    "lost+found",
-    "lib/firmware",
-    "usr/lib/firmware",
-    "usr/lib/locale",
-    "usr/lib/modules",
-    "usr/lib/recipe",
-    "usr/lib64/firefox",
-    "usr/share/locale",
-    "usr/share/recipe",
-];
 
 /// Extra directory inputs that are whole filesystem trees: absolute links in
 /// them resolve within the tree, and no `.git` or `target` is left out as in a
@@ -82,46 +41,6 @@ fn filesystem_tree(name: &str) -> bool {
         || name == crate::domain::DEPENDENCY_INPUT
         || name.starts_with(&format!("{}/", crate::domain::DEPENDENCY_INPUT))
         || name == crate::domain::DEPENDENCY_TOOLS
-}
-
-/// Whether `entry` of the [`SYSTEM_ROOT_INPUT`] at `root` is left out, the one
-/// rule for what of a system root is staged. A folder of
-/// [`SYSTEM_ROOT_LEFT_OUT`] is, but only a real folder: a link in its place
-/// (`lib -> usr/lib`) is kept, as the effects recipe finds the loader through
-/// it. So is what the secret-bearing guard refuses (`etc/pki/tls/cert.pem`, a
-/// link to the CA bundle; a host's private keys): a whole root is never
-/// refused for its key material, and the effects recipe reads none of it.
-fn left_out_of_system_root(root: &Path, entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return false;
-    }
-    if entry.file_type().is_dir()
-        && entry.path().strip_prefix(root).is_ok_and(|relative| {
-            SYSTEM_ROOT_LEFT_OUT
-                .iter()
-                .any(|folder| relative == Path::new(folder))
-        })
-    {
-        return true;
-    }
-    reject_secret_bearing_host(entry.path(), SYSTEM_ROOT_INPUT).is_err()
-}
-
-/// The bytes and the files a run given the system root `root` copies
-/// ([`SYSTEM_ROOT_INPUT`]).
-pub fn system_root_size(root: &Path) -> Result<(u64, u64)> {
-    let (mut bytes, mut files) = (0, 0);
-    for entry in walkdir::WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|entry| !left_out_of_system_root(root, entry))
-    {
-        let entry = entry?;
-        if entry.file_type().is_file() {
-            bytes += entry.metadata()?.len();
-            files += 1;
-        }
-    }
-    Ok((bytes, files))
 }
 
 /// Kind and link bytes participate in the retained input identity.
@@ -158,6 +77,10 @@ pub struct ExtraInput {
     pub name: String,
     /// Host file to stage at `/inputs/{name}`.
     pub path: PathBuf,
+    /// A whole system root, given to its effects recipe where it is: never
+    /// read, hashed or copied here (`crate::host::root_view` shows it to the
+    /// run). What such a run makes is never kept as a result for its inputs.
+    pub live: bool,
 }
 
 /// Discovery result consumed by [`super::prepare_invocation`][crate::inputs].
@@ -217,18 +140,17 @@ pub fn discover_inputs(
     for extra in extra_inputs {
         crate::domain::validate_input_name(&extra.name)?;
         let meta = std::fs::symlink_metadata(&extra.path)?;
+        if extra.live {
+            continue;
+        }
         if meta.is_dir() {
             let filesystem_tree = filesystem_tree(&extra.name);
-            let system_root = extra.name == SYSTEM_ROOT_INPUT;
             let mut links = HashMap::new();
             for entry in walkdir::WalkDir::new(&extra.path)
                 .follow_links(false)
                 .sort_by_file_name()
                 .into_iter()
                 .filter_entry(|entry| {
-                    if system_root {
-                        return !left_out_of_system_root(&extra.path, entry);
-                    }
                     filesystem_tree
                         || entry.depth() != 1
                         || !matches!(entry.file_name().to_str(), Some(".git" | "target"))

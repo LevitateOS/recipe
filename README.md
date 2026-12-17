@@ -221,37 +221,28 @@ package's previous files (they are caches other programs regenerate in place, so
 administrator-edit check does not apply to them). That recipe rebuilds whole-root caches (GSettings schemas,
 GIO modules, pixbuf loaders, MIME and icon caches, fonts, desktop database, ...),
 which package scripts would have rebuilt; the OS provides it. A change of the
-profile alone does not run it: no such cache is made from the profile, which is not
-in the recipe's input either. Its contract:
+profile alone does not run it: no such cache is made from the profile. Its contract:
 
 - it receives the root, read-only, as its input `root`
-  (`NEEDS.inputs: #{ root: "directory" }`, as `INPUTS.root`; the system scope
-  passes it with `--effects-root ROOT`), without the root's top-level folders
-  `var`, `boot`, `home`, `root`, `tmp`, `run`, `proc`, `sys`, `dev`, `mnt`,
-  `media`, `srv` and `lost+found`, and without these large folders that no
-  cache is made from: `usr/lib/recipe`, `usr/share/recipe`, `usr/lib/firmware`,
-  `lib/firmware`, `usr/lib/modules`, `usr/lib/locale`, `usr/share/locale` and
-  `usr/lib64/firefox` (`SYSTEM_ROOT_LEFT_OUT` in `src/inputs/discover.rs`; an
-  effects recipe that needs one of them needs it taken off that list first).
-  It runs where its helpers put it (in Ginux when it runs the root's own
-  programs). Everything else (the rest of `usr`, `etc`, and of `lib`, `bin`,
-  `sbin` where they are folders) is copied into the run as for any input (the
-  public Ginux lifecycle has no read-only bind, so each run costs the size of
-  those files in time, and several times that size in disk under Recipe's
-  state folder while it runs; Recipe prints the size before it starts copying),
-  with every file hashed, without files the secret-bearing guard refuses, such
-  as key material and `etc/pki/tls/cert.pem`, and with the top-level files; top-level links
-  (`lib -> usr/lib`) are kept as links. A file system mounted below one of
-  those folders is not in it. The recipe cannot change the root: it only ever
-  sees the copy, and runs as Ginux's unprivileged host user (uid 65534 on the
-  host), so files the root keeps from other users (`etc/shadow`, host keys)
-  cannot be read. The run is an ordinary run: it keeps its state unless
-  `--no-persist-state` is given;
+  (`NEEDS.inputs: #{ root: "directory" }`, as `INPUTS.root`): the real root, where it
+  is. Nothing of it is copied, hashed or archived;
+- it runs on the host, and it is the one recipe that may start programs there, with
+  `exec`, `exec_checked` and `exec_output` and only programs of that root, named by
+  their path in it. They are the system's own programs, so Ginux, which is for
+  foreign ones, takes no part. The worker and what it starts run under the uid of a
+  host run (see "Execution modes"), so files the root keeps from other users
+  (`etc/shadow`, host keys) cannot be read; they can open no socket; and they run in
+  a mount namespace of their own, in which the root and the running system are
+  read-only and only the run's work and output folders are writable;
+- where the kernel refuses that namespace (a container without the privilege to
+  mount), Recipe says so and runs the programs on the root itself: the uid still
+  keeps everything root owns from them, but not a folder everyone may write;
+- nothing else gets this right. `--system` asks for it (`--effects-root ROOT`, which
+  it passes itself), and Recipe refuses it unless it runs as root and the recipe is
+  that root's own `/usr/lib/recipe/effects.rhai`, one file that root owns and nobody
+  else may write;
 - it returns one `system` output (Recipe finishes the tree), holding only the
-  cache files; it has no runtime `deps`; it declares `const RERUN = true;`;
-- it runs the root's own tools, so it declares `NEEDS.runtime: "minimal"`: its
-  Ginux root is unpacked from the minimal runtime image (a shell, coreutils,
-  findutils, sed and grep, about 8 MB) instead of the 1.3 GB compiler image;
+  cache files; it has no `deps`; it declares `const RERUN = true;`;
 - `system-effects` is in the receipt but not listed by `installed`, cannot be
   removed by itself, and no recipe may take the name;
 - its `system` output may be empty (a root with nothing to rebuild): that is a success;
@@ -752,8 +743,7 @@ own work space, `NEEDS.work_max_bytes`, default 16 GiB; on a host without
 overlay mounts the run is not capped and Recipe says so), **network grants
 are per port** on the shared host network (a program can reach any address on a
 granted port, and nothing caps its connections or bytes; only Recipe's own
-downloads are held to the declared `HOST:PORT` and the byte cap), and live
-system roots are copied, not bound.
+downloads are held to the declared `HOST:PORT` and the byte cap).
 
 The state of the migration (what is written, what has been run) is in
 [the migration plan](docs/ginux-public-lifecycle-migration.md), section 6.
@@ -780,7 +770,8 @@ anything runs:
   (`NEEDS.network_max_bytes` with Recipe's allowance, docs/recipe-format.md 2.1); the
   program helpers are not registered at all; and a seccomp filter refuses
   `execve` and new processes. The run's inputs, work folder and output are host
-  directories there.
+  directories there. A root's effects recipe is the one exception: it runs here and
+  starts that root's own programs ("Root effects" above).
 - **In Ginux.** Everything else runs in a Ginux domain exactly as before.
 
 The helpers that put a recipe in Ginux are `exec`, `exec_checked`,
@@ -861,7 +852,7 @@ stops when one is set and names its replacement.
 | `RECIPE_OUTPUT_TIMEOUT_SECS` | How long a worker may go without finishing an output line. |
 
 A recipe that declares `NEEDS.runtime: "minimal"` (one whose programs are the tools of
-a root it is given, such as a root's effects recipe) runs in the minimal runtime image
+a root it is given) runs in the minimal runtime image
 instead: a few megabytes of the same Rocky base with a shell, GNU coreutils, findutils,
 sed and grep (`bootstrap/ginux-minimal-image.json`). `RECIPE_MINIMAL_IMAGE` and
 `RECIPE_MINIMAL_IMAGE_LAYOUT` select it as the two variables above select the full

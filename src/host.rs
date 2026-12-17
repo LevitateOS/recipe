@@ -41,8 +41,12 @@
 //!   1024 descriptors, and files no larger than `NEEDS.storage_max_bytes`
 //!   when that is set (RLIMIT_FSIZE; SIGXFSZ is ignored, so the write fails
 //!   instead of killing the worker).
+//! - The effects recipe of a system root is the one run that may start
+//!   programs: that root's own, which it sees read-only (`root_view`), with
+//!   no socket to open (`crate::worker`).
 
 mod identity;
+mod root_view;
 mod snapshot;
 
 use identity::{Gate, Limits};
@@ -135,10 +139,20 @@ fn run_inner(
     root.to_str()
         .context("the host run directory is not UTF-8")
         .map_err(startup)?;
+    // The root whose effects recipe this is (`crate::system::check_effects_recipe`).
+    let system_root = invocation
+        .inputs
+        .iter()
+        .find(|input| input.live)
+        .map(|input| input.path.canonicalize())
+        .transpose()
+        .map_err(|e| startup(e.into()))?;
     let request = crate::launch::request(
         prepared,
         invocation,
-        Some(crate::worker::records::HostRun {}),
+        Some(crate::worker::records::HostRun {
+            system_root: system_root.is_some(),
+        }),
         offline_cache_text().map_err(startup)?,
     );
     crate::inputs::stage_inputs(prepared, &inputs, &request).map_err(startup)?;
@@ -148,6 +162,10 @@ fn run_inner(
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))
             .map_err(|e| startup(e.into()))?;
     }
+    let view = match &system_root {
+        Some(system) => root_view::RootView::prepare(&root, system).map_err(startup)?,
+        None => None,
+    };
     crate::inputs::seal_inputs(&inputs).map_err(startup)?;
     let worker = crate::inputs::worker_binary().map_err(startup)?;
     let worker_digest = if options.execution.exact_identity {
@@ -220,7 +238,7 @@ fn run_inner(
     command
         .args(crate::domain::WORKER_HOST_ARGS)
         .env_clear()
-        .envs(environment(&root, &invocation_id))
+        .envs(environment(&root, &invocation_id, system_root.is_some()))
         .current_dir(root.join(crate::domain::WORK.trim_start_matches('/')))
         .process_group(0)
         .stdin(Stdio::null())
@@ -231,8 +249,18 @@ fn run_inner(
         memory: options.execution.memory_mib.saturating_mul(1024 * 1024),
         file_size: options.execution.storage_max_bytes,
     };
+    let root_run = system_root.is_some();
     unsafe {
-        command.pre_exec(move || identity::enter_worker_identity(identity, parent, limits));
+        command.pre_exec(move || {
+            if root_run {
+                // Its programs write files a system change installs.
+                libc::umask(0o022);
+            }
+            if let Some(view) = &view {
+                view.enter()?;
+            }
+            identity::enter_worker_identity(identity, parent, limits)
+        });
     }
     let mut worker_diagnostics = File::create(diagnostics.file(crate::invocation_log::WORKER_LOG))?;
     let mut child = command.spawn().map_err(|error| {
@@ -473,7 +501,7 @@ pub(crate) fn offline_cache_text() -> Result<Option<String>> {
         .transpose()
 }
 
-fn environment(root: &Path, invocation_id: &str) -> Vec<(String, String)> {
+fn environment(root: &Path, invocation_id: &str, system_root: bool) -> Vec<(String, String)> {
     let local = |path: &str| {
         root.join(path.trim_start_matches('/'))
             .to_string_lossy()
@@ -487,6 +515,13 @@ fn environment(root: &Path, invocation_id: &str) -> Vec<(String, String)> {
         "/usr/bin".into(),
         "/bin".into(),
     ]);
+    if system_root {
+        // What its programs start by name is the root's too.
+        let system = root_view::point(root);
+        path = ["usr/bin", "usr/sbin"]
+            .map(|dir| system.join(dir).to_string_lossy().into_owned())
+            .into();
+    }
     vec![
         ("PATH".into(), path.join(":")),
         (

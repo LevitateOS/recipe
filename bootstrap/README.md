@@ -121,12 +121,9 @@ does not have. The result is about 9 MB in about 110 members, against 1.3 GB for
 compiler image.
 
 A recipe declares `NEEDS.runtime: "minimal"` to run in it: one whose own programs are
-only the tools of a root it is given, programs it downloads or Recipe's helpers. The root effects recipe of LevitateOS and AcornOS
-(`distro/builder/os-recipes/root-effects.rhai`) is such a recipe: it runs the root's
-own cache tools through the root's loader, and of its own uses `sh`, `ls`, `cp`, and
-in `icon_cache_inputs` GNU `find`, `sort`, `sed`, `xargs`, `realpath`, `paste` and
-`sha256sum`. A tool added to such a recipe must be in this list; add it with the
-libraries its `DT_NEEDED` entries name (`readelf -d`).
+only the tools of a root it is given, programs it downloads or Recipe's helpers.
+A tool added to such a recipe must be in this list; add it with the libraries its
+`DT_NEEDED` entries name (`readelf -d`).
 
 [`minimal-runtime.json`](minimal-runtime.json) pins its output's manifest digest as
 `image_digest`, in the form of `product-ci.json`, with no downloaded inputs besides the

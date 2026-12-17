@@ -66,6 +66,10 @@ impl Runner<'_> {
         }
         let install = operation == crate::worker::records::Operation::Install;
         let builds = operation.builds();
+        let system_root = invocation.inputs.iter().find(|input| input.live);
+        if let Some(root) = system_root {
+            crate::system::check_effects_recipe(&root.path, &all)?;
+        }
         // Compared with what `all` was read from; `run_single` refuses a
         // recipe that is no longer that.
         if let Some(approved) = invocation.approved {
@@ -126,6 +130,11 @@ impl Runner<'_> {
                 crate::execution::Placement {
                     host: true,
                     reason: "latest() runs on the host".into(),
+                }
+            } else if system_root.is_some() {
+                crate::execution::Placement {
+                    host: true,
+                    reason: "runs on the host (with the programs of the root it is given)".into(),
                 }
             } else {
                 let eligibility =
@@ -266,6 +275,7 @@ impl Runner<'_> {
                                 dependency.name
                             ),
                             path: path.clone(),
+                            live: false,
                         });
                         if kind == crate::needs::PathKind::Directory && name == "tools" {
                             crate::target::merge_tree(&path, &tools)?;
@@ -276,10 +286,12 @@ impl Runner<'_> {
                     crate::inputs::ExtraInput {
                         name: crate::domain::DEPENDENCY_INPUT.into(),
                         path: dependencies,
+                        live: false,
                     },
                     crate::inputs::ExtraInput {
                         name: crate::domain::DEPENDENCY_TOOLS.into(),
                         path: tools,
+                        live: false,
                     },
                 ]);
                 internal.extend(product_inputs);
@@ -312,7 +324,9 @@ impl Runner<'_> {
                 // latest() and cleanup("manual") see no kept files and keep
                 // nothing: no saved files are restored into their run, and
                 // none are kept after it.
+                // The state key does not cover a system root.
                 persist_state: invocation.persist_state
+                    && system_root.is_none()
                     && !matches!(
                         operation,
                         crate::worker::records::Operation::Latest

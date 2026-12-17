@@ -168,7 +168,7 @@ anyone but root runs a recipe in Ginux. It also lists the image in the guard's
 root-owned allowlist `/usr/libexec/recipe/runtime-images`, without which the
 guard refuses the image for every caller except root.
 
-A recipe with `NEEDS.runtime: "minimal"` (a root's effects recipe) runs in the minimal
+A recipe with `NEEDS.runtime: "minimal"` runs in the minimal
 runtime image (`bootstrap/README.md`, "Minimal runtime image"). Select it the same way,
 or leave it out and such a recipe runs in the image above:
 

@@ -179,10 +179,16 @@ fn argv_command(
         .and_then(|vars| vars.clone().try_cast::<rhai::Map>())
         .and_then(|vars| vars.get("PATH").cloned())
         .and_then(|value| value.into_string().ok());
+    let resolved = crate::helpers::confine::program(program)?;
     let mut command = crate::process::program_command(
-        program,
+        &resolved,
         explicit_path.as_deref().map(std::ffi::OsStr::new),
     );
+    if crate::domain::system_root().is_some() {
+        use std::os::unix::process::CommandExt;
+        command.arg0(program);
+        end_with_worker(&mut command);
+    }
     command.args(args.into_iter().map(|value| value.to_string()));
     for (key, value) in options {
         match key.as_str() {
@@ -227,6 +233,24 @@ fn argv_command(
         }
     }
     Ok(command)
+}
+
+/// Have the kernel kill the program when this worker dies, which in a host run
+/// no supervisor does.
+fn end_with_worker(command: &mut Command) {
+    let worker = std::process::id();
+    // SAFETY: prctl, getppid and _exit are async-signal-safe, as pre_exec needs.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != worker {
+                libc::_exit(125);
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Execute argv with optional cwd/env; return status and throw on execution errors.

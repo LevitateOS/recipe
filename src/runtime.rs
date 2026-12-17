@@ -91,7 +91,7 @@ pub fn refuse_gone_variables() -> Result<()> {
 /// tools, about 1.3 GB). `Minimal` is a few megabytes of the same Rocky base:
 /// a shell, GNU coreutils, findutils, sed and grep and the libraries they load
 /// (`bootstrap/ginux-minimal-image.json`), for a run whose own programs are
-/// the tools of a root it is given, such as a root's effects recipe. A recipe
+/// the tools of a root it is given. A recipe
 /// asks for it with `NEEDS.runtime: "minimal"`; every other recipe runs in
 /// the full image. Each image is a one-layer OCI image named by its manifest
 /// digest (`local/recipe-compiler@sha256:<manifest>`), imported into Ginux's

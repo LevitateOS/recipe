@@ -141,7 +141,7 @@ as far as each can (the limits below say how far); callers can only narrow it.
 | `runtime` | `"minimal"`, or left out: the image a Ginux run is unpacked from (below) |
 
 `runtime: "minimal"` is for a recipe whose own programs are the tools of a root
-it is given (a root's effects recipe): its Ginux root is unpacked from the
+it is given: its Ginux root is unpacked from the
 minimal runtime image, a shell, GNU coreutils, findutils, sed and grep with
 their libraries and what the Recipe worker needs for itself and its downloads
 (about 9 MB), instead of the full compiler image (about 1.3 GB).
@@ -605,14 +605,8 @@ const RERUN = true;
 The recipe is run every time it is asked for; a result is never reused and
 it is never "built". Only `root-effects` needs it: it rebuilds a root's
 caches after every system change that went beyond Recipe's profile. Its input
-`root` is that root (`--effects-root ROOT`): the root's top-level folders (but
-`var`, `boot`, `home`, `root`, `tmp`, `run`, `proc`, `sys`, `dev`, `mnt`,
-`media`, `srv`, `lost+found`, and without `usr/lib/recipe`, `usr/share/recipe`,
-`usr/lib/firmware`, `lib/firmware`, `usr/lib/modules`, `usr/lib/locale`,
-`usr/share/locale`, `usr/lib64/firefox`) are copied under `/inputs/root` like any input (the public Ginux
-lifecycle has no read-only bind), its top-level links are kept and its
-top-level files copied too; such a run keeps its state like any other run
-(README, "Root effects").
+`root` is that root itself, read-only, and it runs on the host with that root's
+own programs (README, "Root effects").
 
 ### 2.11 `deps`, `build_deps`
 
@@ -1817,7 +1811,7 @@ fn rows() { lock::packages() }
 
 ```rhai
 const RECIPE_API = 1;
-const NEEDS = #{ inputs: #{ root: "directory" }, outputs: #{ system: "directory" }, memory_mib: 4096, storage_max_objects: 262144 };
+const NEEDS = #{ inputs: #{ root: "directory" }, outputs: #{ system: "directory" } };
 const PACKAGE = #{ name: "root-effects", version: "1", description: "The whole-root caches of a LevitateOS or AcornOS root" };
 const RERUN = true;
 fn build(src, out) {

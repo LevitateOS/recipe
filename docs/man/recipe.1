@@ -165,7 +165,8 @@ beneath the run's inputs
 (read-only), work and out and refuse paths using .., the HTTP client reaches
 only NEEDS.network at pinned addresses (a host name resolving to a loopback or
 private address is refused) within network_max_bytes, the program helpers are
-not registered, and a seccomp filter refuses execve and new processes.
+not registered, and a seccomp filter refuses execve and new processes. A root's effects
+recipe is the one exception (see \-\-no\-effects).
 The recipe sees host paths for its inputs, work folder and output. Restoring kept
 downloads, publication and the deadline work as in Ginux; storage bounds are
 checked at the end of the run. Each run states which way every recipe went and why.
@@ -660,8 +661,9 @@ call, no A/B record (see SYSTEM SCOPE).
 .TP
 .B --no-effects
 With --system: do not run the root's effects recipe (usr/lib/recipe/effects.rhai)
-after the change. Without it, a successful change runs that recipe with the root as
-its read-only input root and writes its system output into the root as the reserved
+after the change. Without it, a successful change runs that recipe on the host, with
+the root itself as its read-only input root and only that root's own programs, under a
+uid that owns nothing in it, and writes its system output into the root as the reserved
 package system-effects; a failure is reported and leaves the change written.
 Until the effects and the library cache of a change have run, the root holds
 usr/lib/recipe/effects\-due, and the next system change (also the same command again,
@@ -705,13 +707,10 @@ for a dependency input; inputs are never implicitly inherited. A named target in
 /out on a fresh identity; retained state restores that target instead.
 .TP
 .B --effects-root PATH
-Give the recipe the system root PATH as its read-only input root: each
-top-level folder of PATH (but var, boot, home, root, tmp, run, proc, sys, dev,
-mnt, media, srv, lost+found) is copied into the run as for --input root=PATH
-(the public Ginux lifecycle has no read-only bind), top-level links are kept,
-top-level files left out. The run is an ordinary run (it keeps its state unless
---no-persist-state is given). --system passes it to the
-root's effects recipe.
+Run the effects recipe of the system root PATH, PATH/usr/lib/recipe/effects.rhai, on
+the host with PATH itself as its read-only input root and the right to start PATH's
+own programs. Any other recipe is refused, as is any caller but root. \-\-system
+passes it itself.
 .TP
 .B -d, --define KEY=VALUE
 Recipe-specific scope constant. A host path in a define grants no input access.

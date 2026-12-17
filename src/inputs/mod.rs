@@ -13,8 +13,9 @@
 //! the allowlisted environment (interfaces §5), and the instance config text
 //! (interfaces §2). Nothing staged embeds an absolute host checkout path or
 //! a secret: host files are selected explicitly, copied under relative
-//! `/inputs/NAME` domain paths, and referenced only by content hash. A live
-//! system root is copied like any other input. A Ginux run receives them as
+//! `/inputs/NAME` domain paths, and referenced only by content hash. The one
+//! exception is the root of a system change, which its effects recipe reads
+//! where it is ([`ExtraInput::live`]). A Ginux run receives them as
 //! one archive ([`inject_archive`]), a host run as a directory
 //! ([`stage_inputs`]).
 //!
@@ -38,7 +39,6 @@ pub(crate) use config::InstanceConfig;
 
 /// Name of the rendered instance config inside the staging directory.
 const CONFIG_FILE: &str = "config.toml";
-pub use discover::system_root_size;
 pub(crate) use discover::{ExtraInput, InputKind, SYSTEM_ROOT_INPUT, StagedInput, discover_inputs};
 pub(crate) use env::{allowlisted_env, invocation_id};
 
@@ -324,6 +324,7 @@ pub(crate) fn bind_inputs(
         bindings.get_mut(recipe).unwrap().push(ExtraInput {
             name: name.into(),
             path: input.path.clone(),
+            live: input.live,
         });
     }
     for node in graph {

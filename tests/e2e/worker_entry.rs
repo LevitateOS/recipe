@@ -68,6 +68,35 @@ const NEEDS = #{{}}; write_file({:?},\"host effect\"); fn build(src, out) {{}}",
     );
 }
 #[test]
+fn a_system_roots_programs_run_for_no_other_recipe() {
+    let (dir, recipes) = create_test_env();
+    let root = dir.path().join("root");
+    let own = root.join("usr/lib/recipe");
+    std::fs::create_dir_all(&own).unwrap();
+    let source = "const RECIPE_API = 1;
+const NEEDS = #{ inputs: #{ root: \"directory\" }, outputs: #{ system: \"directory\" } };
+const PACKAGE = #{ version: \"1\", description: \"check\" };
+fn build(src, out) { exec(INPUTS.root + \"/usr/bin/true\"); }";
+    std::fs::write(own.join("effects.rhai"), source).unwrap();
+    write_recipe(&recipes, "check", source);
+    let output = host_command(&recipes)
+        .args(["install", "check", "--effects-root"])
+        .arg(&root)
+        .arg("--recipes-path")
+        .arg(&recipes)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // An ordinary user gets no such run at all, root only for the root's own recipe.
+    assert!(
+        stderr.contains("only root can run the effects recipe of a system root")
+            || stderr.contains("the only recipe that runs with that root's programs"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("managed worker started"), "{stderr}");
+}
+#[test]
 fn private_worker_rejects_missing_bootstrap_before_recipe_setup() {
     let (dir, recipes) = create_test_env();
     let sentinel = dir.path().join("host-effect");

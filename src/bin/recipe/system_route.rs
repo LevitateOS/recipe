@@ -2967,7 +2967,7 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
 }
 
 /// Where a root keeps the recipe that rebuilds its whole-root caches.
-const EFFECTS_RECIPE: &str = "usr/lib/recipe/effects.rhai";
+const EFFECTS_RECIPE: &str = system::EFFECTS_RECIPE;
 /// The reserved package its output is recorded as.
 const EFFECTS_PACKAGE: &str = system::EFFECTS_PACKAGE;
 /// The reserved package that is the root's base tree.
@@ -3150,19 +3150,13 @@ fn effects_recipe(cli: &Cli, root: &Path, place: &str, held: &Receipt) -> (Run, 
     }
     let mut wrote = None;
     let mut run = || -> Result<usize> {
-        let (bytes, files) = bin_support::system_root_size(root)?;
-        eprintln!(
-            "Rebuilding the root's caches with /{EFFECTS_RECIPE}: copying {} in {files} files of the root into its run first, which takes minutes on a slow disk...",
-            system::size(bytes)
-        );
-        // The copy is written three times (staged, archived, unpacked into
-        // the run): 15 MiB/s, a slow disk, gives 5 MiB/s of the root.
+        eprintln!("Rebuilding the root's caches with /{EFFECTS_RECIPE}...");
         let _unstoppable = stops(cli).then(|| {
             let part = format!("Rebuilding the caches of {place}");
-            unstoppable(cli, &part, 60 + bytes / (5 * 1024 * 1024))
+            unstoppable(cli, &part, 60)
         });
         let mut args = producer_args(cli)?;
-        // Staged into the run as a copy (README, "Root effects").
+        // Read where it is, with its own programs (README, "Root effects").
         args.push("--effects-root".into());
         args.push(root.display().to_string());
         let produced = produce_with(cli, root, None, &recipe, &args, "effects")?;

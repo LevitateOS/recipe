@@ -522,7 +522,7 @@ image; everything else runs in Ginux. These helpers put a recipe in Ginux:
 `Fn(name)` with a computed name and a dynamic `import`. The rule covers the
 recipe, its `extends` base and every module it imports, called or not. `recipe
 info NAME` shows where a recipe runs and, for Ginux, the first call that keeps
-it there.
+it there. The one exception is a root's effects recipe (below).
 
 On the host, helpers reach only the run's inputs, work and output paths and
 refuse any other path, `..` and links that lead out; build paths from `INPUTS`,
@@ -614,8 +614,7 @@ const RECIPE_API = 1;
 const NEEDS = #{ inputs: #{ root: "directory" }, outputs: #{ system: "directory" } };
 const PACKAGE = #{ name: "root-effects", version: "1", description: "Caches of a root" };
 const RERUN = true;
-// INPUTS.root is the changed root, read-only, without the folders README,
-// "Root effects", names (the profile, firmware, kernel modules, locales, ...).
+// INPUTS.root is the changed root itself, read-only.
 // Write only the cache files under `out`; Recipe finishes the system tree
 // afterwards.
 fn build(src, out) { /* ... */ }
@@ -623,7 +622,10 @@ fn build(src, out) { /* ... */ }
 
 Its `system` output is written into the root as the reserved package
 `system-effects`. `RERUN = true` means the recipe is run every time it is asked
-for and never "built". A recipe that runs the root's own programs runs in Ginux.
+for and never "built". It runs on the host as a user that owns nothing, and its
+`exec`, `exec_checked` and `exec_output` start programs of that root only, named by
+their path under `INPUTS.root`; run them through the root's own dynamic loader, so
+that they load that root's libraries.
 A failure is reported and does not undo the change; `--no-effects` puts the run off
 (README, "Root effects").
 

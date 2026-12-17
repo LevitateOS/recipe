@@ -161,7 +161,7 @@ pub(crate) struct Cli {
     #[arg(help_heading = "Recipe inputs")]
     pub(crate) inputs: Vec<String>,
 
-    /// Give the recipe the system root PATH as its read-only input `root`, copied into the run like --input root=PATH (top-level links kept; run-time folders and the large folders no cache is made from, such as firmware and locales, left out; the run keeps its state unless --no-persist-state is given). `--system` passes it to the root's effects recipe.
+    /// Run the effects recipe of the system root PATH (its usr/lib/recipe/effects.rhai, no other recipe) on the host, with PATH as its read-only input `root` and the right to start PATH's own programs. Root only; `--system` passes it itself.
     #[arg(long, global = true, value_name = "PATH", conflicts_with = "system")]
     #[arg(help_heading = "Recipe inputs")]
     pub(crate) effects_root: Option<PathBuf>,
@@ -596,7 +596,7 @@ pub(crate) struct StageArgs {
     #[arg(long, value_name = "FILE")]
     pub(crate) image: Option<PathBuf>,
     /// The minimal runtime image reference, local/recipe-minimal@sha256:MANIFEST,
-    /// which a recipe with NEEDS.runtime "minimal" runs in (a root's effects recipe).
+    /// which a recipe with NEEDS.runtime "minimal" runs in.
     #[arg(long, value_name = "REF")]
     pub(crate) minimal_reference: Option<String>,
     /// The minimal image layout tar to ship; without it the image is downloaded on first use.

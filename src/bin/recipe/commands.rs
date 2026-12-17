@@ -1975,7 +1975,7 @@ struct EngineOptions<'a> {
     recipes_path: Option<&'a Path>,
     defines: &'a [String],
     inputs: &'a [String],
-    /// `--effects-root`: the system root, staged as the input `root`.
+    /// `--effects-root`: the system root whose effects recipe runs.
     effects_root: Option<&'a Path>,
     no_persist_state: bool,
     /// The store a package output will be activated in; None with

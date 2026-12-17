@@ -287,6 +287,24 @@ pub fn host_root() -> Option<&'static std::path::Path> {
     HOST_ROOT.get().map(std::path::PathBuf::as_path)
 }
 
+/// Where this worker reaches the system root it makes caches of
+/// (`crate::worker::records::HostRun::system_root`). Unset in every other
+/// worker, which may then start no program at all.
+static SYSTEM_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Select the system root of this worker process, once, before it loads a
+/// recipe.
+pub fn set_system_root(root: std::path::PathBuf) -> anyhow::Result<()> {
+    SYSTEM_ROOT
+        .set(root)
+        .map_err(|_| anyhow::anyhow!("the system root is already set"))
+}
+
+/// The system root of this worker, when it runs a root's effects recipe.
+pub fn system_root() -> Option<&'static std::path::Path> {
+    SYSTEM_ROOT.get().map(std::path::PathBuf::as_path)
+}
+
 /// Where the worker reaches the domain path `path` (one of the constants
 /// above, or a path below them): the path itself in Ginux, the same path
 /// below the host root on the host.

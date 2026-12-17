@@ -232,7 +232,11 @@ pub fn copy_tree_contents(src_dir: &str, dst_dir: &str) -> Result<(), Box<EvalAl
 
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let inputs = crate::domain::local(crate::domain::INPUTS);
-    let input_modes: crate::domain::InputModes = if src_root.starts_with(&inputs) {
+    // Staged inputs have their modes in a manifest; a system root, which is
+    // not staged, has its own.
+    let staged = src_root.starts_with(&inputs)
+        && !crate::domain::system_root().is_some_and(|root| src_root.starts_with(root));
+    let input_modes: crate::domain::InputModes = if staged {
         use std::io::Read;
         let file = confine::open_read(&crate::domain::local(crate::domain::INPUT_MODES))
             .map_err(|e| format!("cannot read immutable input modes: {e}"))?;
@@ -268,7 +272,7 @@ pub fn copy_tree_contents(src_dir: &str, dst_dir: &str) -> Result<(), Box<EvalAl
             )
         })?;
 
-        let permissions = if let Ok(relative) = path.strip_prefix(&inputs) {
+        let permissions = if staged && let Ok(relative) = path.strip_prefix(&inputs) {
             let name = relative
                 .to_str()
                 .ok_or("non-Unicode immutable input path")?;

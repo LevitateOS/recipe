@@ -23,7 +23,9 @@ pub use journal::{
     skip_space_check, written,
 };
 pub const PROFILE: &str = "usr/lib/recipe/profile";
-/// The reserved package a root's effects recipe (`usr/lib/recipe/effects.rhai`)
+/// Where a root keeps the recipe that rebuilds its whole-root caches.
+pub const EFFECTS_RECIPE: &str = "usr/lib/recipe/effects.rhai";
+/// The reserved package a root's effects recipe ([`EFFECTS_RECIPE`])
 /// writes its caches as; no recipe installs under this name.
 pub const EFFECTS_PACKAGE: &str = "system-effects";
 /// The reserved package that is the root's base tree, the files of the system
@@ -2470,6 +2472,44 @@ const GLIBC_LOADER: &str = "usr/lib64/ld-linux-x86-64.so.2";
 const MUSL_LOADER: &str = "lib/ld-musl-x86_64.so.1";
 /// Where a glibc root's own ldconfig is, in order.
 const LDCONFIG: [&str; 2] = ["usr/sbin/ldconfig", "usr/bin/ldconfig"];
+
+/// The rule for who runs with a system root and its programs
+/// (`crate::host::root_view`): root alone, and of the root at `root` only its
+/// own effects recipe, a file only root can change that is the whole of its
+/// code (no base, module, pins or dependency from anywhere else). `graph` is
+/// what would run.
+pub(crate) fn check_effects_recipe(root: &Path, graph: &[crate::needs::Declaration]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "only root can run the effects recipe of a system root: its programs need a user of their own, which cannot change the root"
+    );
+    let [recipe] = graph else {
+        anyhow::bail!("the effects recipe of a root has no dependencies");
+    };
+    let own = crate::fsx::open_in_root(root, EFFECTS_RECIPE, libc::O_RDONLY | libc::O_NONBLOCK)
+        .map(fs::File::from)
+        .and_then(|file| file.metadata())
+        .with_context(|| format!("reading /{EFFECTS_RECIPE} of {}", root.display()))?;
+    let given = fs::metadata(&recipe.recipe)?;
+    ensure!(
+        own.is_file() && (own.dev(), own.ino()) == (given.dev(), given.ino()),
+        "{} is not /{EFFECTS_RECIPE} of {}, the only recipe that runs with that root's programs",
+        recipe.recipe.display(),
+        root.display()
+    );
+    ensure!(
+        own.uid() == 0 && own.mode() & 0o022 == 0,
+        "/{EFFECTS_RECIPE} of {} can be changed by others than root",
+        root.display()
+    );
+    ensure!(
+        recipe.source_digests.len() == 1,
+        "/{EFFECTS_RECIPE} of {} extends, imports or pins another file; it must be one file",
+        root.display()
+    );
+    Ok(())
+}
 
 /// Rebuild the glibc library cache (`etc/ld.so.cache`) of the root at `root`
 /// after a system change, with that root's own `ldconfig`. The cache must be

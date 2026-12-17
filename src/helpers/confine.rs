@@ -22,6 +22,9 @@
 //!   and not followed by operations on the name itself (rm, mv, ln, exists).
 //! - Inputs are read-only; work and out are read-write. The roots themselves
 //!   cannot be removed, moved or replaced.
+//! - In the run of a system root's effects recipe that root is read-only too,
+//!   and its links lead where they lead in that system: an absolute target
+//!   starts at that root, and `..` never leaves it.
 //!
 //! The operations then act on the resolved path through descriptors, so the
 //! kernel holds them to the same rule even if the walk were wrong: the
@@ -76,6 +79,9 @@ struct Roots {
     inputs: PathBuf,
     work: PathBuf,
     out: PathBuf,
+    /// The system root of the run of its effects recipe: the input `root`, or
+    /// where that leads (`crate::host::root_view`).
+    system: Option<PathBuf>,
 }
 
 fn roots() -> Option<Roots> {
@@ -84,6 +90,7 @@ fn roots() -> Option<Roots> {
         inputs: crate::domain::local(crate::domain::INPUTS),
         work: crate::domain::local(crate::domain::WORK),
         out: crate::domain::local(crate::domain::OUT),
+        system: crate::domain::system_root().map(Path::to_path_buf),
         root,
     })
 }
@@ -93,6 +100,7 @@ impl Roots {
     fn containing(&self, path: &Path) -> Option<(&Path, bool)> {
         [(&self.inputs, false), (&self.work, true), (&self.out, true)]
             .into_iter()
+            .chain(self.system.iter().map(|system| (system, false)))
             .find(|(root, _)| path.starts_with(root))
             .map(|(root, writable)| (root.as_path(), writable))
     }
@@ -100,7 +108,12 @@ impl Roots {
     /// A position the walk may pass through: the host root's own ancestors
     /// (to reach an absolute link target) or anything within a root.
     fn passable(&self, path: &Path) -> bool {
-        self.root.starts_with(path) || self.containing(path).is_some()
+        self.root.starts_with(path)
+            || self
+                .system
+                .as_ref()
+                .is_some_and(|system| system.starts_with(path))
+            || self.containing(path).is_some()
     }
 }
 
@@ -165,7 +178,9 @@ pub(crate) fn resolve(path: &str, access: Access) -> Result<PathBuf, Box<EvalAlt
                     "passes through a link whose target climbs out of a missing directory with `..`",
                 ));
             }
-            current.pop();
+            if roots.system.as_ref() != Some(&current) {
+                current.pop();
+            }
             continue;
         }
         // Skip straight to the host root: it was created canonical by the
@@ -213,7 +228,11 @@ pub(crate) fn resolve(path: &str, access: Access) -> Result<PathBuf, Box<EvalAlt
                 }
                 let target = std::fs::read_link(&next)
                     .map_err(|e| format!("{path}: cannot read link {}: {e}", next.display()))?;
-                if target.is_absolute() {
+                if let Some(system) = roots.system.as_ref().filter(|system| {
+                    target.is_absolute() && next != **system && next.starts_with(system)
+                }) {
+                    current = system.clone();
+                } else if target.is_absolute() {
                     current = PathBuf::from("/");
                     if roots.containing(&lexical(&target)).is_none() {
                         return Err(refuse(
@@ -284,6 +303,24 @@ pub(crate) fn text(path: &str, access: Access) -> Result<String, Box<EvalAltResu
         .into_os_string()
         .into_string()
         .map_err(|_| format!("{path}: resolves to a non-UTF-8 path").into())
+}
+
+/// The program `path` names, for the run of a system root's effects recipe:
+/// it must lie in that root, whatever links lead to it. In every other run
+/// the name is returned as given (a Ginux run starts any program of its
+/// image; another host run has no helper that asks).
+pub(crate) fn program(path: &str) -> Result<String, Box<EvalAltResult>> {
+    let Some(system) = crate::domain::system_root() else {
+        return Ok(path.to_owned());
+    };
+    let resolved = read(path)?;
+    if !Path::new(&resolved).starts_with(system) {
+        return Err(refuse(
+            path,
+            "is not a program of the system root; this run starts only those",
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Shorthands for the common accesses.

@@ -175,7 +175,13 @@ pub struct WorkerRequest {
 /// directories, its network) come from the environment and [`NetworkGrant`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HostRun {}
+pub struct HostRun {
+    /// The run of a system root's effects recipe (`crate::host::root_view`),
+    /// which reaches that root at its input `root`. Only with it may the
+    /// worker start programs, and only that root's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_root: bool,
+}
 
 /// What Recipe's own HTTP client may reach: each declared `HOST:PORT` to the
 /// addresses the coordinator pinned for it, and the run's network byte cap

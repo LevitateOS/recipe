@@ -60,7 +60,8 @@ use rhai::Engine;
 ///   (directly, through `extends`, through an imported module, or through
 ///   `Fn("...")`) in a Ginux run, and runs the rest on the host;
 /// - a host-mode worker does not register them at all ([`register_all`]), so
-///   a call the analysis missed fails as an unknown function;
+///   a call the analysis missed fails as an unknown function; the one
+///   exception is a root's effects recipe ([`register_root_programs`]);
 /// - [`register_programs`] registers exactly these names and checks it.
 ///
 /// A new helper that starts a program or depends on the image is registered
@@ -461,37 +462,7 @@ fn register_programs(engine: &mut Engine) {
         util::shell_output_in(dir, cmd)
     });
 
-    // Process execution utilities (util/process)
-    helper!(engine, "exec", |cmd: &str, args: rhai::Array| util::exec(
-        cmd, args
-    ));
-    helper!(
-        engine,
-        "exec",
-        |cmd: &str, args: rhai::Array, options: rhai::Map| util::exec_with_options(
-            cmd, args, options
-        )
-    );
-    helper!(engine, "exec_checked", |cmd: &str, args: rhai::Array| {
-        util::exec_checked(cmd, args)
-    });
-    helper!(
-        engine,
-        "exec_checked",
-        |cmd: &str, args: rhai::Array, options: rhai::Map| util::exec_checked_with_options(
-            cmd, args, options
-        )
-    );
-    helper!(engine, "exec_output", |cmd: &str, args: rhai::Array| {
-        util::exec_output(cmd, args)
-    });
-    helper!(
-        engine,
-        "exec_output",
-        |cmd: &str, args: rhai::Array, options: rhai::Map| util::exec_output_with_options(
-            cmd, args, options
-        )
-    );
+    register_exec(engine);
     engine.register_fn("command_exists", |name: &str| util::command_exists(name));
     helper!(engine, "apk_installed", |name: &str| util::apk_installed(
         name
@@ -569,6 +540,53 @@ fn register_programs(engine: &mut Engine) {
         registered, expected,
         "register_programs must register exactly PROGRAM_HELPERS"
     );
+}
+
+/// The helpers that start a program by its path and arguments
+/// (util/process): among [`PROGRAM_HELPERS`] in a Ginux worker, and the only
+/// ones of them a worker with a system root has ([`register_root_programs`]).
+fn register_exec(engine: &mut Programs<'_>) {
+    helper!(engine, "exec", |cmd: &str, args: rhai::Array| util::exec(
+        cmd, args
+    ));
+    helper!(
+        engine,
+        "exec",
+        |cmd: &str, args: rhai::Array, options: rhai::Map| util::exec_with_options(
+            cmd, args, options
+        )
+    );
+    helper!(engine, "exec_checked", |cmd: &str, args: rhai::Array| {
+        util::exec_checked(cmd, args)
+    });
+    helper!(
+        engine,
+        "exec_checked",
+        |cmd: &str, args: rhai::Array, options: rhai::Map| util::exec_checked_with_options(
+            cmd, args, options
+        )
+    );
+    helper!(engine, "exec_output", |cmd: &str, args: rhai::Array| {
+        util::exec_output(cmd, args)
+    });
+    helper!(
+        engine,
+        "exec_output",
+        |cmd: &str, args: rhai::Array, options: rhai::Map| util::exec_output_with_options(
+            cmd, args, options
+        )
+    );
+}
+
+/// The program helpers of the one host-mode worker that may start programs,
+/// that of a root's effects recipe: `exec`, `exec_checked` and
+/// `exec_output`, which then take only programs of that root
+/// (`util::process`). No shell, nothing looked up on a PATH.
+pub(crate) fn register_root_programs(engine: &mut Engine) {
+    register_exec(&mut Programs {
+        engine,
+        registered: &mut std::collections::BTreeSet::new(),
+    });
 }
 
 /// The engine as [`register_programs`] sees it: every registration names a

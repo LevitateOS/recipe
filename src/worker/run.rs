@@ -40,7 +40,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::core::executor::{EngineError, Load};
 use crate::worker::records::{
-    FailureInfo, FailureKind, LineRecord, Operation, ProgressRecord, RECORDS_VERSION,
+    FailureInfo, FailureKind, HostRun, LineRecord, Operation, ProgressRecord, RECORDS_VERSION,
     WorkerRequest, WorkerResult,
 };
 
@@ -213,9 +213,9 @@ pub fn run_worker() -> Result<()> {
     }
     // A host-mode worker sets up its confinement before any recipe code:
     // its directories and a kernel filter that refuses to start any program
-    // at all.
-    if request.host.is_some()
-        && let Err(error) = enter_host_mode()
+    // at all (for a root's effects recipe: to open any socket).
+    if let Some(host) = &request.host
+        && let Err(error) = enter_host_mode(host.system_root)
     {
         let failure = request_failure(format!("cannot enter host mode: {error:#}"));
         return write_result(result_file, &invocation_id, Err(failure));
@@ -281,8 +281,9 @@ fn ensure_internal_entry() -> Result<(String, bool)> {
     Ok((id, host))
 }
 
-/// Check the host run's directories, then forbid `execve`.
-fn enter_host_mode() -> Result<()> {
+/// Check the host run's directories, then forbid `execve`, or with a system
+/// root sockets.
+fn enter_host_mode(system_root: bool) -> Result<()> {
     shed_privileges()?;
     let root = crate::domain::host_root()
         .context("a host-mode worker has no host root")?
@@ -299,7 +300,17 @@ fn enter_host_mode() -> Result<()> {
             path.display()
         );
     }
-    forbid_programs()
+    if !system_root {
+        return forbid_programs();
+    }
+    let input = crate::domain::input_path(crate::inputs::SYSTEM_ROOT_INPUT);
+    let input = crate::domain::local(&input);
+    crate::domain::set_system_root(
+        input
+            .canonicalize()
+            .with_context(|| format!("cannot reach the system root at {}", input.display()))?,
+    )?;
+    forbid_sockets()
 }
 
 /// The worker's own part of the host run's identity rule (the coordinator
@@ -379,16 +390,7 @@ fn watch_coordinator() -> Result<()> {
 /// started, stops and kills. `no_new_privs` is required for an unprivileged
 /// filter.
 fn forbid_programs() -> Result<()> {
-    const LD_W_ABS: u16 = 0x20;
-    const JEQ_K: u16 = 0x15;
-    const JGE_K: u16 = 0x35;
     const JSET_K: u16 = 0x45;
-    const RET_K: u16 = 0x06;
-    const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
-    const X32_BIT: u32 = 0x4000_0000;
-    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-    let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let deny = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     let unsupported = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
     // Jump offsets count from the next instruction; the three returns are
@@ -411,6 +413,54 @@ fn forbid_programs() -> Result<()> {
         op(RET_K, 0, 0, deny),              // 14
         op(RET_K, 0, 0, unsupported),       // 15
     ];
+    install_filter(&filter).context("cannot install the filter that forbids starting programs")
+}
+
+/// The filter of the worker that runs a system root's effects recipe, and of
+/// every program it starts: no new socket of any kind (EAFNOSUPPORT, as on a
+/// kernel without that family), so no network and no talking to a service of
+/// the running system over its socket. x32 system calls fail as in
+/// [`forbid_programs`], and `io_uring`, which can open sockets past a filter,
+/// is not there (ENOSYS). Programs start: that they are the root's own is
+/// `crate::helpers::confine::program`'s rule, and what they may do is the
+/// unprivileged user's and the read-only view's (`crate::host`).
+fn forbid_sockets() -> Result<()> {
+    let filter = [
+        op(LD_W_ABS, 0, 0, 4), // 0: seccomp_data.arch
+        op(JEQ_K, 1, 0, AUDIT_ARCH_X86_64),
+        op(RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+        op(LD_W_ABS, 0, 0, 0), // 3: seccomp_data.nr
+        op(JGE_K, 3, 0, X32_BIT),
+        op(JEQ_K, 3, 0, libc::SYS_socket as u32),
+        op(JEQ_K, 3, 0, libc::SYS_io_uring_setup as u32),
+        op(RET_K, 0, 0, SECCOMP_RET_ALLOW), // 7
+        op(RET_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32), // 8
+        op(
+            RET_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EAFNOSUPPORT as u32,
+        ), // 9
+        op(RET_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32), // 10
+    ];
+    install_filter(&filter).context("cannot install the filter that forbids sockets")
+}
+
+const LD_W_ABS: u16 = 0x20;
+const JEQ_K: u16 = 0x15;
+const JGE_K: u16 = 0x35;
+const RET_K: u16 = 0x06;
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const X32_BIT: u32 = 0x4000_0000;
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+fn op(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+}
+
+/// Put `filter` on every thread of the worker, for good and for what it starts.
+fn install_filter(filter: &[libc::sock_filter]) -> Result<()> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_ptr() as *mut libc::sock_filter,
@@ -428,8 +478,7 @@ fn forbid_programs() -> Result<()> {
         )
     } != 0
     {
-        return Err(std::io::Error::last_os_error())
-            .context("cannot install the filter that forbids starting programs");
+        return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
 }
@@ -457,8 +506,7 @@ fn run_operation(req: &WorkerRequest) -> std::result::Result<Outcome, FailureInf
             build_dir.display()
         )));
     }
-    let programs = req.host.is_none();
-    let make_engine = || build_engine(&search_path, programs);
+    let make_engine = || build_engine(&search_path, req.host.as_ref());
     let load = Load {
         name: &req.recipe_name,
         search_path: Some(&search_path),
@@ -534,8 +582,11 @@ impl rhai::ModuleResolver for PreparedModules {
     }
 }
 
-fn build_engine(search_path: &Path, programs: bool) -> rhai::Engine {
-    let mut engine = crate::core::invocation::engine(programs);
+fn build_engine(search_path: &Path, host: Option<&HostRun>) -> rhai::Engine {
+    let mut engine = crate::core::invocation::engine(host.is_none());
+    if host.is_some_and(|host| host.system_root) {
+        crate::helpers::register_root_programs(&mut engine);
+    }
     engine.set_module_resolver(PreparedModules {
         root: search_path.to_path_buf(),
         files: rhai::module_resolvers::FileModuleResolver::new(),

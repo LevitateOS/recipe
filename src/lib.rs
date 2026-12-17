@@ -104,7 +104,6 @@ pub mod bin_support {
     pub use crate::core::output::{info, warning};
     pub use crate::domain::WORKER_ENTRY_ARG;
     pub use crate::helpers::internal::hash::{FileHashes, compute_all_hashes};
-    pub use crate::inputs::system_root_size;
     pub use crate::invocation_log::retained as retained_invocation;
     pub use crate::worker::records::{MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTIC_RECORDS};
     pub use crate::worker::run_worker;
@@ -265,17 +264,21 @@ impl RecipeEngine {
     /// Source imports exclude root .git/target metadata; contained links are preserved.
     /// Named rootfs/target trees preserve filesystem links and permissions.
     pub fn add_input(&mut self, name: String, path: PathBuf) {
-        self.inputs.push(inputs::ExtraInput { name, path });
+        self.inputs.push(inputs::ExtraInput {
+            name,
+            path,
+            live: false,
+        });
     }
 
-    /// Give the recipe the root of a system change as its read-only input
-    /// `root`: its folders (but `var`, `boot`, `home`, ...) are copied into
-    /// the run like [`Self::add_input`] would. The system scope gives it to
-    /// the root's effects recipe.
+    /// Give the effects recipe of the system root `path` that root as its
+    /// read-only input `root`, where it is, and let it start the root's own
+    /// programs (README, "Root effects"). Any other recipe is refused.
     pub fn add_system_root(&mut self, path: PathBuf) {
         self.inputs.push(inputs::ExtraInput {
             name: inputs::SYSTEM_ROOT_INPUT.into(),
             path,
+            live: true,
         });
     }
 
