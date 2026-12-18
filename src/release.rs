@@ -624,6 +624,17 @@ pub fn unpack_base(
             if where_ == Place::Seed {
                 // A seed is copied, not linked: it takes its first name's bytes.
                 let source = paths.get(&to).cloned().context("hard link seed source")?;
+                if verified_untouched.contains_key(&source) {
+                    let src_disk =
+                        safe_live_path(root, &source).unwrap_or_else(|| root.join(&source));
+                    let dest = parents(dir, &source, &kinds, &mut verified_dirs)?;
+                    if fs::symlink_metadata(&dest).is_err() {
+                        fs::copy(&src_disk, &dest).with_context(|| {
+                            format!("materializing seed hardlink source {source}")
+                        })?;
+                        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+                    }
+                }
                 paths.insert(rel.clone(), source);
                 kinds.insert(rel.clone(), "file".into());
                 seeds.insert(rel, first);
@@ -641,9 +652,12 @@ pub fn unpack_base(
             let member_size = member.header().size()?;
             // Receipt-guided in-stream compare: if `<root>/<rel>` already matches
             // receipt metadata + size + bytes, skip writing it to staging.
-            let candidate = if where_ == Place::Base {
+            let candidate = if where_ == Place::Base && !rel.starts_with("usr/lib/sysusers.d/") {
                 old_base.and_then(|ob| ob.get(&rel)).filter(|old_e| {
                     old_e.kind == "file"
+                        && entry.uid == 0
+                        && entry.gid == 0
+                        && old_e.xattrs.is_empty()
                         && old_e.mode == entry.mode
                         && old_e.uid == entry.uid
                         && old_e.gid == entry.gid
@@ -654,7 +668,7 @@ pub fn unpack_base(
                 None
             };
             let existing_file = candidate.and_then(|_| {
-                let live = root.join(&rel);
+                let live = safe_live_path(root, &rel)?;
                 let md = fs::symlink_metadata(&live).ok()?;
                 if !md.is_file() || md.len() != member_size || (md.mode() & 0o7777) != entry.mode {
                     return None;
@@ -833,6 +847,26 @@ pub fn unpack_base(
         left_out,
         verified_untouched,
     })
+}
+
+fn safe_live_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let rel_path = Path::new(rel);
+    if let Some(parent) = rel_path.parent() {
+        for comp in parent.components() {
+            let std::path::Component::Normal(part) = comp else {
+                return None;
+            };
+            cur.push(part);
+            let md = fs::symlink_metadata(&cur).ok()?;
+            if !md.is_dir() {
+                return None;
+            }
+        }
+    }
+    let name = rel_path.file_name()?;
+    cur.push(name);
+    Some(cur)
 }
 
 fn base_package(release: &Release, files: BTreeMap<String, Entry>) -> Package {

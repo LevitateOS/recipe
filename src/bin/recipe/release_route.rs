@@ -596,6 +596,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
             Ok(item) => {
                 seen.insert(name);
                 seen.extend(item.present.iter().cloned());
+                seen.extend(item.payloads.iter().map(|p| p.package.name.clone()));
                 group_batch.push(item);
             }
             Err(e) => {

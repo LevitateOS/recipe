@@ -1082,7 +1082,7 @@ pub(super) fn produce_for_batch(
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
+        .filter_map(|v| v["name"].as_str().map(str::to_owned))
         .collect();
     let payloads = if produced["system_producers"]
         .as_array()
@@ -1132,6 +1132,7 @@ pub(super) fn write_produced_batch(
     let mut seen_pkg = std::collections::BTreeSet::new();
     let mut all_present: Vec<String> = Vec::new();
     let mut all_recipes = Vec::new();
+    let mut item_expects: Vec<BTreeMap<String, String>> = Vec::with_capacity(batch.len());
     for item in &mut batch {
         all_present.extend(item.present.iter().cloned());
         all_recipes.extend(
@@ -1148,6 +1149,12 @@ pub(super) fn write_produced_batch(
                     ))
                 }),
         );
+        let expects_map: BTreeMap<String, String> = item
+            .payloads
+            .iter()
+            .map(|p| (p.package.name.clone(), p.package.recipe_digest.clone()))
+            .collect();
+        item_expects.push(expects_map);
         for p in std::mem::take(&mut item.payloads) {
             if seen_pkg.insert(p.package.name.clone()) {
                 combined_payloads.push(p);
@@ -1155,7 +1162,21 @@ pub(super) fn write_produced_batch(
         }
     }
     let result = (|| -> Result<(Vec<Written>, Receipt)> {
+        repair_modes(root, old)?;
         if combined_payloads.is_empty() {
+            if let Some(act) = action {
+                for item in &batch {
+                    let change = Change {
+                        package: item.name.clone(),
+                        action: act.into(),
+                        recipe: Some(item.recipe.clone()),
+                        producer_args: args.to_vec(),
+                        expects: BTreeMap::new(),
+                        written_at: now(),
+                    };
+                    remember(cli, site, change, old)?;
+                }
+            }
             let written = batch
                 .iter()
                 .map(|item| Written {
@@ -1188,10 +1209,6 @@ pub(super) fn write_produced_batch(
             10 + bytes / (50 * 1024 * 1024),
         );
         check_stop(cli)?;
-        let expects: BTreeMap<String, String> = combined_payloads
-            .iter()
-            .map(|p| (p.package.name.clone(), p.package.recipe_digest.clone()))
-            .collect();
         let records = Records {
             change: None,
             history: history_of(cli, &plan.changes),
@@ -1213,33 +1230,21 @@ pub(super) fn write_produced_batch(
         if let Some(act) = action
             && remembered.is_ok()
         {
-            for item in &batch {
-                let item_expects: BTreeMap<String, String> = item.produced["system_producers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| {
-                        let name = p["producer"]["name"].as_str()?;
-                        let digest = expects.get(name)?;
-                        Some((name.to_owned(), digest.clone()))
-                    })
-                    .collect();
-                if !item_expects.is_empty() {
-                    let per = Records {
-                        change: Some(Change {
-                            package: item.name.clone(),
-                            action: act.into(),
-                            recipe: Some(item.recipe.clone()),
-                            producer_args: args.to_vec(),
-                            expects: item_expects,
-                            written_at: now(),
-                        }),
-                        ..Records::default()
-                    };
-                    if let Err(err) = record(cli, site, per, None, &receipt) {
-                        remembered = Err(err);
-                        break;
-                    }
+            for (item, expects_map) in batch.iter().zip(item_expects.iter()) {
+                let per = Records {
+                    change: Some(Change {
+                        package: item.name.clone(),
+                        action: act.into(),
+                        recipe: Some(item.recipe.clone()),
+                        producer_args: args.to_vec(),
+                        expects: expects_map.clone(),
+                        written_at: now(),
+                    }),
+                    ..Records::default()
+                };
+                if let Err(err) = record(cli, site, per, None, &receipt) {
+                    remembered = Err(err);
+                    break;
                 }
             }
         }
@@ -1287,11 +1292,7 @@ pub(super) fn write_produced_batch(
             .enumerate()
             .map(|(i, item)| Written {
                 name: item.name.clone(),
-                expects: if i == 0 {
-                    expects.clone()
-                } else {
-                    BTreeMap::new()
-                },
+                expects: item_expects[i].clone(),
                 kept: if i == 0 { plan.kept.clone() } else { Vec::new() },
                 beside: if i == 0 {
                     plan.beside.iter().cloned().collect()
@@ -1302,24 +1303,30 @@ pub(super) fn write_produced_batch(
                 seeded: if i == 0 { seeded.clone() } else { Vec::new() },
                 present: item.present.clone(),
                 freed: 0,
-                receipt: None,
+                receipt: if i + 1 == batch.len() {
+                    Some(receipt.clone())
+                } else {
+                    None
+                },
             })
             .collect();
         Ok((written, receipt))
     })();
-    let mut freed_total = 0u64;
+    let mut freed_per_item = Vec::with_capacity(batch.len());
     for item in &batch {
-        freed_total += timed("discard producer output", || {
+        let mut freed = item.produced["freed_bytes"].as_u64().unwrap_or(0);
+        freed += timed("discard producer output", || {
             discard_outputs(cli, &item.produced)
         })
         .unwrap_or_else(|error| {
             eprintln!("recipe: warning: {error:#}; 'recipe cleanup' deletes it");
             0
         });
+        freed_per_item.push(freed);
     }
     let (mut written, receipt) = result?;
-    if let Some(first) = written.first_mut() {
-        first.freed += freed_total;
+    for (w, freed) in written.iter_mut().zip(freed_per_item) {
+        w.freed += freed;
     }
     Ok((written, receipt))
 }
