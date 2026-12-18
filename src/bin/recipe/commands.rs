@@ -2589,13 +2589,17 @@ fn list_recipes(
         }));
         let mut paths: Vec<_> = enumerate_recipes(recipes_path).collect();
         paths.sort();
-        for path in paths {
-            if !names.insert(path.file_name().unwrap().to_owned()) {
-                continue;
-            }
+        let to_read: Vec<_> = paths
+            .into_iter()
+            .filter(|path| names.insert(path.file_name().unwrap().to_owned()))
+            .collect();
+        for (path, result) in to_read.iter().zip(levitate_recipe::catalog::read_entries(
+            &to_read,
+            Some(recipes_path),
+        )) {
             // For a front end: every recipe it could offer, read without
             // running anything. One unreadable recipe must not hide the others.
-            match levitate_recipe::catalog::entry(&path, Some(recipes_path)) {
+            match result {
                 Ok(mut entry) => {
                     entry["source"] = folder_name(index).into();
                     recipes.push(entry);

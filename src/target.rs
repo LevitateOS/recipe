@@ -482,8 +482,7 @@ pub fn finalize_at_apply(root: &Path, accounts: Vec<String>, var_seed: bool) -> 
     manifest.owners_at_apply = true;
     manifest.accounts = accounts;
     manifest.var_seed = var_seed;
-    save(root, &manifest)?;
-    save(root, &snapshot(root, true)?)
+    save(root, &snapshot_with(root, manifest, true)?)
 }
 
 /// Inspect published ordinary package metadata without modifying its cache.
@@ -506,7 +505,10 @@ fn read_account_file(path: &Path) -> Option<String> {
 }
 
 fn snapshot(root: &Path, grant_staging: bool) -> Result<Manifest> {
-    let mut manifest = load(root)?;
+    snapshot_with(root, load(root)?, grant_staging)
+}
+
+fn snapshot_with(root: &Path, mut manifest: Manifest, grant_staging: bool) -> Result<Manifest> {
     let accounts = |file: &str| -> Result<BTreeMap<String, u32>> {
         let mut ids = BTreeMap::from([("root".into(), 0)]);
         if let Some(text) = read_account_file(&root.join(file)) {
@@ -840,6 +842,7 @@ pub fn write_tar(root: &Path, output: impl Write) -> Result<()> {
     let mut writer = tar::Builder::new(output);
     let mut files = Vec::new();
     let mut links = Vec::new();
+    let mut to_hash: Vec<(String, PathBuf, String)> = Vec::new();
     for item in walkdir::WalkDir::new(root)
         .follow_links(false)
         .sort_by_file_name()
@@ -851,7 +854,7 @@ pub fn write_tar(root: &Path, output: impl Write) -> Result<()> {
             .to_str()
             .context("non-UTF8 target path")?
             .to_owned();
-        let observed = current(item.path())?;
+        let observed = observed(item.path(), &item.metadata()?)?;
         let entry = manifest
             .entries
             .get(&rel)
@@ -862,10 +865,7 @@ pub fn write_tar(root: &Path, output: impl Write) -> Result<()> {
             "stale target type: {rel}"
         );
         if let Some(expected) = &entry.sha256 {
-            ensure!(
-                hash(item.path())? == *expected,
-                "stale target metadata for changed content: {rel}"
-            );
+            to_hash.push((rel.clone(), item.path().to_path_buf(), expected.clone()));
         }
         if entry.kind == "symlink" {
             ensure!(entry.link == observed.link, "stale target symlink: {rel}");
@@ -874,6 +874,15 @@ pub fn write_tar(root: &Path, output: impl Write) -> Result<()> {
             links.push((rel, entry));
         } else {
             files.push((rel, entry));
+        }
+    }
+    if !to_hash.is_empty() {
+        let paths: Vec<&Path> = to_hash.iter().map(|(_, p, _)| p.as_path()).collect();
+        for ((rel, _, expected), actual) in to_hash.iter().zip(hash_all(&paths)?) {
+            ensure!(
+                actual == *expected,
+                "stale target metadata for changed content: {rel}"
+            );
         }
     }
     let mut emitted = BTreeMap::new();

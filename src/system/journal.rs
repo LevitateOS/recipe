@@ -35,7 +35,7 @@ use super::{
 use crate::target;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -252,6 +252,101 @@ fn exists(path: &Path) -> Result<bool> {
 /// `relative` inside `root` when every directory above it is a real
 /// directory; None when one is missing or is something else (nothing can be
 /// there then).
+/// Memoized ancestor-directory verification under a root, avoiding repeated
+/// `lstat` syscalls across shared directory trees.
+#[derive(Default)]
+pub(super) struct DirCache {
+    verified: HashSet<String>,
+    non_dir: HashSet<String>,
+}
+
+impl DirCache {
+    pub(super) fn lookup(&mut self, root: &Path, relative: &str) -> Result<Option<PathBuf>> {
+        let mut path = root.to_path_buf();
+        let mut sofar = String::new();
+        let mut parts = relative.split('/').peekable();
+        while let Some(part) = parts.next() {
+            ensure!(
+                !part.is_empty() && part != "." && part != "..",
+                "invalid system path"
+            );
+            path.push(part);
+            if parts.peek().is_none() {
+                break;
+            }
+            if !sofar.is_empty() {
+                sofar.push('/');
+            }
+            sofar.push_str(part);
+            if self.verified.contains(&sofar) {
+                continue;
+            }
+            if self.non_dir.contains(&sofar) {
+                return Ok(None);
+            }
+            match lstat(&path)? {
+                Some(md) if md.is_dir() => {
+                    self.verified.insert(sofar.clone());
+                }
+                _ => {
+                    self.non_dir.insert(sofar);
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(path))
+    }
+
+    fn confined(&mut self, root: &Path, relative: &str, create: bool) -> Result<PathBuf> {
+        let mut path = root.to_path_buf();
+        let mut sofar = String::new();
+        let mut parts = relative.split('/').peekable();
+        while let Some(part) = parts.next() {
+            ensure!(
+                !part.is_empty() && part != "." && part != "..",
+                "invalid system path"
+            );
+            path.push(part);
+            if parts.peek().is_none() {
+                break;
+            }
+            if !sofar.is_empty() {
+                sofar.push('/');
+            }
+            sofar.push_str(part);
+            if self.verified.contains(&sofar) {
+                continue;
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => {
+                    self.verified.insert(sofar.clone());
+                }
+                Ok(_) => bail!(
+                    "{} in the target root is not a plain directory, so {relative} cannot be written there",
+                    path.display()
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+                    fs::create_dir(&path)?;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+                    self.verified.insert(sofar.clone());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    for rest in parts {
+                        ensure!(
+                            !rest.is_empty() && rest != "." && rest != "..",
+                            "invalid system path"
+                        );
+                        path.push(rest);
+                    }
+                    break;
+                }
+                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+            }
+        }
+        Ok(path)
+    }
+}
+
 pub(super) fn lookup(root: &Path, relative: &str) -> Result<Option<PathBuf>> {
     let mut path = root.to_path_buf();
     let parts: Vec<&str> = relative.split('/').collect();
@@ -380,10 +475,11 @@ struct Layout {
 }
 
 fn layout(root: &Path, plan: &Plan) -> Result<Layout> {
+    let mut dirs_cache = DirCache::default();
     let tree_names = outermost_trees(plan);
     let mut trees = Vec::new();
     for name in &tree_names {
-        let dest = confined(root, name, false)?;
+        let dest = dirs_cache.confined(root, name, false)?;
         trees.push(Tree {
             temp: temp_of(&dest),
             dest,
@@ -426,7 +522,7 @@ fn layout(root: &Path, plan: &Plan) -> Result<Layout> {
             }
             continue;
         }
-        let dest = confined(root, &written_name(plan, name), false)?;
+        let dest = dirs_cache.confined(root, &written_name(plan, name), false)?;
         if from_dir {
             old_dirs.push((dest.clone(), old_of(&dest)));
         }
@@ -493,6 +589,7 @@ fn prepare(root: &Path, plan: &Plan) -> Result<Plan> {
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     };
+    let mut verified_dirs: HashSet<String> = HashSet::new();
     for (name, entry) in &plan.wanted {
         if plan.untouched.contains(name) || plan.beside.contains(name) {
             continue;
@@ -500,15 +597,25 @@ fn prepare(root: &Path, plan: &Plan) -> Result<Plan> {
         let parts: Vec<&str> = name.split('/').collect();
         let mut path = root.to_path_buf();
         let mut inside = false;
-        for i in 0..parts.len().saturating_sub(1) {
-            let prefix = parts[..=i].join("/");
+        let mut missing_ancestor = false;
+        let mut prefix = String::new();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
             if changes.get(&prefix).map(String::as_str) == Some(TO_DIR) {
                 inside = true;
                 break;
             }
-            path.push(parts[i]);
+            path.push(part);
+            if verified_dirs.contains(&prefix) {
+                continue;
+            }
             match lstat(&path)? {
-                Some(md) if md.is_dir() => {}
+                Some(md) if md.is_dir() => {
+                    verified_dirs.insert(prefix.clone());
+                }
                 Some(_) => {
                     let wanted_dir = plan.wanted.get(&prefix).is_some_and(|e| e.kind == "dir");
                     ensure!(
@@ -516,19 +623,20 @@ fn prepare(root: &Path, plan: &Plan) -> Result<Plan> {
                         "{} in the target root is not a plain directory, so {name} cannot be written there",
                         path.display()
                     );
-                    changes.insert(prefix, TO_DIR.to_owned());
+                    changes.insert(prefix.clone(), TO_DIR.to_owned());
                     inside = true;
                     break;
                 }
-                None => break,
+                None => {
+                    missing_ancestor = true;
+                    break;
+                }
             }
         }
-        if inside || under(&changes, name) {
+        if inside || missing_ancestor || under(&changes, name) {
             continue;
         }
-        let Some(dest) = lookup(root, name)? else {
-            continue;
-        };
+        let dest = path.join(parts[parts.len() - 1]);
         if let Some(md) = lstat(&dest)? {
             let wants_dir = entry.kind == "dir";
             if md.is_dir() != wants_dir {
@@ -588,17 +696,26 @@ fn prepare(root: &Path, plan: &Plan) -> Result<Plan> {
             parts.len() - 1
         };
         let mut path = root.to_path_buf();
-        for i in 0..count {
-            let prefix = parts[..=i].join("/");
+        let mut prefix = String::new();
+        for part in &parts[..count] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
             if plan.type_changes.contains_key(&prefix) {
                 return Ok(());
             }
-            path.push(parts[i]);
+            path.push(part);
+            if verified_dirs.contains(&prefix) {
+                continue;
+            }
             match lstat(&path)? {
-                Some(md) if md.is_dir() => {}
+                Some(md) if md.is_dir() => {
+                    verified_dirs.insert(prefix.clone());
+                }
                 Some(_) => return Ok(()),
                 None => {
-                    new_dirs.insert(prefix);
+                    new_dirs.insert(prefix.clone());
                 }
             }
         }
@@ -645,6 +762,7 @@ fn check_space(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) 
     }
     let sources = sources(payloads);
     let mut needed: u64 = 0;
+    let mut dev_cache: HashMap<&Path, Option<u64>> = HashMap::new();
     for item in &layout.items {
         if item.entry.kind != "file" {
             continue;
@@ -656,7 +774,13 @@ fn check_space(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) 
         let Ok(md) = fs::symlink_metadata(&source) else {
             continue;
         };
-        let moved = md.nlink() == 1 && device_of(&item.dest) == Some(md.dev());
+        let dest_dev = if item.from_dir {
+            device_of(&item.dest)
+        } else {
+            let parent = item.dest.parent().unwrap_or(&item.dest);
+            *dev_cache.entry(parent).or_insert_with(|| device_of(parent))
+        };
+        let moved = md.nlink() == 1 && dest_dev == Some(md.dev());
         if !moved {
             needed += md.len();
         }
@@ -666,7 +790,19 @@ fn check_space(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) 
         .iter()
         .map(|a| a.text.len() as u64)
         .sum::<u64>();
-    needed += serde_json::to_vec(&plan.receipt)?.len() as u64;
+    struct ByteCount(u64);
+    impl Write for ByteCount {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut receipt_bytes = ByteCount(0);
+    serde_json::to_writer(&mut receipt_bytes, &plan.receipt)?;
+    needed += receipt_bytes.0;
     let (free, total) = space(root)?;
     let reserve = total / 20;
     if needed.saturating_add(reserve) > free {
@@ -1167,6 +1303,7 @@ fn stage(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) -> Res
         digest: Option<String>,
     }
     let mut file_items: Vec<FileWork<'_>> = Vec::new();
+    let mut dirs_cache = DirCache::default();
     for item in &layout.items {
         if item.tree.is_none() {
             let relative = item
@@ -1175,7 +1312,7 @@ fn stage(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) -> Res
                 .unwrap_or(&item.dest)
                 .to_string_lossy()
                 .into_owned();
-            confined(root, &relative, true)?;
+            dirs_cache.confined(root, &relative, true)?;
         }
         match item.entry.kind.as_str() {
             "dir" => {

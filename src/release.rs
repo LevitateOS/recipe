@@ -41,10 +41,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
-    io::{Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{BufReader, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -385,7 +385,12 @@ pub fn discard(dir: &Path) {
 
 /// Make the missing directories above `rel` in `dir`, refusing a path below
 /// a member that is not a directory.
-fn parents(dir: &Path, rel: &str, kinds: &BTreeMap<String, String>) -> Result<PathBuf> {
+fn parents(
+    dir: &Path,
+    rel: &str,
+    kinds: &BTreeMap<String, String>,
+    verified_dirs: &mut HashSet<String>,
+) -> Result<PathBuf> {
     let mut path = dir.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
     let mut sofar = String::new();
@@ -394,19 +399,25 @@ fn parents(dir: &Path, rel: &str, kinds: &BTreeMap<String, String>) -> Result<Pa
             sofar.push('/');
         }
         sofar.push_str(part);
+        path.push(part);
+        if verified_dirs.contains(&sofar) {
+            continue;
+        }
         if let Some(kind) = kinds.get(&sofar) {
             ensure!(
                 kind == "dir",
                 "the base archive has {rel} below {sofar}, which is not a directory"
             );
         }
-        path.push(part);
         match fs::symlink_metadata(&path) {
-            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.is_dir() => {
+                verified_dirs.insert(sofar.clone());
+            }
             Ok(_) => bail!("the base archive has {rel} below {sofar}, which is not a directory"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&path)?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+                verified_dirs.insert(sofar.clone());
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -428,7 +439,7 @@ pub struct Unpacked {
 /// `usr/lib/levitate/release.json`.
 pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) -> Result<Unpacked> {
     let archive = folder.join(BASE_ARCHIVE);
-    let file = fs::File::open(&archive)?;
+    let file = BufReader::with_capacity(256 * 1024, fs::File::open(&archive)?);
     let decoder = zstd::stream::read::Decoder::new(file)
         .with_context(|| format!("{} is not zstd", archive.display()))?;
     let mut tar = tar::Archive::new(decoder);
@@ -436,9 +447,10 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
     let mut seeds: BTreeMap<String, Entry> = BTreeMap::new();
     let mut paths: BTreeMap<String, String> = BTreeMap::new();
     let mut kinds: BTreeMap<String, String> = BTreeMap::new();
+    let mut verified_dirs: HashSet<String> = HashSet::new();
     let (mut passwd, mut group) = (String::new(), String::new());
     let mut left_out = 0;
-    let mut buffer = vec![0u8; 1 << 16];
+    let mut buffer = vec![0u8; 256 * 1024];
     for member in tar
         .entries()
         .with_context(|| format!("reading {}", archive.display()))?
@@ -499,13 +511,14 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
         };
         if kind.is_dir() {
             entry.kind = "dir".into();
-            let dest = parents(dir, &rel, &kinds)?;
+            let dest = parents(dir, &rel, &kinds, &mut verified_dirs)?;
             match fs::symlink_metadata(&dest) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => bail!("the base archive has {rel} as a directory and as something else"),
                 Err(_) => fs::create_dir(&dest)?,
             }
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+            verified_dirs.insert(rel.clone());
         } else if kind.is_symlink() {
             entry.kind = "symlink".into();
             entry.link = Some(
@@ -549,10 +562,11 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
             entry.link = Some(to);
         } else if kind.is_file() || kind == tar::EntryType::Continuous {
             entry.kind = "file".into();
-            let dest = parents(dir, &rel, &kinds)?;
+            let dest = parents(dir, &rel, &kinds, &mut verified_dirs)?;
             let mut out = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&dest)
                 .with_context(|| format!("unpacking {rel}"))?;
             let mut hash = Sha256::new();
@@ -564,7 +578,7 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
                 hash.update(&buffer[..n]);
                 out.write_all(&buffer[..n])?;
             }
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+            out.set_permissions(fs::Permissions::from_mode(0o600))?;
             entry.sha256 = Some(hex::encode(hash.finalize()));
         } else {
             bail!(
@@ -588,7 +602,7 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
         folder.display()
     );
     // The manifest itself, as this root's record of what it runs.
-    let dest = parents(dir, INSTALLED, &kinds)?;
+    let dest = parents(dir, INSTALLED, &kinds, &mut verified_dirs)?;
     fs::write(&dest, &release.bytes)?;
     files.insert(
         INSTALLED.into(),
@@ -621,13 +635,22 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
         }
     }
     // A hard link carries its first name's owner.
-    let firsts = files.clone();
+    let hardlink_targets: HashMap<String, (Option<String>, Option<String>)> = files
+        .values()
+        .filter(|e| e.kind == "hardlink")
+        .filter_map(|e| e.link.as_deref())
+        .filter_map(|target| {
+            files
+                .get(target)
+                .map(|first| (target.to_owned(), (first.user.clone(), first.group.clone())))
+        })
+        .collect();
     for entry in files.values_mut() {
         if entry.kind == "hardlink"
-            && let Some(first) = entry.link.as_ref().and_then(|l| firsts.get(l))
+            && let Some((user, group)) = entry.link.as_deref().and_then(|l| hardlink_targets.get(l))
         {
-            entry.user = first.user.clone();
-            entry.group = first.group.clone();
+            entry.user = user.clone();
+            entry.group = group.clone();
         }
     }
     let accounts = account_lines(root, &passwd, &group)?;
@@ -662,31 +685,35 @@ fn base_package(release: &Release, files: BTreeMap<String, Entry>) -> Package {
 /// files and directories only.
 pub fn unpack_recipes(folder: &Path, dir: &Path) -> Result<()> {
     let archive = folder.join(RECIPES_ARCHIVE);
-    let decoder = zstd::stream::read::Decoder::new(fs::File::open(&archive)?)
+    let file = BufReader::with_capacity(256 * 1024, fs::File::open(&archive)?);
+    let decoder = zstd::stream::read::Decoder::new(file)
         .with_context(|| format!("{} is not zstd", archive.display()))?;
     let mut tar = tar::Archive::new(decoder);
     let mut kinds = BTreeMap::new();
+    let mut verified_dirs = HashSet::new();
     for member in tar.entries()? {
         let mut member = member?;
         let Some(rel) = member_name(&member.path()?)? else {
             continue;
         };
         let kind = member.header().entry_type();
-        let dest = parents(dir, &rel, &kinds)?;
+        let dest = parents(dir, &rel, &kinds, &mut verified_dirs)?;
         if kind.is_dir() {
             if fs::symlink_metadata(&dest).is_err() {
                 fs::create_dir(&dest)?;
             }
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+            verified_dirs.insert(rel.clone());
             kinds.insert(rel, "dir".to_owned());
         } else if kind.is_file() || kind == tar::EntryType::Continuous {
             let mut out = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o644)
                 .open(&dest)
                 .with_context(|| format!("unpacking {rel} of the recipes archive"))?;
             std::io::copy(&mut member, &mut out)?;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+            out.set_permissions(fs::Permissions::from_mode(0o644))?;
             kinds.insert(rel, "file".to_owned());
         } else {
             bail!("the recipes archive has {rel}, which is not a regular file or a directory");

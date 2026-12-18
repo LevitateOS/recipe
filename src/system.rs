@@ -2184,10 +2184,11 @@ pub fn observe(
     let root_user = unsafe { libc::geteuid() } == 0;
     let mut found = BTreeMap::new();
     let mut to_hash: Vec<(String, PathBuf)> = Vec::new();
+    let mut dirs = journal::DirCache::default();
     for name in paths {
         // Below a path that is not a directory (a file that becomes a
         // directory in this change) nothing can be there.
-        let Some(path) = journal::lookup(root, name)? else {
+        let Some(path) = dirs.lookup(root, name)? else {
             continue;
         };
         let md = match fs::symlink_metadata(&path) {

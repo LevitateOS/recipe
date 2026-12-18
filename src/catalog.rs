@@ -10,10 +10,69 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The version of the JSON printed by `recipe list --json`.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Map `f` over `items` in input order, using up to 8 worker threads when
+/// there are enough items to amortize thread creation.
+fn par_map<T: Sync, R: Send>(items: &[T], f: &(impl Fn(&T) -> R + Sync)) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(items.len());
+    if items.len() < 4 || workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (next, results) = (&next, &results);
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        return;
+                    };
+                    let value = f(item);
+                    results.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(value);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|slot| slot.expect("every item evaluated"))
+        .collect()
+}
+
+/// Read catalog entries for `paths` in parallel, preserving input order.
+pub fn read_entries(
+    paths: &[PathBuf],
+    search_path: Option<&Path>,
+) -> Vec<Result<serde_json::Value>> {
+    par_map(paths, &|path| entry(path, search_path))
+}
+
+/// Like [`read_entries`], skipping module files (`None`) in parallel.
+pub fn read_non_module_entries(
+    paths: &[PathBuf],
+    search_path: Option<&Path>,
+) -> Vec<Option<Result<serde_json::Value>>> {
+    par_map(paths, &|path| {
+        if is_module(path) {
+            None
+        } else {
+            Some(entry(path, search_path))
+        }
+    })
+}
 
 /// One recipe as a catalog entry.
 ///
@@ -108,6 +167,9 @@ pub fn is_module(path: &Path) -> bool {
     let Ok(source) = std::fs::read_to_string(path) else {
         return false;
     };
+    if !source.contains("RECIPE_API") && !source.contains("NEEDS") {
+        return true;
+    }
     let Ok(ast) = crate::core::invocation::compile_engine().compile(&source) else {
         return false;
     };
@@ -268,13 +330,28 @@ pub fn index(folder: &Path) -> Result<Index> {
     let mut recipes = Vec::new();
     let mut problems = Vec::new();
     let mut listed = vec![SOURCE_FILE.to_owned()];
-    for stem in &stems {
+    let canonical_folder = folder.canonicalize().ok();
+    let compiled_stems = par_map(&stems, &|stem| {
         let recipe = format!("{stem}.rhai");
-        if is_module(&folder.join(&recipe)) {
-            continue; // listed with the recipes that import it
+        let path = folder.join(&recipe);
+        if is_module(&path) {
+            return None; // listed with the recipes that import it
         }
-        let compiled = match crate::needs::declaration(&folder.join(&recipe), Some(folder)) {
-            Ok(declaration) => declaration,
+        Some(
+            crate::needs::declaration(&path, Some(folder)).map(|compiled| {
+                let mut value = entry_of(&compiled);
+                value["runs_in"] = crate::execution::runs_in(&compiled.recipe, Some(folder)).into();
+                (compiled, value)
+            }),
+        )
+    });
+    for (stem, compiled_stem) in stems.iter().zip(compiled_stems) {
+        let Some(compiled_stem) = compiled_stem else {
+            continue;
+        };
+        let recipe = format!("{stem}.rhai");
+        let (compiled, mut value) = match compiled_stem {
+            Ok(pair) => pair,
             Err(error) => {
                 problems.push(format!("{recipe}: {error:#}"));
                 continue;
@@ -288,8 +365,6 @@ pub fn index(folder: &Path) -> Result<Index> {
             ));
             continue;
         }
-        let mut value = entry_of(&compiled);
-        value["runs_in"] = crate::execution::runs_in(&compiled.recipe, Some(folder)).into();
         if value["name"] != *stem {
             problems.push(format!(
                 "{recipe}: declares the name {}; a recipe is looked up by its file name, so they must agree",
@@ -314,7 +389,7 @@ pub fn index(folder: &Path) -> Result<Index> {
             if name == recipe {
                 continue;
             }
-            if source.parent() != folder.canonicalize().ok().as_deref() {
+            if source.parent() != canonical_folder.as_deref() {
                 problems.push(format!(
                     "{recipe}: is compiled from {}, which is not in this folder",
                     source.display()

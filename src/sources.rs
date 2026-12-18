@@ -1425,12 +1425,15 @@ fn read_folder(path: &Path, recipes: &mut Vec<serde_json::Value>, problems: &mut
         .filter(|path| {
             path.extension()
                 .is_some_and(|extension| extension == "rhai")
-                && !catalog::is_module(path)
         })
         .collect();
     names.sort();
-    for recipe in names {
-        match catalog::entry(&recipe, Some(path)) {
+    let results = catalog::read_non_module_entries(&names, Some(path));
+    for (recipe, outcome) in names.into_iter().zip(results) {
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        match outcome {
             Ok(entry) => recipes.push(entry),
             Err(error) => problems.push(Problem {
                 path: recipe,
