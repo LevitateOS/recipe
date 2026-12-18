@@ -2797,6 +2797,11 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
             .count()
             > 1;
     let mut batch_items: Vec<ProducedBatchItem> = Vec::new();
+    // Packages an earlier recipe in this batch already produced are in this
+    // batch's final apply, so later recipes see them as held instead of
+    // rebuilding the same dependencies and keeping another copy of their
+    // outputs until the commit.
+    let mut batch_held = held.clone();
     for (named, this) in prepared {
         if check_stop(cli).is_err() {
             outcomes.not_begun(&named);
@@ -2826,8 +2831,26 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
                     outcomes.failed(&named, error);
                 }
                 Prepared::Run(path) => {
-                    match produce_for_batch(cli, site, &held, &named, &path, &args) {
-                        Ok(item) => batch_items.push(item),
+                    match produce_for_batch(cli, site, &batch_held, &named, &path, &args) {
+                        Ok(item) => {
+                            for payload in &item.payloads {
+                                let package = &payload.package;
+                                batch_held.packages.entry(package.name.clone()).or_insert_with(|| {
+                                    system::Package {
+                                        name: package.name.clone(),
+                                        version: package.version.clone(),
+                                        recipe: package.recipe.clone(),
+                                        recipe_digest: package.recipe_digest.clone(),
+                                        architecture: package.architecture.clone(),
+                                        target: package.target.clone(),
+                                        dependencies: package.dependencies.clone(),
+                                        files: BTreeMap::new(),
+                                        accounts: Vec::new(),
+                                    }
+                                });
+                            }
+                            batch_items.push(item);
+                        }
                         Err(error) => {
                             if action == "install" && ended.is_none() {
                                 ended =
