@@ -1139,15 +1139,19 @@ fn finish_generation(
     file.write_all(&receipt)?;
     file.sync_all()?;
     fs::set_permissions(pending.path(), fs::Permissions::from_mode(0o755))?;
+    let mut dirs = Vec::new();
     for entry in walkdir::WalkDir::new(pending.path())
         .follow_links(false)
         .contents_first(true)
     {
         let entry = entry?;
         if entry.file_type().is_dir() {
-            File::open(entry.path())?.sync_all()?;
+            dirs.push(entry.into_path());
         }
     }
+    let dir_refs: Vec<(&Path, Option<(u32, std::time::SystemTime)>)> =
+        dirs.iter().map(|p| (p.as_path(), None)).collect();
+    crate::fsx::sync_new_directories(&dir_refs)?;
     let generation = pending.keep();
     File::open(root.join(GENERATIONS))?.sync_all()?;
     let target =

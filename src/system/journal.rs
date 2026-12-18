@@ -1147,6 +1147,19 @@ pub(super) fn apply(
     if let Some(map) = journal_value.as_object_mut() {
         map.remove("receipt");
         map.remove("accounts");
+        // Untouched paths are never staged, written, or rolled back; omit them
+        // from the journal's `wanted` map to keep `change.json` proportional
+        // to the actual delta.
+        if !plan.untouched.is_empty() {
+            if let Some(wanted) = map.get_mut("wanted").and_then(|v| v.as_object_mut()) {
+                for path in &plan.untouched {
+                    wanted.remove(path);
+                }
+            }
+            if let Some(untouched) = map.get_mut("untouched").and_then(|v| v.as_array_mut()) {
+                untouched.clear();
+            }
+        }
     }
     let mut journal = Journal {
         schema_version: SCHEMA,
@@ -1470,10 +1483,14 @@ fn sync_filesystems(root: &Path, layout: &Layout) -> Result<()> {
         .chain(layout.links.iter().map(|l| &l.dest))
         .chain(&seeds)
         .chain(std::iter::once(&layout.staged_receipt));
+    let mut seen_parents = std::collections::HashSet::new();
     for path in paths {
         let Some(parent) = path.parent() else {
             continue;
         };
+        if !seen_parents.insert(parent) {
+            continue;
+        }
         let Some(md) = lstat(parent)? else {
             continue;
         };

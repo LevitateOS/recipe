@@ -62,6 +62,15 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn ensure_no_symlink_components(dest: &Path, full_path: &Path) -> Result<(), Box<EvalAltResult>> {
+    let mut verified = std::collections::HashSet::new();
+    ensure_no_symlink_components_cached(dest, full_path, &mut verified)
+}
+
+fn ensure_no_symlink_components_cached(
+    dest: &Path,
+    full_path: &Path,
+    verified_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<(), Box<EvalAltResult>> {
     full_path.strip_prefix(dest).map_err(|_| {
         format!(
             "archive contains path outside destination: {}",
@@ -71,7 +80,12 @@ fn ensure_no_symlink_components(dest: &Path, full_path: &Path) -> Result<(), Box
 
     // Include the destination and its ancestors: even a safe archive member
     // escapes if extraction creates its destination through an existing link.
+    // Stop walking once we reach an already-verified non-symlink directory.
+    let mut to_cache = Vec::new();
     for path in full_path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        if verified_dirs.contains(path) {
+            break;
+        }
         match std::fs::symlink_metadata(path) {
             Ok(md) if md.file_type().is_symlink() => {
                 return Err(format!(
@@ -80,7 +94,11 @@ fn ensure_no_symlink_components(dest: &Path, full_path: &Path) -> Result<(), Box
                 )
                 .into());
             }
-            Ok(_) => {}
+            Ok(md) => {
+                if md.file_type().is_dir() {
+                    to_cache.push(path.to_path_buf());
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(format!(
@@ -91,6 +109,9 @@ fn ensure_no_symlink_components(dest: &Path, full_path: &Path) -> Result<(), Box
                 .into());
             }
         }
+    }
+    for dir in to_cache {
+        verified_dirs.insert(dir);
     }
 
     Ok(())
@@ -131,6 +152,7 @@ fn ensure_link_target_within_dest(
 /// Extract a tar archive with optional decompression
 fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>> {
     let mut archive = tar::Archive::new(reader);
+    let mut verified_dirs = std::collections::HashSet::new();
 
     // Unpack with security checks
     for entry in archive
@@ -163,7 +185,7 @@ fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>
         // Block tar "symlink swap" / link-based extraction escapes:
         // if any existing component is a symlink, writing through it could
         // escape `dest` even when `path` is syntactically safe.
-        ensure_no_symlink_components(dest, &full_path)?;
+        ensure_no_symlink_components_cached(dest, &full_path, &mut verified_dirs)?;
 
         // Validate link targets before extraction.
         let entry_type = entry.header().entry_type();
@@ -181,7 +203,13 @@ fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>
                 };
                 ensure_link_target_within_dest(dest, base, &link_name)?;
                 if entry_type == tar::EntryType::Link {
-                    ensure_no_symlink_components(dest, &dest.join(&link_name))?;
+                    ensure_no_symlink_components_cached(
+                        dest,
+                        &dest.join(&link_name),
+                        &mut verified_dirs,
+                    )?;
+                } else {
+                    verified_dirs.remove(&full_path);
                 }
             } else {
                 return Err(format!(
@@ -242,7 +270,7 @@ fn extract_tar_file(
 ) -> Result<(), Box<EvalAltResult>> {
     let file = crate::helpers::confine::open_read(archive_path)
         .map_err(|e| format!("cannot open {}: {}", archive_path.display(), e))?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::with_capacity(512 * 1024, file);
     match format {
         "tar.gz" => extract_tar(flate2::read::GzDecoder::new(reader), dest),
         "tar.xz" => extract_tar(xz2::read::XzDecoder::new(reader), dest),
@@ -264,7 +292,7 @@ fn extract_tar_file(
 fn extract_apk(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult>> {
     let file = crate::helpers::confine::open_read(archive_path)
         .map_err(|e| format!("cannot open {}: {}", archive_path.display(), e))?;
-    let mut source = BufReader::new(file);
+    let mut source = BufReader::with_capacity(512 * 1024, file);
 
     let mut extracted_members = 0usize;
     while !source
@@ -423,7 +451,7 @@ fn extract_deb(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult
     };
     file.seek(SeekFrom::Start(at))
         .map_err(|e| format!("deb read error for {}: {}", archive_path.display(), e))?;
-    let member = file.take(size);
+    let member = BufReader::with_capacity(512 * 1024, file.take(size));
     match kind.as_str() {
         "gz" => extract_tar(flate2::read::GzDecoder::new(member), dest),
         "xz" => extract_tar(xz2::read::XzDecoder::new(member), dest),
@@ -442,6 +470,7 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult
         .map_err(|e| format!("cannot open {}: {}", archive_path.display(), e))?;
 
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("zip read error: {}", e))?;
+    let mut verified_dirs = std::collections::HashSet::new();
 
     for i in 0..archive.len() {
         let mut file = archive
@@ -456,7 +485,7 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult
             return Err(format!("zip contains unsafe path: {raw_name}").into());
         }
         let outpath = dest.join(path);
-        ensure_no_symlink_components(dest, &outpath)?;
+        ensure_no_symlink_components_cached(dest, &outpath, &mut verified_dirs)?;
 
         // Zip stores a symlink as a member whose mode says so and whose data
         // is the target; extract it as a link, like tar, not as a text file.

@@ -322,6 +322,16 @@ fn apply_base(
             );
         }
         let payloads = std::slice::from_ref(&payload);
+        // Drop untouched files from the staging folder before `system::apply`
+        // runs `syncfs` so the kernel does not flush gigabytes of doomed files
+        // to disk right before `release::discard` unlinks them.
+        for rel in &based.plan.untouched {
+            if let Some(entry) = payload.package.files.get(rel)
+                && entry.kind != "dir"
+            {
+                let _ = std::fs::remove_file(dir.join(rel));
+            }
+        }
         eprintln!("Writing the base...");
         let records = Records {
             history: history_of(cli, &based.plan.changes),

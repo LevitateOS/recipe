@@ -914,6 +914,7 @@ pub fn reconcile(
                             continue;
                         }
                         *entry = current.clone();
+                        untouched.insert(path.clone());
                     } else {
                         ensure!(
                             old.packages
