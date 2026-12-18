@@ -398,6 +398,9 @@ pub fn register_all(engine: &mut Engine, programs: bool) {
         "enable_service",
         |tree: &str, unit: &str, service: &str| tree::enable_service(tree, unit, service)
     );
+    helper!(engine, "enable_dbus_alias", |tree: &str, unit: &str| {
+        tree::enable_dbus_alias(tree, unit)
+    });
 
     // Build helpers (build/extract)
     // extract(archive, dest) -> ()

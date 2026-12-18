@@ -161,3 +161,44 @@ pub fn enable_service(tree: &str, unit: &str, service: &str) -> Result<(), Box<E
         ),
     }
 }
+
+/// `enable_dbus_alias(tree, unit)`: install only the `Alias=` symlinks declared
+/// in a systemd unit's `[Install]` section (`etc/systemd/system/<alias> ->
+/// /usr/lib/systemd/system/<unit>`) without pulling the unit into
+/// `multi-user.target.wants`. Enables D-Bus / socket on-demand activation
+/// without eager boot startup. No-op on OpenRC (`apk`) trees.
+pub fn enable_dbus_alias(tree: &str, unit: &str) -> Result<(), Box<EvalAltResult>> {
+    match FORMAT.with(Cell::get) {
+        Some("rpm") => {
+            if unit.is_empty() {
+                return Ok(());
+            }
+            let file = format!("usr/lib/systemd/system/{unit}");
+            let text = tree_text(tree, &file)?;
+            let target = format!("/{file}");
+            let mut linked = false;
+            for line in text.lines() {
+                if let Some(aliases) = line.strip_prefix("Alias=") {
+                    for alias in aliases.split_whitespace() {
+                        put_link(tree, &format!("etc/systemd/system/{alias}"), &target)?;
+                        linked = true;
+                    }
+                }
+            }
+            if !linked {
+                return Err(format!(
+                    "{}: /{file} declares no Alias= line for D-Bus activation",
+                    owner()
+                )
+                .into());
+            }
+            Ok(())
+        }
+        Some("apk") => Ok(()),
+        _ => Err(
+            "enable_dbus_alias chooses systemd or OpenRC by PACKAGE_FORMAT, which only a recipe \
+             with PACKAGES has; write the links with put_link instead"
+                .into(),
+        ),
+    }
+}
