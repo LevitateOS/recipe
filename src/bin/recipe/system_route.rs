@@ -1291,7 +1291,7 @@ fn write_produced(
     let receipt = std::mem::take(&mut plan.receipt);
     // It is in the root: say so in every record before anything else.
     let remembered = record(cli, site, records, None, &receipt);
-    system::written(root, plan.beyond_profile())?;
+    system::written(root, plan.beyond_profile(), plan.affects_library_cache())?;
     // Commands of the system profile that come before the root's own on
     // PATH are told once (root-safety design, section 7).
     for found in levitate_recipe::packages::hidden_in_system_profile(
@@ -1388,7 +1388,7 @@ fn remove_from(
     system::apply(root, None, &[], &plan, serde_json::to_value(&records)?)?;
     let receipt = std::mem::take(&mut plan.receipt);
     let remembered = record(cli, site, records, None, &receipt);
-    system::written(root, plan.beyond_profile())?;
+    system::written(root, plan.beyond_profile(), plan.affects_library_cache())?;
     tell(&plan, &[]);
     if had_session && !has_session(root) {
         eprintln!(
@@ -2616,7 +2616,8 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
         || all.iter().any(|written| !written.expects.is_empty())
         || digests(&before) != digests(&held)
         // An earlier change's effects failed or were cut off.
-        || system::effects_due(site.root);
+        || system::effects_due(site.root)
+        || system::ldconfig_due(site.root);
     let mut effects = if changed {
         effects(cli, site.root, &site.place, &held)
     } else {
@@ -3124,14 +3125,24 @@ pub(super) fn effects(cli: &Cli, root: &Path, place: &str, held: &Receipt) -> Ef
     } else {
         (Run::Unchanged, None)
     };
+    let cache = if system::ldconfig_due(root)
+        || std::fs::symlink_metadata(root.join(LIBRARY_CACHE)).is_err()
+    {
+        Cache::of(root)
+    } else {
+        Cache::Unchanged
+    };
     let effects = Effects {
         recipe,
-        cache: Cache::of(root),
+        cache,
         receipt,
         refused: None,
     };
     if !effects.failed() && !matches!(effects.recipe, Run::Skipped) {
         system::effects_ran(root);
+    }
+    if matches!(effects.cache, Cache::Done | Cache::None) {
+        system::ldconfig_ran(root);
     }
     effects
 }
@@ -3203,7 +3214,7 @@ fn apply_effects(
     // Nothing is recorded of the caches.
     let records = serde_json::to_value(Records::default())?;
     system::apply(root, None, &payloads, &plan, records)?;
-    system::written(root, false)?;
+    system::written(root, false, plan.affects_library_cache())?;
     let files = plan
         .receipt
         .packages
@@ -3433,7 +3444,11 @@ fn recover(cli: &Cli, site: &Site<'_>, abandon: bool) -> Result<system::Recovere
         let after = system::read_receipt(site.root)?;
         repair_modes(site.root, &after)?;
         let recorded = record(cli, site, records, Some(recovered.started_at), &after);
-        system::written(site.root, recovered.beyond_profile)?;
+        system::written(
+            site.root,
+            recovered.beyond_profile,
+            recovered.affects_library_cache,
+        )?;
         recorded?;
     }
     Ok(done)
@@ -3508,11 +3523,12 @@ fn recover_command(cli: &Cli, abandon: bool) -> Result<()> {
         super::recab_lock::before_write()?;
     }
     let done = recover(cli, &site, abandon)?;
-    let effects = if done.record().is_some() || system::effects_due(&root) {
-        effects(cli, &root, &site.place, &system::read_receipt(&root)?)
-    } else {
-        Effects::unchanged()
-    };
+    let effects =
+        if done.record().is_some() || system::effects_due(&root) || system::ldconfig_due(&root) {
+            effects(cli, &root, &site.place, &system::read_receipt(&root)?)
+        } else {
+            Effects::unchanged()
+        };
     let text = done.message().unwrap_or_else(|| match done.operation() {
         Some(operation) => format!(
             "The system change ({operation}) had been written in {}; what it left behind was deleted.",

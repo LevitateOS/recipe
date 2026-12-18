@@ -17,9 +17,10 @@ use std::{
 pub const RECEIPT: &str = "usr/lib/recipe/system.json";
 mod journal;
 pub use journal::{
-    EFFECTS_DUE, JOURNAL, MODES_CHECKED, Record as RecoveredRecord, Recovered,
-    describe as describe_change, effects_due, effects_ran, mark_effects_due, mark_modes_checked,
-    modes_checked, pending as pending_change, pending_line as pending_change_line, recover, size,
+    EFFECTS_DUE, JOURNAL, LDCONFIG_DUE, MODES_CHECKED, Record as RecoveredRecord, Recovered,
+    describe as describe_change, effects_due, effects_ran, ldconfig_due, ldconfig_ran,
+    mark_effects_due, mark_ldconfig_due, mark_modes_checked, modes_checked,
+    pending as pending_change, pending_line as pending_change_line, recover, size,
     skip_space_check, written,
 };
 pub const PROFILE: &str = "usr/lib/recipe/profile";
@@ -771,6 +772,31 @@ impl Plan {
                 .chain(self.stale_new.iter().map(|(path, _)| path))
                 .any(|path| !Path::new(path).starts_with(PROFILE))
     }
+
+    /// Whether the change writes or removes any file that can affect `etc/ld.so.cache`.
+    pub fn affects_library_cache(&self) -> bool {
+        self.wanted
+            .keys()
+            .filter(|path| !self.untouched.contains(*path))
+            .chain(&self.removals)
+            .any(|path| {
+                if Path::new(path).starts_with(PROFILE) {
+                    return false;
+                }
+                path == "etc/ld.so.conf"
+                    || path.starts_with("etc/ld.so.conf.d/")
+                    || path.starts_with("lib/")
+                    || path.starts_with("lib64/")
+                    || path.starts_with("usr/lib/")
+                    || path.starts_with("usr/lib64/")
+                    || path.starts_with("usr/local/lib/")
+                    || path.starts_with("usr/local/lib64/")
+                    || Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".so") || name.contains(".so."))
+            })
+    }
 }
 
 /// Where a configuration file the administrator changed is kept: a file or
@@ -909,6 +935,9 @@ pub fn reconcile(
                     if path.starts_with("etc/") && existing != entry {
                         kept.insert(path.clone());
                         beside.insert(path.clone());
+                    } else if existing == entry && matches!(entry.kind.as_str(), "file" | "symlink")
+                    {
+                        untouched.insert(path.clone());
                     }
                 } else {
                     ensure!(owned, "unowned administrator/base file conflict at {path}");
@@ -923,6 +952,11 @@ pub fn reconcile(
                         } else {
                             beside.insert(path.clone());
                         }
+                    } else if !kept.contains(path)
+                        && existing == entry
+                        && matches!(entry.kind.as_str(), "file" | "symlink")
+                    {
+                        untouched.insert(path.clone());
                     }
                 }
             }

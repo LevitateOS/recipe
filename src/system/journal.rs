@@ -46,6 +46,9 @@ pub const JOURNAL: &str = "usr/lib/recipe/change.json";
 /// In a root whose caches do not have its last change in them yet: made
 /// before the journal goes, deleted once the effects ran ([`effects_ran`]).
 pub const EFFECTS_DUE: &str = "usr/lib/recipe/effects-due";
+/// In a root whose glibc library cache does not have its last library-affecting
+/// change in it yet: made before the journal goes, deleted once [`ldconfig_ran`].
+pub const LDCONFIG_DUE: &str = "usr/lib/recipe/ldconfig-due";
 /// In a root whose files were looked through once for the set-user-ID and
 /// set-group-ID bits Recipe up to 0.2.0 left out ([`modes_checked`]).
 pub const MODES_CHECKED: &str = "usr/lib/recipe/modes-checked";
@@ -740,14 +743,38 @@ fn read_journal(path: &Path) -> Result<Option<Journal>> {
 /// shares the filesystem and no other name uses it, else copied; its digest
 /// checked, its mode, owner and attributes set.
 fn put_file(source: &Path, temp: &Path, entry: &Entry, name: &str) -> Result<()> {
+    let movable = fs::symlink_metadata(source).is_ok_and(|md| {
+        md.is_file()
+            && md.nlink() == 1
+            && temp
+                .parent()
+                .and_then(|p| fs::metadata(p).ok())
+                .is_some_and(|p| p.dev() == md.dev())
+    });
+    let digest = if movable {
+        target::hash_all(&[source])?.pop()
+    } else {
+        None
+    };
+    put_file_with_digest(source, temp, entry, name, digest.as_deref())
+}
+
+fn put_file_with_digest(
+    source: &Path,
+    temp: &Path,
+    entry: &Entry,
+    name: &str,
+    precomputed_digest: Option<&str>,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
     ensure!(
         fs::symlink_metadata(source)?.is_file(),
         "payload {} is not a regular file",
         source.display()
     );
-    let digest = target::hash_all(&[source])?.pop();
-    if move_payload(source, temp, entry, name, digest.as_ref())? {
+    if let Some(digest) = precomputed_digest
+        && move_payload(source, temp, entry, name, Some(&digest.to_owned()))?
+    {
         return Ok(());
     }
     let _ = fs::remove_file(temp);
@@ -758,7 +785,7 @@ fn put_file(source: &Path, temp: &Path, entry: &Entry, name: &str) -> Result<()>
         .create_new(true)
         .open(temp)
         .with_context(|| format!("writing {}", temp.display()))?;
-    let mut buffer = vec![0; 1 << 16];
+    let mut buffer = vec![0; 256 * 1024];
     loop {
         let n = std::io::Read::read(&mut input, &mut buffer)?;
         if n == 0 {
@@ -1034,9 +1061,12 @@ pub(super) fn apply(
 /// `effects_due` the root says from now on that its caches lack a change,
 /// until [`effects_ran`]. The root is marked as [`modes_checked`]: the caller
 /// has looked for lost bits and given them back before.
-pub fn written(root: &Path, effects_due: bool) -> Result<()> {
+pub fn written(root: &Path, effects_due: bool, ldconfig_due: bool) -> Result<()> {
     if effects_due {
         mark_effects_due(root)?;
+    }
+    if ldconfig_due {
+        mark_ldconfig_due(root)?;
     }
     if !modes_checked(root) {
         mark(root, MODES_CHECKED)?;
@@ -1084,6 +1114,23 @@ pub fn effects_ran(root: &Path) {
     }
 }
 
+/// The library cache of the root at `root` is to be rebuilt, until [`ldconfig_ran`].
+pub fn mark_ldconfig_due(root: &Path) -> Result<()> {
+    mark(root, LDCONFIG_DUE)
+}
+
+/// Whether the library cache of the root at `root` lacks a library-affecting change.
+pub fn ldconfig_due(root: &Path) -> bool {
+    confined(root, LDCONFIG_DUE, false).is_ok_and(|due| due.exists())
+}
+
+/// The library cache of the root at `root` was rebuilt (or not needed).
+pub fn ldconfig_ran(root: &Path) {
+    if let Ok(due) = confined(root, LDCONFIG_DUE, false) {
+        let _ = fs::remove_file(due);
+    }
+}
+
 /// The staging phase. Returns the SHA-256 of the staged receipt.
 fn stage(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) -> Result<String> {
     // This computer's account files first (in shared mode): the owners
@@ -1113,6 +1160,13 @@ fn stage(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) -> Res
             step("staging");
         }
     }
+    struct FileWork<'a> {
+        item: &'a Item,
+        source: PathBuf,
+        movable: bool,
+        digest: Option<String>,
+    }
+    let mut file_items: Vec<FileWork<'_>> = Vec::new();
     for item in &layout.items {
         if item.tree.is_none() {
             let relative = item
@@ -1124,21 +1178,101 @@ fn stage(root: &Path, payloads: &[Payload], plan: &Plan, layout: &Layout) -> Res
             confined(root, &relative, true)?;
         }
         match item.entry.kind.as_str() {
-            "dir" => put_dir(&item.temp, &item.entry)?,
-            "symlink" => put_symlink(&item.temp, &item.entry)?,
+            "dir" => {
+                put_dir(&item.temp, &item.entry)?;
+                step("staging");
+            }
+            "symlink" => {
+                put_symlink(&item.temp, &item.entry)?;
+                step("staging");
+            }
             _ => {
                 let (payload, from) = sources
                     .get(item.name.as_str())
                     .context("payload file is missing")?;
-                put_file(
-                    &payload.root.join(from),
-                    &item.temp,
-                    &item.entry,
-                    &item.name,
-                )?;
+                let source = payload.root.join(from);
+                let movable = fs::symlink_metadata(&source).is_ok_and(|md| {
+                    md.is_file()
+                        && md.nlink() == 1
+                        && item
+                            .temp
+                            .parent()
+                            .and_then(|p| fs::metadata(p).ok())
+                            .is_some_and(|p| p.dev() == md.dev())
+                });
+                file_items.push(FileWork {
+                    item,
+                    source,
+                    movable,
+                    digest: None,
+                });
             }
         }
-        step("staging");
+    }
+    let movable_indices: Vec<usize> = file_items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, work)| work.movable.then_some(idx))
+        .collect();
+    if !movable_indices.is_empty() {
+        let paths: Vec<&Path> = movable_indices
+            .iter()
+            .map(|&idx| file_items[idx].source.as_path())
+            .collect();
+        for (idx, digest) in movable_indices.into_iter().zip(target::hash_all(&paths)?) {
+            file_items[idx].digest = Some(digest);
+        }
+    }
+    if cfg!(not(feature = "test-hooks")) && file_items.len() >= 16 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+            .min(file_items.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (file_items, next, failed) = (&file_items, &next, &failed);
+                scope.spawn(move || {
+                    loop {
+                        if failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            return;
+                        }
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(work) = file_items.get(index) else {
+                            return;
+                        };
+                        if let Err(error) = put_file_with_digest(
+                            &work.source,
+                            &work.item.temp,
+                            &work.item.entry,
+                            &work.item.name,
+                            work.digest.as_deref(),
+                        ) {
+                            failed
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(error);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(error) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(error);
+        }
+    } else {
+        for work in &file_items {
+            put_file_with_digest(
+                &work.source,
+                &work.item.temp,
+                &work.item.entry,
+                &work.item.name,
+                work.digest.as_deref(),
+            )?;
+            step("staging");
+        }
     }
     for account in &layout.accounts {
         confined(
@@ -1500,6 +1634,8 @@ pub struct Record {
     pub started_at: u64,
     /// [`Plan::beyond_profile`] of the change.
     pub beyond_profile: bool,
+    /// [`Plan::affects_library_cache`] of the change.
+    pub affects_library_cache: bool,
 }
 
 /// What [`recover`] did.
@@ -1641,6 +1777,7 @@ pub fn recover(root: &Path, state_root: &Path, abandon: bool) -> Result<Recovere
         value: journal.record.clone(),
         started_at: journal.started_at,
         beyond_profile: plan.beyond_profile(),
+        affects_library_cache: plan.affects_library_cache(),
     };
     let now = sha256_file(&confined(root, RECEIPT, false)?)?;
     if !journal.receipt_after_sha256.is_empty()
@@ -1667,8 +1804,13 @@ pub fn recover(root: &Path, state_root: &Path, abandon: bool) -> Result<Recovere
         remove_temps(&layout)?;
         sync_filesystems(root, &layout)?;
         // What it had put in place stays.
-        if journal.phase == "committing" && plan.beyond_profile() {
-            mark_effects_due(root)?;
+        if journal.phase == "committing" {
+            if plan.beyond_profile() {
+                mark_effects_due(root)?;
+            }
+            if plan.affects_library_cache() {
+                mark_ldconfig_due(root)?;
+            }
         }
         remove_journal(&journal_path)?;
         return Ok(Recovered::Abandoned { operation });

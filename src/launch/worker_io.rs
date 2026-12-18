@@ -753,6 +753,7 @@ pub(crate) fn result_from_tree(
 /// its `ginux start --wait` process with `crate::ginux::stop_group`.)
 pub(crate) fn reap_launcher(child: &mut Child, mut deadline: Instant) -> Result<Option<i32>> {
     let mut interrupted = false;
+    let mut delay = Duration::from_millis(2);
     loop {
         let signal = crate::cancellation::signal();
         if signal != 0 && !interrupted {
@@ -772,7 +773,8 @@ pub(crate) fn reap_launcher(child: &mut Child, mut deadline: Instant) -> Result<
                 return Ok(status.code());
             }
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(25));
             }
             result => {
                 unsafe {

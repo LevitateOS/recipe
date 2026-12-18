@@ -16,6 +16,7 @@ pub use http::{
 pub use verify::{verify_blake3, verify_sha256, verify_sha512};
 
 use rhai::EvalAltResult;
+use std::cell::RefCell;
 use std::time::Duration;
 
 fn validate_http_url(url: &str) -> Result<(), Box<EvalAltResult>> {
@@ -27,24 +28,50 @@ fn validate_http_url(url: &str) -> Result<(), Box<EvalAltResult>> {
     Ok(())
 }
 
+type AgentKey = (bool, Duration);
+type PooledAgent = (ureq::Agent, Option<net::HopRecord>);
+
+thread_local! {
+    static AGENT_POOL: RefCell<Vec<(AgentKey, PooledAgent)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn pooled_agent(https_only: bool, timeout: Duration) -> PooledAgent {
+    let key = (https_only, timeout);
+    AGENT_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some((_, entry)) = pool.iter().find(|(k, _)| *k == key) {
+            return entry.clone();
+        }
+        let (builder, record) = net::agent(
+            ureq::AgentBuilder::new()
+                .try_proxy_from_env(false)
+                .https_only(https_only)
+                .redirects(5)
+                .max_idle_connections_per_host(2)
+                .max_idle_connections(8)
+                .timeout_connect(net::CONNECT_TIMEOUT)
+                .timeout_read(timeout)
+                .timeout_write(timeout)
+                .timeout(timeout),
+        );
+        let entry = (builder.build(), record);
+        pool.push((key, entry.clone()));
+        entry
+    })
+}
+
 /// All acquisition HTTP clients share bounded redirects, verified TLS and
 /// explicit timeouts. Network authority comes from the configured domain in
 /// a Ginux run, and from the pinned grant [`net`] installs in a host run;
 /// never from an inherited proxy environment or a host-side helper.
 fn http_request(url: &str, timeout: Duration) -> Result<Fetch, Box<EvalAltResult>> {
     validate_http_url(url)?;
-    let (builder, record) = net::agent(
-        ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .https_only(url.starts_with("https://"))
-            .redirects(5)
-            .timeout_connect(net::CONNECT_TIMEOUT)
-            .timeout_read(timeout)
-            .timeout_write(timeout)
-            .timeout(timeout),
-    );
+    let (agent, record) = pooled_agent(url.starts_with("https://"), timeout);
+    if let Some(record) = record.as_ref() {
+        record.begin(url);
+    }
     Ok(Fetch {
-        request: builder.build().get(url),
+        request: agent.get(url),
         record,
     })
 }

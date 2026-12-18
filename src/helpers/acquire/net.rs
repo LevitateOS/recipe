@@ -188,7 +188,10 @@ pub(crate) fn refusal(error: &std::io::Error) -> Option<bool> {
 
 /// The hops of one request, as the resolver saw them.
 #[derive(Default)]
-struct Hops(Mutex<Vec<String>>);
+struct Hops {
+    initial: Mutex<Option<String>>,
+    resolved: Mutex<Vec<String>>,
+}
 
 struct GrantResolver(Arc<Hops>);
 
@@ -241,7 +244,7 @@ impl ureq::Resolver for GrantResolver {
                 if let Ok(mut usage) = network.usage.lock() {
                     usage.entry(key.clone()).or_default().attempted = true;
                 }
-                if let Ok(mut hops) = self.0.0.lock() {
+                if let Ok(mut hops) = self.0.resolved.lock() {
                     hops.push(key);
                 }
                 Ok(addresses.clone())
@@ -255,12 +258,21 @@ impl ureq::Resolver for GrantResolver {
             )),
             None => {
                 // A hop after the first is a redirect: the file moved.
+                // When hop 0 reused an existing keep-alive connection, `resolved`
+                // may be empty; compare against the request's initial endpoint.
                 let redirect = self
                     .0
-                    .0
+                    .resolved
                     .lock()
                     .map(|hops| !hops.is_empty())
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || self
+                        .0
+                        .initial
+                        .lock()
+                        .ok()
+                        .and_then(|initial| initial.clone())
+                        .is_some_and(|first| first != key);
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     Refused {
@@ -305,7 +317,28 @@ pub(crate) fn agent(builder: ureq::AgentBuilder) -> (ureq::AgentBuilder, Option<
 }
 
 /// The endpoints one request resolved, in order.
+#[derive(Clone)]
 pub(crate) struct HopRecord(Arc<Hops>);
+
+impl HopRecord {
+    /// Reset per-request hop tracking before reusing a pooled agent for `url`.
+    pub(crate) fn begin(&self, url: &str) {
+        if let Ok(mut resolved) = self.0.resolved.lock() {
+            resolved.clear();
+        }
+        let initial = url::Url::parse(url).ok().and_then(|parsed| {
+            let port = parsed.port_or_known_default()?;
+            let host = match parsed.host()? {
+                url::Host::Ipv6(addr) => format!("[{addr}]"),
+                other => other.to_string(),
+            };
+            Some(normalize(&format!("{host}:{port}")))
+        });
+        if let Ok(mut slot) = self.0.initial.lock() {
+            *slot = initial;
+        }
+    }
+}
 
 /// Record which endpoints answered once a request finished: every hop before
 /// the last answered (a redirect), and the last one answered unless the
@@ -314,7 +347,7 @@ pub(crate) fn finished(record: Option<&HopRecord>, answered: bool) {
     let (Some(record), Some(network)) = (record, NETWORK.get()) else {
         return;
     };
-    let Ok(hops) = record.0.0.lock() else {
+    let Ok(hops) = record.0.resolved.lock() else {
         return;
     };
     let Ok(mut usage) = network.usage.lock() else {
@@ -325,6 +358,15 @@ pub(crate) fn finished(record: Option<&HopRecord>, answered: bool) {
         if index + 1 < count || answered {
             usage.entry(hop.clone()).or_default().connected = true;
         }
+    }
+    if count == 0
+        && answered
+        && let Ok(initial) = record.0.initial.lock()
+        && let Some(key) = initial.as_ref()
+        && let Some(entry) = usage.get_mut(key)
+    {
+        entry.attempted = true;
+        entry.connected = true;
     }
 }
 

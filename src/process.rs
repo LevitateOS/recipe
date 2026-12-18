@@ -296,6 +296,7 @@ impl Run {
             self.route_stderr,
         );
         let mut problem = None;
+        let mut delay = Duration::from_millis(2);
         // Without a deadline, block in wait(): the Ginux domain does not
         // emulate sleeping, so only deadline-bound (coordinator) runs poll.
         let status = match self.deadline {
@@ -330,7 +331,8 @@ impl Run {
                     ));
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(25));
             },
         };
         if status.is_none() {

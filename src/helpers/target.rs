@@ -288,26 +288,9 @@ fn extract_rpm_recorded(archive: &str, root: &str, record: Option<&Path>) -> Res
     let root = Path::new(root);
     confine::mkdir_all(root)?;
     let mut manifest = target::load_deferred(root)?;
-    let mut reader = BufReader::new(confine::open_read(Path::new(archive)).with_context(|| {
-        format!("cannot open RPM {archive}; check the path the recipe acquired it to")
-    })?);
-    let header = rpm_package::read_header(&mut reader)?;
-    let mut members = record.map(|_| Vec::new());
-    read_rpm_payload(&header, reader, root, &mut manifest, members.as_mut())?;
-    // File capabilities live in the package header; encode Linux v2 file
-    // capabilities as raw target xattr bytes.
-    let mut capabilities = Vec::new();
-    for (path, caps) in header.files.iter().zip(&header.caps) {
-        if caps.is_empty() {
-            continue;
-        }
-        capabilities.push(target::Capability {
-            path: path.trim_start_matches('/').to_owned(),
-            xattr: hex::encode(file_caps(caps)?),
-        });
-    }
-    target::apply_capabilities(root, &mut manifest, &capabilities)?;
-    if let (Some(path), Some(members)) = (record, members) {
+    let (members, capabilities) =
+        extract_rpm_into(Path::new(archive), root, &mut manifest, record.is_some())?;
+    if let Some(path) = record {
         target::save_members(
             path,
             &target::Members {
@@ -321,17 +304,69 @@ fn extract_rpm_recorded(archive: &str, root: &str, record: Option<&Path>) -> Res
     target::defer_save(root, manifest)
 }
 
-/// The staging mode a directory this process creates gets: made and removed
-/// beside `record`, so the root it describes stays untouched.
-fn created_dir_mode(record: &Path) -> Result<u32> {
-    let probe = record
-        .parent()
-        .context("member record has no directory")?
-        .join(format!(".recipe-dir-mode-{}", std::process::id()));
+/// Extract an RPM directly into `root` using an isolated in-memory manifest,
+/// returning its recorded [`target::Members`] for later `target::replay`.
+pub(crate) fn extract_rpm_to_members(
+    archive: &Path,
+    root: &Path,
+    dir_mode: u32,
+) -> Result<target::Members> {
+    confine::mkdir_all(root)?;
+    let mut manifest = Manifest::default();
+    let (members, capabilities) = extract_rpm_into(archive, root, &mut manifest, true)?;
+    Ok(target::Members {
+        version: target::MEMBERS_VERSION,
+        dir_mode,
+        members,
+        capabilities,
+    })
+}
+
+fn extract_rpm_into(
+    archive: &Path,
+    root: &Path,
+    manifest: &mut Manifest,
+    record: bool,
+) -> Result<(Vec<target::Member>, Vec<target::Capability>)> {
+    let mut reader = BufReader::new(confine::open_read(archive).with_context(|| {
+        format!(
+            "cannot open RPM {}; check the path the recipe acquired it to",
+            archive.display()
+        )
+    })?);
+    let header = rpm_package::read_header(&mut reader)?;
+    let mut members = record.then(Vec::new);
+    read_rpm_payload(&header, reader, root, manifest, members.as_mut())?;
+    // File capabilities live in the package header; encode Linux v2 file
+    // capabilities as raw target xattr bytes.
+    let mut capabilities = Vec::new();
+    for (path, caps) in header.files.iter().zip(&header.caps) {
+        if caps.is_empty() {
+            continue;
+        }
+        capabilities.push(target::Capability {
+            path: path.trim_start_matches('/').to_owned(),
+            xattr: hex::encode(file_caps(caps)?),
+        });
+    }
+    target::apply_capabilities(root, manifest, &capabilities)?;
+    Ok((members.unwrap_or_default(), capabilities))
+}
+
+/// The staging mode a directory this process creates gets, probed in `parent`.
+pub(crate) fn probe_dir_mode(parent: &Path) -> Result<u32> {
+    let probe = parent.join(format!(".recipe-dir-mode-{}", std::process::id()));
+    let _ = fs::remove_dir(&probe);
     fs::create_dir(&probe)?;
     let mode = fs::symlink_metadata(&probe)?.mode() & 0o7777;
     fs::remove_dir(&probe)?;
     Ok(mode)
+}
+
+/// The staging mode a directory this process creates gets: made and removed
+/// beside `record`, so the root it describes stays untouched.
+fn created_dir_mode(record: &Path) -> Result<u32> {
+    probe_dir_mode(record.parent().context("member record has no directory")?)
 }
 
 /// Extract the data of an Alpine `.apk` into `root`, recording its members
@@ -344,30 +379,69 @@ pub fn extract_apk(archive: &str, root: &str) -> Result<(), Box<EvalAltResult>> 
         let root = Path::new(root);
         confine::mkdir_all(root)?;
         let mut manifest = target::load_deferred(root)?;
-        let mut source =
-            BufReader::new(confine::open_read(Path::new(archive)).with_context(|| {
-                format!("cannot open APK {archive}; check the path the recipe acquired it to")
-            })?);
-        let mut data = 0;
-        while !source.fill_buf()?.is_empty() {
-            let mut segment = Vec::new();
-            let mut gz = flate2::bufread::GzDecoder::new(source);
-            gz.read_to_end(&mut segment)
-                .with_context(|| format!("{archive} is not a complete APK (gzip segment)"))?;
-            source = gz.into_inner();
-            if apk_metadata_segment(&segment)? {
-                continue;
-            }
-            data += 1;
-            read_tar(segment.as_slice(), root, &mut manifest, true, None)
-                .with_context(|| format!("extracting {archive}"))?;
-        }
-        ensure!(
-            data == 1,
-            "{archive} has {data} data segments; an APK has exactly one"
-        );
+        extract_apk_into(Path::new(archive), root, &mut manifest, None)?;
         target::defer_save(root, manifest)
     })())
+}
+
+/// Extract an APK directly into `root` using an isolated in-memory manifest,
+/// returning its recorded [`target::Members`] for later `target::replay`.
+pub(crate) fn extract_apk_to_members(
+    archive: &Path,
+    root: &Path,
+    dir_mode: u32,
+) -> Result<target::Members> {
+    confine::mkdir_all(root)?;
+    let mut manifest = Manifest::default();
+    let mut members = Vec::new();
+    extract_apk_into(archive, root, &mut manifest, Some(&mut members))?;
+    Ok(target::Members {
+        version: target::MEMBERS_VERSION,
+        dir_mode,
+        members,
+        capabilities: Vec::new(),
+    })
+}
+
+fn extract_apk_into(
+    archive: &Path,
+    root: &Path,
+    manifest: &mut Manifest,
+    mut members: Option<&mut Vec<target::Member>>,
+) -> Result<()> {
+    let mut source = BufReader::new(confine::open_read(archive).with_context(|| {
+        format!(
+            "cannot open APK {}; check the path the recipe acquired it to",
+            archive.display()
+        )
+    })?);
+    let mut data = 0;
+    while !source.fill_buf()?.is_empty() {
+        let mut segment = Vec::new();
+        let mut gz = flate2::bufread::GzDecoder::new(source);
+        gz.read_to_end(&mut segment).with_context(|| {
+            format!("{} is not a complete APK (gzip segment)", archive.display())
+        })?;
+        source = gz.into_inner();
+        if apk_metadata_segment(&segment)? {
+            continue;
+        }
+        data += 1;
+        read_tar(
+            segment.as_slice(),
+            root,
+            manifest,
+            true,
+            members.as_deref_mut(),
+        )
+        .with_context(|| format!("extracting {}", archive.display()))?;
+    }
+    ensure!(
+        data == 1,
+        "{} has {data} data segments; an APK has exactly one",
+        archive.display()
+    );
+    Ok(())
 }
 
 /// Whether an APK gzip segment is its signature or control segment: their

@@ -540,12 +540,14 @@ impl Ginux {
                 Some(exit::RUNNING) if attempt == 0 => {
                     let end = Instant::now() + STOPPING_WAIT;
                     let mut stopped = false;
+                    let mut delay = Duration::from_millis(10);
                     while Instant::now() < end {
                         if self.status(name).is_ok_and(|status| !status.running) {
                             stopped = true;
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(250));
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_millis(100));
                     }
                     if !stopped {
                         let stop = self.stop(name)?;
@@ -673,6 +675,7 @@ impl Ginux {
         let stderr = capture(child.stderr.take());
         let end = Instant::now() + deadline;
         let mut stopped = None;
+        let mut delay = Duration::from_millis(2);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
@@ -690,7 +693,8 @@ impl Ginux {
                 stopped = Some(format!("it did not finish within {}s", deadline.as_secs()));
                 break stop_group(&mut child, Duration::from_secs(10));
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(25));
         };
         let stdout = stdout.join().unwrap_or_default();
         let stderr = stderr.join().unwrap_or_default();
@@ -939,10 +943,14 @@ pub(crate) fn stop_group(child: &mut Child, grace: Duration) -> Option<ExitStatu
         libc::kill(group, libc::SIGTERM);
     }
     let end = Instant::now() + grace;
+    let mut delay = Duration::from_millis(2);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) if Instant::now() < end => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(25));
+            }
             _ => {
                 unsafe {
                     libc::kill(group, libc::SIGKILL);

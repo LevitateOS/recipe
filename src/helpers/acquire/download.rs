@@ -174,30 +174,43 @@ fn all_failed(dest: &str, sha256: &str, tried: &[(String, String)]) -> String {
     text
 }
 
+thread_local! {
+    static MIRROR_AGENTS: std::cell::RefCell<Vec<(bool, ureq::Agent)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn pooled_mirror_agent(https_only: bool) -> Option<ureq::Agent> {
+    MIRROR_AGENTS.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some((_, agent)) = pool.iter().find(|(k, _)| *k == https_only) {
+            return Some(agent.clone());
+        }
+        let builder = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .https_only(https_only)
+            .redirects(5)
+            .max_idle_connections_per_host(2)
+            .max_idle_connections(8)
+            .timeout_connect(super::net::CONNECT_TIMEOUT)
+            .timeout_read(Duration::from_secs(300))
+            .timeout_write(Duration::from_secs(300))
+            .timeout(Duration::from_secs(300));
+        let builder = super::net::mirror_agent(builder)?;
+        let agent = builder.build();
+        pool.push((https_only, agent.clone()));
+        Some(agent)
+    })
+}
+
 /// One attempt at a mirror: a complete download, through the mirror
 /// endpoints only (a redirect may reach only the mirrors' hosts).
 fn mirror_impl(address: &str, dest: &str, sha256: &str, size: Option<i64>) -> Result<u64, Fail> {
-    let builder = ureq::AgentBuilder::new()
-        .try_proxy_from_env(false)
-        .https_only(address.starts_with("https://"))
-        .redirects(5)
-        .timeout_connect(super::net::CONNECT_TIMEOUT)
-        .timeout_read(Duration::from_secs(300))
-        .timeout_write(Duration::from_secs(300))
-        .timeout(Duration::from_secs(300));
-    let Some(builder) = super::net::mirror_agent(builder) else {
+    let Some(agent) = pooled_mirror_agent(address.starts_with("https://")) else {
         return Err(Fail::Moved(
             "no network rule is installed for the mirror".into(),
         ));
     };
-    let response = super::net::call(
-        builder
-            .build()
-            .get(address)
-            .set("Accept-Encoding", "identity"),
-        None,
-    )
-    .map_err(|e| call_failure("mirror download failed", e))?;
+    let response = super::net::call(agent.get(address).set("Accept-Encoding", "identity"), None)
+        .map_err(|e| call_failure("mirror download failed", e))?;
     let path = Path::new(dest);
     let filename = path.file_name().unwrap_or_default().to_string_lossy();
     match size {

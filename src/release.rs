@@ -246,6 +246,7 @@ fn place(rel: &str) -> Place {
         || rel == target::MANIFEST
         || rel == system::RECEIPT
         || rel == system::EFFECTS_DUE
+        || rel == system::LDCONFIG_DUE
         || rel == system::MODES_CHECKED
         || rel == system::PROFILE
         || rel.starts_with(&format!("{}/", system::PROFILE))

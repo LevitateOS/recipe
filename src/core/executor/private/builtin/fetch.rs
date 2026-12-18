@@ -143,26 +143,31 @@ pub(crate) fn download(
     let pins = section
         .map(|section| section.packages.as_slice())
         .unwrap_or_default();
-    // Pins land at their own store paths, so fetch them with a few workers
-    // instead of one TLS handshake at a time. Results are reassembled in pin
-    // order below. The first failure ends the download: without a network
-    // every further pin would wait out its own retries first.
-    let mut results: Vec<Option<(PathBuf, bool)>> = vec![None; pins.len()];
+    // Pins land at their own store paths, so fetch them with work-stealing
+    // workers instead of one TLS handshake at a time. Results are reassembled
+    // in pin order below. The first failure ends the download: without a
+    // network every further pin would wait out its own retries first.
+    let results: Mutex<Vec<Option<(PathBuf, bool)>>> = Mutex::new(vec![None; pins.len()]);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let finished = Mutex::new(done);
     if !pins.is_empty() {
-        let workers = 4usize.min(pins.len());
-        let chunk = pins.len().div_ceil(workers);
+        let workers = 8usize.min(pins.len());
         std::thread::scope(|scope| {
-            for (pin_chunk, result_chunk) in pins.chunks(chunk).zip(results.chunks_mut(chunk)) {
-                let (store, failed, finished) = (&store, &failed, &finished);
+            for _ in 0..workers {
+                let (store, results, next, failed, finished) =
+                    (&store, &results, &next, &failed, &finished);
                 scope.spawn(move || {
-                    for (pin, slot) in pin_chunk.iter().zip(result_chunk.iter_mut()) {
+                    loop {
                         if locked(failed).is_some() {
                             return;
                         }
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(pin) = pins.get(index) else {
+                            return;
+                        };
                         match fetch_file(store, &pin.url, &pin.sha256, pin.file()) {
-                            Ok(file) => *slot = Some(file),
+                            Ok(file) => locked(results)[index] = Some(file),
                             Err(error) => {
                                 locked(failed).get_or_insert(error.context(format!(
                                     "downloading the pinned package {}",
@@ -182,6 +187,9 @@ pub(crate) fn download(
     if let Some(error) = locked(&failed).take() {
         return Err(error);
     }
+    let results = results
+        .into_inner()
+        .unwrap_or_else(|poison| poison.into_inner());
     for (pin, result) in pins.iter().zip(results) {
         let (path, new) = result
             .with_context(|| format!("the pinned package {} was not downloaded", pin.name))?;

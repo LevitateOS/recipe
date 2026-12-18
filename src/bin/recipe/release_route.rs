@@ -171,7 +171,10 @@ fn held(root: &Path, receipt: &system::Receipt, serial: u64, progress: Option<&P
         Err(_) => false,
     });
     Held {
-        complete: ended && unfinished.is_empty() && !system::effects_due(root),
+        complete: ended
+            && unfinished.is_empty()
+            && !system::effects_due(root)
+            && !system::ldconfig_due(root),
         unfinished,
     }
 }
@@ -336,7 +339,7 @@ fn apply_base(
         })?;
         // It is in the root: recorded before anything that can fail.
         record(cli, &site, records, None, &based.plan.receipt)?;
-        system::written(&target.root, true)?;
+        system::written(&target.root, true, true)?;
         let created: Vec<(String, system::Account)> = payload
             .package
             .accounts
@@ -635,6 +638,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     // Whatever was written: an update by an older Recipe may have left the
     // root without the mark.
     system::mark_effects_due(&root)?;
+    system::mark_ldconfig_due(&root)?;
     let effects = effects(cli, &root, &target.place, &receipt);
     let merged = super::system_route::Written::merge(written);
     let updated: Vec<String> = merged.expects.keys().cloned().collect();
