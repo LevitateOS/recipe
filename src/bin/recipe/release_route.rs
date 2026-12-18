@@ -47,7 +47,7 @@ use super::cli::Cli;
 use super::system_route::{
     Records, Roots, Site, effects, finish, history_of, immutable, load_record, mend, now,
     pending_json, producer_args, record, recover_first, repair_modes, roots, save_record, settle,
-    store, tell, timed, write_into,
+    store, tell, timed,
 };
 
 /// Where the root is, and what kind of root it is.
@@ -284,17 +284,19 @@ fn apply_base(
     let site = target.site();
     // The staging folder is the first write into the root.
     super::recab_lock::before_write()?;
+    let old = system::read_receipt(&target.root)?;
+    let old_base = old.packages.get(BASE_PACKAGE).map(|p| &p.files);
     let dir = release::staging(&target.root)?;
     let result = (|| -> Result<BaseDone> {
         eprintln!("Unpacking the release's base...");
         let unpacked = timed("unpack base", || {
-            release::unpack_base(folder, release, &target.root, &dir)
+            release::unpack_base(folder, release, &target.root, &dir, old_base)
         })?;
         let mut payload = unpacked.payload;
+        let verified_untouched = unpacked.verified_untouched;
         // Only a base Recipe 1.0 wrote has this folder: see
         // `unfinished_by_1_0`.
         payload.package.files.remove(sources::RELEASE_RECIPES_1_0);
-        let old = system::read_receipt(&target.root)?;
         eprintln!("Comparing the base with what the root holds...");
         // On the running root the kernel that runs stays as the second boot
         // entry, so its modules stay with it.
@@ -311,6 +313,7 @@ fn apply_base(
                 &mut payload,
                 &updating,
                 kernel.as_deref(),
+                Some(&verified_untouched),
             )
         })?;
         if based.kept_modules > 0 {
@@ -514,7 +517,9 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     }
     step_event(cli, 1, "Checking the release's archives");
     eprintln!("Checking the release's archives...");
-    timed("verify release", || release::verify(&folder, &release))?;
+    timed("verify release", || {
+        release::verify_before_unpack(&folder, &release)
+    })?;
     let step = |record: &mut release::Progress, step: &str| -> Result<()> {
         record.step = step.into();
         if running {
@@ -564,6 +569,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     let mut failed: Vec<(String, String)> = Vec::new();
     let args = producer_args(cli)?;
     let mut seen = std::collections::BTreeSet::new();
+    let mut group_batch = Vec::new();
     for name in release::groups(&receipt) {
         if seen.contains(&name) {
             continue;
@@ -573,30 +579,51 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
             not_in_release.push(name);
             continue;
         }
+        let canonical = std::fs::canonicalize(&path)?;
+        // Pre-skip groups whose release recipe digest already matches the root
+        // receipt so unchanged groups do not spawn a child producer process.
+        if let Some(installed) = receipt.packages.get(&name)
+            && let Ok(decl) = levitate_recipe::needs::declaration(&canonical, Some(&recipes))
+            && let Ok(digest) = decl.producer_digest()
+            && digest == installed.recipe_digest
+        {
+            seen.insert(name);
+            continue;
+        }
         eprintln!("Installing {name} from the release's recipes...");
-        match write_into(
+        match super::system_route::produce_for_batch(cli, &site, &receipt, &name, &canonical, &args)
+        {
+            Ok(item) => {
+                seen.insert(name);
+                seen.extend(item.present.iter().cloned());
+                group_batch.push(item);
+            }
+            Err(e) => {
+                failed.push((name, format!("{e:#}")));
+            }
+        }
+    }
+    if !group_batch.is_empty() {
+        let names_in_batch: Vec<String> = group_batch.iter().map(|i| i.named.clone()).collect();
+        match super::system_route::write_produced_batch(
             cli,
             &site,
             &receipt,
-            &std::fs::canonicalize(&path)?,
+            group_batch,
             &args,
             None,
         ) {
-            Ok(mut w) => {
-                if let Some(wrote) = w.receipt.take() {
-                    receipt = wrote;
-                }
-                seen.extend(w.expects.keys().cloned());
-                seen.extend(w.present.iter().cloned());
-                written.push(w);
+            Ok((w, wrote)) => {
+                receipt = wrote;
+                written.extend(w);
             }
             Err(e) => {
                 let finished;
                 (receipt, finished) = mend(cli, &site)?;
-                if finished {
-                    seen.insert(name);
-                } else {
-                    failed.push((name, format!("{e:#}")));
+                if !finished {
+                    for name in names_in_batch {
+                        failed.push((name, format!("{e:#}")));
+                    }
                 }
             }
         }

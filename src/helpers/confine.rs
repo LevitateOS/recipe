@@ -953,6 +953,7 @@ impl Staged {
         &mut self.file
     }
 
+    #[allow(dead_code)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

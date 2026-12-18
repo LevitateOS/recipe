@@ -252,9 +252,26 @@ fn from_cache(dest: &Path, sha256: &str) -> Result<bool, Box<EvalAltResult>> {
             e
         )
     })?;
-    let bytes = std::io::copy(&mut cached, file.file())
-        .map_err(|e| format!("cannot copy from the offline cache: {e}"))?;
-    if hash::verify_file_hash(file.path(), sha256, HashAlgorithm::Sha256).is_err() {
+    // Stream-copy with a 1 MiB buffer while tee-hashing SHA-256 in one pass
+    // so we never re-read the copied file from disk to verify it.
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let n = cached
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read from the offline cache: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        file.file()
+            .write_all(&buf[..n])
+            .map_err(|e| format!("cannot copy from the offline cache: {e}"))?;
+        bytes += n as u64;
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(sha256) {
         output::detail(&format!(
             "the offline cache's {} does not match its name; using the network",
             sha256.to_ascii_lowercase()

@@ -210,6 +210,12 @@ pub(crate) enum Commands {
         after_help = "Examples:\n  recipe validate kitty\n  recipe validate ./recipes/kitty.rhai --input source=./source\n\nChecks declarations and required inputs without executing recipe code.\nRequires a compatible ginux CLI. Use --json to see the full report."
     )]
     Validate { recipe: PathBuf },
+    /// Return list, installed, updates, history (and optionally storage) in a single JSON call
+    Snapshot {
+        /// Also include disk usage breakdown (`storage`); omitted by default so front-ends can paint immediately.
+        #[arg(long)]
+        include_storage: bool,
+    },
     /// Show a recipe's permissions and resource limits without running it
     #[command(
         after_help = "Examples:\n  recipe inspect kitty\n  recipe inspect ./recipes/kitty.rhai --json\n\nShows declared inputs, outputs, network endpoints and effective resource limits.\nNo recipe code is executed. Requires a compatible ginux CLI."

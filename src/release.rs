@@ -184,6 +184,44 @@ pub fn installed(root: &Path) -> Result<Option<Installed>> {
     }
 }
 
+/// Check archive sizes and `recipes.tar.zst` SHA-256 before unpacking;
+/// `base.tar.zst`'s SHA-256 is verified in-stream during [`unpack_base`] to
+/// avoid a separate 900 MB disk read pass.
+pub fn verify_before_unpack(folder: &Path, release: &Release) -> Result<()> {
+    let m = &release.manifest;
+    let files = [
+        (BASE_ARCHIVE, m.base.size),
+        (RECIPES_ARCHIVE, m.recipes.size),
+    ];
+    for (name, size) in files {
+        let path = folder.join(name);
+        let md = fs::metadata(&path).with_context(|| {
+            format!(
+                "{} has no {name}; `recupdate fetch` downloads the release into its folder",
+                folder.display()
+            )
+        })?;
+        ensure!(
+            md.is_file() && md.len() == size,
+            "{} is {} bytes; the release manifest says {size}. Fetch the release again.",
+            path.display(),
+            md.len()
+        );
+    }
+    let recipes_path = folder.join(RECIPES_ARCHIVE);
+    let have = target::hash_all(&[recipes_path.as_path()])?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    ensure!(
+        have.eq_ignore_ascii_case(&m.recipes.sha256),
+        "{RECIPES_ARCHIVE} in {} does not have the SHA-256 the release manifest names ({have} instead of {}). Fetch the release again.",
+        folder.display(),
+        m.recipes.sha256
+    );
+    Ok(())
+}
+
 /// Check the two archives of the release folder `folder` against the
 /// manifest's sizes and SHA-256 values, before anything is unpacked.
 pub fn verify(folder: &Path, release: &Release) -> Result<()> {
@@ -430,6 +468,25 @@ pub struct Unpacked {
     pub payload: Payload,
     /// Members left out (not the base's), by count.
     pub left_out: usize,
+    /// Regular base files whose bytes and metadata already matched `<root>`
+    /// in-stream and were therefore neither written to staging nor need
+    /// re-hashing in `system::observe`.
+    pub verified_untouched: BTreeMap<String, Entry>,
+}
+
+struct TeeSha256<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for TeeSha256<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
 }
 
 /// Unpack `base.tar.zst` of `folder` into `dir` (from [`staging`]) and make
@@ -437,9 +494,25 @@ pub struct Unpacked {
 /// the tree with its digest, mode, owner name and attributes, the release's
 /// accounts the root lacks, `var/` as seeds, and the manifest itself as
 /// `usr/lib/levitate/release.json`.
-pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) -> Result<Unpacked> {
+///
+/// When `old_base` is provided, regular files that already match the receipt
+/// metadata and on-disk bytes at `root` are verified in-stream without writing
+/// them into `dir`. `base.tar.zst`'s compressed SHA-256 is verified in-stream.
+pub fn unpack_base(
+    folder: &Path,
+    release: &Release,
+    root: &Path,
+    dir: &Path,
+    old_base: Option<&BTreeMap<String, Entry>>,
+) -> Result<Unpacked> {
+    use std::os::unix::fs::MetadataExt;
+
     let archive = folder.join(BASE_ARCHIVE);
-    let file = BufReader::with_capacity(256 * 1024, fs::File::open(&archive)?);
+    let tee = TeeSha256 {
+        inner: fs::File::open(&archive)?,
+        hasher: Sha256::new(),
+    };
+    let file = BufReader::with_capacity(256 * 1024, tee);
     let decoder = zstd::stream::read::Decoder::new(file)
         .with_context(|| format!("{} is not zstd", archive.display()))?;
     let mut tar = tar::Archive::new(decoder);
@@ -448,9 +521,12 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
     let mut paths: BTreeMap<String, String> = BTreeMap::new();
     let mut kinds: BTreeMap<String, String> = BTreeMap::new();
     let mut verified_dirs: HashSet<String> = HashSet::new();
+    let mut verified_untouched: BTreeMap<String, Entry> = BTreeMap::new();
     let (mut passwd, mut group) = (String::new(), String::new());
     let mut left_out = 0;
     let mut buffer = vec![0u8; 256 * 1024];
+    let mut disk_buf = vec![0u8; 256 * 1024];
+    let root_user = unsafe { libc::geteuid() } == 0;
     for member in tar
         .entries()
         .with_context(|| format!("reading {}", archive.display()))?
@@ -562,24 +638,103 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
             entry.link = Some(to);
         } else if kind.is_file() || kind == tar::EntryType::Continuous {
             entry.kind = "file".into();
-            let dest = parents(dir, &rel, &kinds, &mut verified_dirs)?;
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&dest)
-                .with_context(|| format!("unpacking {rel}"))?;
-            let mut hash = Sha256::new();
-            loop {
-                let n = member.read(&mut buffer)?;
-                if n == 0 {
-                    break;
+            let member_size = member.header().size()?;
+            // Receipt-guided in-stream compare: if `<root>/<rel>` already matches
+            // receipt metadata + size + bytes, skip writing it to staging.
+            let candidate = if where_ == Place::Base {
+                old_base.and_then(|ob| ob.get(&rel)).filter(|old_e| {
+                    old_e.kind == "file"
+                        && old_e.mode == entry.mode
+                        && old_e.uid == entry.uid
+                        && old_e.gid == entry.gid
+                        && old_e.xattrs == entry.xattrs
+                        && old_e.sha256.is_some()
+                })
+            } else {
+                None
+            };
+            let existing_file = candidate.and_then(|_| {
+                let live = root.join(&rel);
+                let md = fs::symlink_metadata(&live).ok()?;
+                if !md.is_file() || md.len() != member_size || (md.mode() & 0o7777) != entry.mode {
+                    return None;
                 }
-                hash.update(&buffer[..n]);
-                out.write_all(&buffer[..n])?;
+                if root_user && (md.uid() != entry.uid || md.gid() != entry.gid) {
+                    return None;
+                }
+                fs::File::open(&live).ok().map(|f| (live, f))
+            });
+            let mut hash = Sha256::new();
+            if let (Some(old_e), Some((live_path, mut live_file))) = (candidate, existing_file) {
+                let mut matched_bytes = 0u64;
+                let mut diverged: Option<(fs::File, usize)> = None;
+                loop {
+                    let n = member.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buffer[..n]);
+                    if let Some((ref mut out, _)) = diverged {
+                        out.write_all(&buffer[..n])?;
+                    } else {
+                        let same = live_file.read_exact(&mut disk_buf[..n]).is_ok()
+                            && disk_buf[..n] == buffer[..n];
+                        if same {
+                            matched_bytes += n as u64;
+                        } else {
+                            let dest = parents(dir, &rel, &kinds, &mut verified_dirs)?;
+                            let mut out = fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .mode(0o600)
+                                .open(&dest)
+                                .with_context(|| format!("unpacking {rel}"))?;
+                            if matched_bytes > 0 {
+                                let mut prefix = fs::File::open(&live_path)?;
+                                let mut left = matched_bytes;
+                                while left > 0 {
+                                    let want = left.min(disk_buf.len() as u64) as usize;
+                                    prefix.read_exact(&mut disk_buf[..want])?;
+                                    out.write_all(&disk_buf[..want])?;
+                                    left -= want as u64;
+                                }
+                            }
+                            out.write_all(&buffer[..n])?;
+                            diverged = Some((out, n));
+                        }
+                    }
+                }
+                let digest = hex::encode(hash.finalize());
+                entry.sha256 = Some(digest.clone());
+                if let Some((out, _)) = diverged {
+                    out.set_permissions(fs::Permissions::from_mode(0o600))?;
+                } else if old_e.sha256.as_deref() == Some(digest.as_str()) {
+                    verified_untouched.insert(rel.clone(), old_e.clone());
+                } else {
+                    // Bytes matched disk, but receipt digest differed: stage from disk.
+                    let dest = parents(dir, &rel, &kinds, &mut verified_dirs)?;
+                    fs::copy(&live_path, &dest).with_context(|| format!("unpacking {rel}"))?;
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+                }
+            } else {
+                let dest = parents(dir, &rel, &kinds, &mut verified_dirs)?;
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&dest)
+                    .with_context(|| format!("unpacking {rel}"))?;
+                loop {
+                    let n = member.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buffer[..n]);
+                    out.write_all(&buffer[..n])?;
+                }
+                out.set_permissions(fs::Permissions::from_mode(0o600))?;
+                entry.sha256 = Some(hex::encode(hash.finalize()));
             }
-            out.set_permissions(fs::Permissions::from_mode(0o600))?;
-            entry.sha256 = Some(hex::encode(hash.finalize()));
         } else {
             bail!(
                 "the base archive has {rel} of kind {kind:?}; a base holds regular files, directories and links only"
@@ -596,6 +751,18 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
             files.insert(rel, entry);
         }
     }
+    // Drain any trailing compressed bytes so the tee SHA-256 covers the whole
+    // `base.tar.zst` file, then verify against the release manifest.
+    let mut buf_reader = tar.into_inner().finish();
+    let _ = std::io::copy(&mut buf_reader, &mut std::io::sink())?;
+    let tee = buf_reader.into_inner();
+    let base_digest = hex::encode(tee.into_inner().hasher.finalize());
+    ensure!(
+        base_digest.eq_ignore_ascii_case(&release.manifest.base.sha256),
+        "{BASE_ARCHIVE} in {} does not have the SHA-256 the release manifest names ({base_digest} instead of {}). Fetch the release again.",
+        folder.display(),
+        release.manifest.base.sha256
+    );
     ensure!(
         !files.is_empty(),
         "the base archive of {} holds no files",
@@ -664,6 +831,7 @@ pub fn unpack_base(folder: &Path, release: &Release, root: &Path, dir: &Path) ->
             seeds,
         },
         left_out,
+        verified_untouched,
     })
 }
 

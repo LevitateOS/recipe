@@ -411,24 +411,18 @@ fn run_inner(
     timing("worker finished", started);
     let mut summary = None;
     if result.ok {
-        // Publication keeps only the named outputs: when they all lie in
-        // `out` and no saved state keeps the export, `work` (downloads,
-        // build trees) is not archived at all.
-        let in_out = retained.is_none()
+        // When an install will immediately discard retained state (`!finish.keep`),
+        // skip archiving `/work` + `/out` into an ephemeral `files.tar`: move
+        // `out` directly into publication via `can_move` when on the same FS.
+        let keep_retained = retained.is_some() && !invocation.finish.is_some_and(|f| !f.keep);
+        let in_out = !keep_retained
             && result
                 .outputs
                 .values()
                 .all(|path| path.starts_with(&format!("{}/", crate::domain::OUT)));
-        // Where the run's directory and the state root share a filesystem,
-        // the outputs are moved out of the run's directory (discarded after
-        // the run) into publication instead of unpacked from an archive: a
-        // result is moved, never copied twice (docs/recipe-format.md,
-        // section 6.5). Saved state still keeps the run's archive as the
-        // kept result, made before the move; without saved state nothing is
-        // archived (bounds checked by the same walk the archive makes).
         let tree = crate::publication::can_move(&root, &result.outputs, state_dir)
             .then_some(root.as_path());
-        if tree.is_some() && retained.is_none() {
+        if tree.is_some() && !keep_retained {
             check_storage(&root, &options.execution).map_err(|error| {
                 Category::Storage.wrap(error, "cannot archive the run's outputs")
             })?;
@@ -450,11 +444,12 @@ fn run_inner(
                 "reason":"the host worker reported no network use","warnings":[]}),
         };
         timing("outputs archived", started);
+        let mut save_retained = if keep_retained { retained.take() } else { None };
         summary = Some(crate::launch::finish_outputs(
             &result,
             &export_path,
             tree,
-            &mut retained,
+            &mut save_retained,
             prepared,
             &invocation_id,
             invocation,

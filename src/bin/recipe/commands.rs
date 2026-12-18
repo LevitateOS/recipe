@@ -474,6 +474,30 @@ fn run(cli: Cli) -> Result<()> {
             emit_result(&result, json_output.as_deref(), json, "Built")?;
         }
 
+        Commands::Snapshot { include_storage } => {
+            let list = list_recipes_value(&lookup, &package_store, &engine_options)?;
+            let installed = installed_json(&package_store, &lookup, &engine_options)?;
+            let updates = updates(&package_store, &lookup)?;
+            let history = serde_json::json!({
+                "schema_version": 1,
+                "history": package_store.history()?,
+            });
+            let mut result = serde_json::json!({
+                "schema_version": 1,
+                "list": list,
+                "installed": installed,
+                "updates": updates,
+                "history": history,
+            });
+            if include_storage
+                && let Ok(storage) =
+                    levitate_recipe::state::storage(engine_options.state_dir, &package_store)
+            {
+                result["storage"] = serde_json::to_value(&storage)?;
+            }
+            emit_result(&result, json_output.as_deref(), true, "Snapshot")?;
+        }
+
         Commands::Installed => {
             let result = installed_json(&package_store, &lookup, &engine_options)?;
             emit_result(&result, json_output.as_deref(), json, "Installed packages")?;
@@ -2547,12 +2571,33 @@ fn problem_json(problem: &sources::Problem) -> serde_json::Value {
     serde_json::json!({ "path": problem.path, "problem": problem.problem })
 }
 
+fn list_recipes_value(
+    lookup: &Lookup,
+    store: &PackageStore,
+    options: &EngineOptions<'_>,
+) -> Result<serde_json::Value> {
+    list_recipes_inner(lookup, store, options, true)?
+        .ok_or_else(|| anyhow::anyhow!("list_recipes produced no JSON value"))
+}
+
 fn list_recipes(
     lookup: &Lookup,
     store: &PackageStore,
     options: &EngineOptions<'_>,
     json: bool,
 ) -> Result<()> {
+    if let Some(result) = list_recipes_inner(lookup, store, options, json)? {
+        writeln!(std::io::stdout(), "{}", serde_json::to_string(&result)?)?;
+    }
+    Ok(())
+}
+
+fn list_recipes_inner(
+    lookup: &Lookup,
+    store: &PackageStore,
+    options: &EngineOptions<'_>,
+    json: bool,
+) -> Result<Option<serde_json::Value>> {
     use owo_colors::OwoColorize;
 
     // The recipe folder first, as before sources existed.
@@ -2709,8 +2754,7 @@ fn list_recipes(
             "recipes": recipes,
             "problems": problems,
         });
-        writeln!(std::io::stdout(), "{}", serde_json::to_string(&result)?)?;
-        return Ok(());
+        return Ok(Some(result));
     }
     for recipe in &recipes {
         let source = recipe["source"].as_str().unwrap_or_default();
@@ -2744,7 +2788,7 @@ fn list_recipes(
         bin_support::info("No recipes found in the selected collections");
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// A listed recipe's state from Recipe's records, without a run's defines:

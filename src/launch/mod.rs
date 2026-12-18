@@ -276,11 +276,16 @@ fn run_domain_inner(
             }
             None => crate::needs::report::network_usage(&prepared.network.host_endpoints),
         };
+        let mut save_retained = if run.finish.is_some_and(|f| !f.keep) {
+            None
+        } else {
+            retained.take()
+        };
         summary = Some(finish_outputs(
             &outcome.result,
             &export_path,
             None,
-            &mut retained,
+            &mut save_retained,
             prepared,
             &invocation,
             run,

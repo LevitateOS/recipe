@@ -1854,6 +1854,7 @@ pub fn plan_base(
     payload: &mut Payload,
     updating: &[String],
     keep_modules: Option<&str>,
+    verified_untouched: Option<&BTreeMap<String, Entry>>,
 ) -> Result<BasePlan> {
     ensure!(
         payload.package.name == BASE_PACKAGE,
@@ -1948,7 +1949,12 @@ pub fn plan_base(
     });
     let adopted = adopt_written(root, &mut old, &payload.package)?;
     let payloads = std::slice::from_ref(&*payload);
-    let observed = observe(root, &old, &old.affected(payloads, None))?;
+    let observed = observe_with_known(
+        root,
+        &old,
+        &old.affected(payloads, None),
+        verified_untouched,
+    )?;
     let mut plan = reconcile(&old, payloads, None, &observed)?;
     plan.changes = changes;
     plan.accounts = accounts.files;
@@ -2181,12 +2187,25 @@ pub fn observe(
     old: &Receipt,
     paths: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Entry>> {
+    observe_with_known(root, old, paths, None)
+}
+
+pub fn observe_with_known(
+    root: &Path,
+    old: &Receipt,
+    paths: &BTreeSet<String>,
+    known: Option<&BTreeMap<String, Entry>>,
+) -> Result<BTreeMap<String, Entry>> {
     use std::os::unix::fs::MetadataExt;
     let root_user = unsafe { libc::geteuid() } == 0;
     let mut found = BTreeMap::new();
     let mut to_hash: Vec<(String, PathBuf)> = Vec::new();
     let mut dirs = journal::DirCache::default();
     for name in paths {
+        if let Some(entry) = known.and_then(|k| k.get(name)) {
+            found.insert(name.clone(), entry.clone());
+            continue;
+        }
         // Below a path that is not a directory (a file that becomes a
         // directory in this change) nothing can be there.
         let Some(path) = dirs.lookup(root, name)? else {
