@@ -545,6 +545,15 @@ fn reject_secret_bearing_host(host: &Path, name: &str) -> Result<()> {
             }
             _ => {}
         }
+        // Linux's x86_64_defconfig auto-generates an ephemeral module-signing
+        // key inside its build tree (`certs/signing_key.pem`); a kernel build
+        // dependency's output must be stageable for `modules_install`. The key
+        // is generated build output, not a host credential.
+        if component == b"signing_key.pem"
+            && bytes.ends_with(b"/kernel-build/certs/signing_key.pem")
+        {
+            continue;
+        }
         if component.len() > 4
             && (component.ends_with(b".key")
                 || (component.ends_with(b".pem") && !public_certificate_file(host)))
