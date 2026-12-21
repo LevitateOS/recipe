@@ -168,7 +168,15 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   root's release carries with another content, no caches due, and on a running
   root no `apply-release.json` of that serial. `recipe --system release-state
   [--json]` prints it (`{"schema_version": 1, "root", "os", "version", "serial",
-  "unfinished": [NAME...], "complete": BOOL}`), reads only and exits 0.
+  "unfinished": [NAME...], "complete": BOOL, "apps": {NAME: VERSION}}`), reads only
+  and exits 0.
+- A signed app update that recupdate keeps for the root's serial
+  (`/var/lib/recupdate/app-updates/SERIAL/`) replaces the release's recipe of a name
+  in Recipe's own list (`firefox`), and of no other name. It is used only when the
+  folder, its parents and its files are root's alone, are no links and match the
+  recorded SHA-256. What it needs comes from the release. Kept or installed, it never
+  makes a release incomplete; the same release applied again leaves it, a newer one
+  replaces it.
 - A release carries its group recipes in `usr/lib/recipe/system-recipes/` and an
   empty `usr/lib/recipe/release-recipes/`: the Recipe of release 1.0 looks there
   and leaves every group as it is. While a base record has that empty folder and

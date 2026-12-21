@@ -200,7 +200,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     // The release source belongs to the root a system change targets.
     let mut all_sources = Sources::new(system_sources.as_deref().unwrap_or(&package_root))
-        .with_release(super::system_route::target_root(cli.root.clone()));
+        .with_release(super::system_route::target_release(cli.root.clone()));
     if cli.system {
         all_sources = all_sources.for_system_change();
     }
@@ -785,7 +785,18 @@ fn run(cli: Cli) -> Result<()> {
 
         Commands::Info { recipe } => {
             let recipe_path = resolve_recipe_path(&recipe, &lookup)?;
-            show_info(&recipe_path, recipes_path, list_json)?;
+            // Of the release's programs, what a system change would take.
+            let release = lookup.sources.and_then(Sources::release);
+            let name = recipe_path.file_stem().and_then(|name| name.to_str());
+            match release.zip(name) {
+                Some((release, name))
+                    if release.own(name).as_ref() == Some(&recipe_path)
+                        && let Some((newer, _)) = release.update(name) =>
+                {
+                    show_info(&newer, &release.path, list_json)?
+                }
+                _ => show_info(&recipe_path, recipes_path, list_json)?,
+            }
         }
 
         Commands::Runtime { .. } => unreachable!("handled before the engine is set up"),
@@ -2108,7 +2119,14 @@ pub(super) fn resolve_recipe_path(recipe: &Path, lookup: &Lookup) -> Result<Path
                 let from = all.get(source)?;
                 match &from.kind {
                     sources::Kind::Folder { path } => Some(path.clone()),
-                    sources::Kind::Release(release) => Some(release.path.clone()),
+                    sources::Kind::Release(release) => {
+                        if lookup.system
+                            && let Some((file, _)) = release.update(name)
+                        {
+                            return Ok(file);
+                        }
+                        Some(release.path.clone())
+                    }
                     sources::Kind::Remote { .. } => {
                         if let Some(path) = release_instead(all, &from, name, lookup)? {
                             return Ok(path);
@@ -2152,7 +2170,7 @@ pub(super) fn resolve_recipe_path(recipe: &Path, lookup: &Lookup) -> Result<Path
 
     // A bare name the folders do not hold means the release's recipe, else
     // the one source that has it.
-    if let Some(path) = release.and_then(|release| release.carries(name)) {
+    if let Some(path) = release.and_then(|release| release.own(name)) {
         return Ok(path);
     }
     if let Some(all) = lookup.sources
@@ -2277,8 +2295,8 @@ fn updates(store: &PackageStore, lookup: &Lookup) -> Result<serde_json::Value> {
     let release = lookup.sources.and_then(Sources::release);
     for installed in store.list()? {
         // A package the release carries is at the release's version by
-        // definition: only a newer system release changes it.
-        if release.is_some_and(|release| release.carries(&installed.name).is_some()) {
+        // definition: only a system change brings another.
+        if release.is_some_and(|release| release.own(&installed.name).is_some()) {
             continue;
         }
         let candidate = update_candidate(store, &installed, lookup, &catalog);

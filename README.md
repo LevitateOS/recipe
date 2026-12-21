@@ -420,7 +420,10 @@ still of an earlier release although this one has a changed recipe for it, the r
 caches are due, or an apply was cut off. Then the same command finishes it.
 `recipe --system release-state [--json]` says so without changing anything
 (`{"schema_version": 1, "root", "os", "version", "serial", "unfinished": [NAME...],
-"complete": BOOL}`).
+"complete": BOOL, "apps": {"firefox": VERSION}}`; `apps` has the programs a signed app update
+may change, below, with the newer version of the two roots on A/B). A program from a signed app
+update of the installed release does not count as unfinished, and applying that release again
+leaves it as it is; a newer release brings its own copy.
 
 An update from system release 1.0 goes in two such steps. 1.0's own Recipe lost the
 set-user-ID bits of what it wrote and takes that for an administrator's edit, so it
@@ -1101,6 +1104,16 @@ existing prepared artifacts.
     receipt records is a note of where that copy lay; an update by name finds
     the release's or a source's recipe by its name, and falls back to that path
     only while the file is still there.
+- One system program, `firefox`, also changes between releases, with an update signed
+  like a release. recupdate checks it and keeps it in
+  `/var/lib/recupdate/app-updates/SERIAL/`; both A/B roots share that `/var`, and with
+  `--root DIR` it is DIR's own. For the names in Recipe's own list (`APP_UPDATE_NAMES`)
+  and the serial of the root a change targets, that recipe comes before the release's:
+  `updates` lists it, and `--system update firefox` and `install firefox` take it. What
+  it needs still resolves in the release. The folder is used only when it and every
+  folder above it are real directories of root that no one else can write, each file is
+  a regular file of root with the recorded SHA-256, and there is nothing beside them;
+  otherwise a warning says why and the release's recipe is used.
 - Naming a recipe of a remote source downloads it with every recipe it needs
   (`deps`, `build_deps`), each file at the index's commit and checked against
   the index's SHA-256 and size; a file that differs stops before anything

@@ -587,6 +587,11 @@ from_release and not_in_release) and not updated. A package installed from
 another copy of a recipe the release carries with the same content (the install
 medium's) counts as installed from the release. A recipe given as a file path
 is used as it is.
+.IP
+One program, firefox, also changes between releases, with an update signed like a
+release that \fBrecupdate\fR checks and keeps in /var/lib/recupdate/app\-updates.
+\fBupdates\fR with \-\-system lists it, and \-\-system update firefox installs it. What it
+needs still comes from the release.
 .TP
 .B refresh [NAME]
 Fetch the index of every remote source again, or of one, over HTTPS. A failed

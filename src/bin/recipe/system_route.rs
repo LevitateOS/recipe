@@ -18,6 +18,7 @@ use levitate_recipe::needs::Needs;
 use levitate_recipe::system::{self, Receipt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -247,22 +248,49 @@ pub(super) fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The root a system change targets, found when it is first needed: DIR of
-/// `--root`, the other root of an A/B system (the booted root when recab
-/// cannot say where the other one is), or the running root. Its release
-/// source is the one recipe uses.
-pub(super) fn target_root(dir: Option<PathBuf>) -> impl Fn() -> Option<PathBuf> + 'static {
+/// The release source of the root a system change targets, found when it is
+/// first needed: DIR of `--root`, the other root of an A/B system (the booted
+/// root when recab cannot say where the other one is), or the running root.
+pub(super) fn target_release(
+    dir: Option<PathBuf>,
+) -> impl Fn() -> Option<sources::Release> + 'static {
     move || {
-        if let Some(dir) = &dir {
-            return std::fs::canonicalize(dir).ok();
-        }
-        if immutable()
-            && let Ok(roots) = roots()
-        {
-            return Some(roots.other);
-        }
-        Some(std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from))
+        let root = match &dir {
+            Some(dir) => std::fs::canonicalize(dir).ok()?,
+            None => match immutable().then(roots) {
+                Some(Ok(roots)) => roots.other,
+                _ => booted_root(),
+            },
+        };
+        release_of(dir.is_some(), &root)
     }
+}
+
+pub(super) fn booted_root() -> PathBuf {
+    std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from)
+}
+
+/// The release source of `root`, with the signed app updates kept for it.
+/// Both roots of an A/B system share one `/var`, which only the booted one has
+/// mounted; a root `given` with `--root` has its own.
+fn release_of(given: bool, root: &Path) -> Option<sources::Release> {
+    let release = sources::Release::of(root)?;
+    Some(if !given && immutable() {
+        release.with_updates(&booted_root())
+    } else {
+        release.with_updates(root)
+    })
+}
+
+/// Where `recipe` finds the recipes it needs when they are not beside it
+/// ([`sources::Release::search`]); `root` is the root it is for.
+fn search_folder(recipe: &Path, root: &Path) -> Option<PathBuf> {
+    if sources::app_update_serial(recipe).is_some()
+        && let Some(release) = sources::Release::of(root)
+    {
+        return Some(release.search(recipe));
+    }
+    recipe.parent().map(Path::to_owned)
 }
 
 /// Which root is booted and where the other one is mounted.
@@ -386,7 +414,10 @@ pub(super) fn settle(cli: &Cli, roots: &Roots, skip: Option<&str>) -> Result<Set
                             cli,
                             &site,
                             &other,
-                            &sources::recorded(recipe, &roots.other),
+                            &sources::recorded(
+                                recipe,
+                                release_of(false, &roots.other).as_ref(),
+                            ),
                             &change.producer_args,
                             Some(&change.action),
                         )
@@ -696,6 +727,11 @@ fn produce_with(
         )?,
     )?;
     let outcome = run.path().join("outcome.json");
+    // An app update's recipe has only itself in its folder.
+    let release = (sources::app_update_serial(recipe).is_some()
+        && !args.iter().any(|arg| arg == "--recipes-path"))
+    .then(|| search_folder(recipe, root))
+    .flatten();
     // The effects recipe belongs to a change already written: it runs to its
     // end. Any other recipe is stopped as one of a person's own store is.
     let stoppable = context != "effects" && stops(cli);
@@ -705,6 +741,11 @@ fn produce_with(
         .arg("install")
         .arg(recipe)
         .args(args)
+        .args(
+            release
+                .iter()
+                .flat_map(|folder| [OsStr::new("--recipes-path"), folder.as_os_str()]),
+        )
         .args(["--no-activate", "--json", "--state-dir"])
         .arg(std::path::absolute(state)?)
         .arg("--build-dir")
@@ -1064,8 +1105,12 @@ pub(super) fn produce_for_batch(
     args: &[String],
 ) -> Result<ProducedBatchItem> {
     release_first(site, held, |names| {
-        let search = cli.recipes_path.as_deref().or(recipe.parent());
-        let nodes = levitate_recipe::needs::declarations(recipe, search).unwrap_or_default();
+        let search = cli
+            .recipes_path
+            .clone()
+            .or_else(|| search_folder(recipe, site.root));
+        let nodes =
+            levitate_recipe::needs::declarations(recipe, search.as_deref()).unwrap_or_default();
         names.retain(|name| {
             nodes.iter().any(|node| {
                 node.name() == name
@@ -1342,8 +1387,12 @@ pub(super) fn write_into(
 ) -> Result<Written> {
     release_first(site, held, |names| {
         // A recipe that cannot be read is the producer's to report.
-        let search = cli.recipes_path.as_deref().or(recipe.parent());
-        let nodes = levitate_recipe::needs::declarations(recipe, search).unwrap_or_default();
+        let search = cli
+            .recipes_path
+            .clone()
+            .or_else(|| search_folder(recipe, site.root));
+        let nodes =
+            levitate_recipe::needs::declarations(recipe, search.as_deref()).unwrap_or_default();
         names.retain(|name| {
             nodes.iter().any(|node| {
                 node.name() == name
@@ -1910,7 +1959,7 @@ fn update_entry(
     if let Some(release) = release
         && let Some(file) = release.carries(&package.name)
     {
-        return local(&file, &release.path, Some(sources::RELEASE)).map(Some);
+        return local(&file, &release.search(&file), Some(sources::RELEASE)).map(Some);
     }
     let holders = catalog.holders(&package.name);
     let installed_from = lookup
@@ -1984,7 +2033,7 @@ fn update_entry(
 /// wiped it there, and the next system change writes it again before anything
 /// else. Nothing is written here. A waiting recipe that cannot be read is a
 /// problem of its own.
-fn with_waiting(
+pub(super) fn with_waiting(
     cli: &Cli,
     roots: &Roots,
     receipt: &mut Receipt,
@@ -1995,6 +2044,7 @@ fn with_waiting(
         return Ok(());
     }
     let booted = system::read_receipt(&roots.booted)?;
+    let release = release_of(false, &roots.other);
     for change in changes {
         if state(&change, &booted, receipt) != State::Wiped {
             continue;
@@ -2006,16 +2056,16 @@ fn with_waiting(
         let Some(recipe) = &change.recipe else {
             continue;
         };
-        let recipe = &sources::recorded(recipe, &roots.other);
+        let recipe = &sources::recorded(recipe, release.as_ref());
         let read = || -> Result<Vec<system::Package>> {
             let search = change
                 .producer_args
                 .iter()
                 .position(|arg| arg == "--recipes-path")
                 .and_then(|at| change.producer_args.get(at + 1))
-                .map(PathBuf::from);
-            let search = search.as_deref().or(recipe.parent());
-            levitate_recipe::needs::declarations(recipe, search)?
+                .map(PathBuf::from)
+                .or_else(|| search_folder(recipe, &roots.other));
+            levitate_recipe::needs::declarations(recipe, search.as_deref())?
                 .iter()
                 .filter(|node| change.expects.contains_key(node.name()))
                 .map(|node| {
@@ -2066,14 +2116,14 @@ fn updates_command(cli: &Cli) -> Result<()> {
         let receipt = system::read_receipt(&root)?;
         (root, None, receipt)
     };
-    let release = sources::Release::of(&root);
+    let release = release_of(cli.root.is_some(), &root);
     let recorded = system_records::recipes(cli).unwrap_or_else(|error| {
         eprintln!("recipe: warning: {error:#}; what the installed recipes asked for is not known");
         BTreeMap::new()
     });
-    let release_root = root.clone();
+    let carried = release.clone();
     let all = Sources::new(&store(cli)?)
-        .with_release(move || Some(release_root.clone()))
+        .with_release(move || carried.clone())
         .for_system_change();
     let paths = folders(cli)?;
     let lookup = Lookup {
@@ -2092,9 +2142,13 @@ fn updates_command(cli: &Cli) -> Result<()> {
             continue;
         }
         // The release carries it: it is at the release's version, and only a
-        // newer release changes it.
-        if not_in_release(cli, Path::new(&package.name), &receipt, &root).is_some()
-            || sources::installed_from_release(package, release.as_ref())
+        // newer release changes it, or a signed app update.
+        let signed = release
+            .as_ref()
+            .and_then(|release| release.update(&package.name))
+            .map(|(_, version)| version);
+        if stays(cli, Path::new(&package.name), &receipt, &root).is_some()
+            || (signed.is_none() && sources::installed_from_release(package, release.as_ref()))
         {
             continue;
         }
@@ -2168,6 +2222,7 @@ fn updates_command(cli: &Cli) -> Result<()> {
             "from": package.version,
             "to": if to.is_empty() { package.version.as_str() } else { to },
             "reason": reason,
+            "app_version": signed,
             "changes": changes,
             "changes_known": known}));
     }
@@ -2191,10 +2246,14 @@ fn updates_command(cli: &Cli) -> Result<()> {
     }
     for update in &updates {
         text.push_str(&format!(
-            "\n  {} {} -> {} ({})",
+            "\n  {} {} -> {}{} ({})",
             update["name"].as_str().unwrap_or("?"),
             update["from"].as_str().unwrap_or("?"),
             update["to"].as_str().unwrap_or("?"),
+            update["app_version"]
+                .as_str()
+                .map(|version| format!(", which is {version}, signed like a release"))
+                .unwrap_or_default(),
             if update["reason"] == "version" {
                 "a newer version"
             } else {
@@ -2701,7 +2760,7 @@ fn prepare(
         return Ok(Prepared::Run(installed?.name.clone().into()));
     }
     if action == "update"
-        && let Some((package, why)) = not_in_release(cli, named, held, site.root)
+        && let Some((package, why)) = stays(cli, named, held, site.root)
     {
         return Ok(Prepared::NotInRelease {
             version: held.packages[&package].version.clone(),
@@ -2714,8 +2773,8 @@ fn prepare(
 
 /// Whether the root holds what `recipe` makes already, so running it writes
 /// nothing.
-fn holds(held: &Receipt, recipe: &Path) -> bool {
-    levitate_recipe::needs::declaration(recipe, recipe.parent())
+fn holds(held: &Receipt, recipe: &Path, root: &Path) -> bool {
+    levitate_recipe::needs::declaration(recipe, search_folder(recipe, root).as_deref())
         .and_then(|declaration| {
             let digest = declaration.producer_digest()?;
             Ok(held
@@ -2767,9 +2826,12 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
             .iter()
             .map(|(named, this)| {
                 let steps = match this {
-                    Prepared::Run(path) => levitate_recipe::needs::declaration(path, path.parent())
-                        .map(|declaration| declaration.declared.steps())
-                        .unwrap_or_default(),
+                    Prepared::Run(path) => levitate_recipe::needs::declaration(
+                        path,
+                        search_folder(path, site.root).as_deref(),
+                    )
+                    .map(|declaration| declaration.declared.steps())
+                    .unwrap_or_default(),
                     _ => Vec::new(),
                 };
                 serde_json::json!({"name": named, "steps": steps})
@@ -2890,7 +2952,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
             }
             Prepared::Failed(error) => Err(error),
             Prepared::Run(path) => match refused.as_ref() {
-                Some(refusal) if !holds(&held, &path) => {
+                Some(refusal) if !holds(&held, &path, site.root) => {
                     Err(super::recab_lock::refusal_of(refusal)
                         .unwrap_or_else(|| anyhow::anyhow!("{refusal:#}")))
                 }
@@ -3181,11 +3243,12 @@ fn explicit(cli: &Cli) -> bool {
 }
 
 /// For an update by name of a package the root holds from its release's
-/// recipes that the root's release source no longer carries: the package and
-/// why it is not updated. Such a package changes only with a system release,
-/// so no other source updates it. None for anything else, and with an
+/// recipes: the package and why it stays as it is, when the root's release
+/// source no longer carries it (such a package changes only with a system
+/// release, so no other source updates it), or when it came with a signed app
+/// update and what is here now is older. None for anything else, and with an
 /// explicit collection or a recipe given as a file.
-fn not_in_release(
+fn stays(
     cli: &Cli,
     recipe: &Path,
     installed: &Receipt,
@@ -3194,11 +3257,27 @@ fn not_in_release(
     if explicit(cli) || recipe.is_file() || recipe.components().count() != 1 {
         return None;
     }
-    let release = sources::Release::of(root)?;
+    let release = release_of(cli.root.is_some(), root)?;
     let package = installed
         .find(recipe)
         .or_else(|_| installed.find(Path::new(&stem(recipe))))
         .ok()?;
+    if release.updated(package) {
+        let kept = release.update(&package.name).and_then(|(file, _)| {
+            levitate_recipe::needs::declaration(&file, Some(&release.path)).ok()
+        });
+        let older = kept.is_none_or(|kept| {
+            let version = kept.version().unwrap_or_default();
+            levitate_recipe::updates::is_newer(&package.version, version)
+        });
+        return older.then(|| (
+            package.name.clone(),
+            format!(
+                "{} {} came with a signed update, and nothing newer is here, so it stays as it is. `recupdate app-updates` looks for a newer one; `recipe --system install {}` puts the copy of this system's release, {}, back.",
+                package.name, package.version, package.name, release.title
+            ),
+        ));
+    }
     if release.carries(&package.name).is_some()
         || !sources::installed_from_release(package, Some(&release))
     {
@@ -3226,8 +3305,9 @@ fn resolve_for(
 ) -> Result<PathBuf> {
     let paths = folders(cli)?;
     let root = root.to_path_buf();
+    let given = cli.root.is_some();
     let sources = Sources::new(&store(cli)?)
-        .with_release(move || Some(root.clone()))
+        .with_release(move || release_of(given, &root))
         .for_system_change();
     let explicit = explicit(cli);
     let lookup = Lookup {
@@ -3744,7 +3824,9 @@ fn state_json(
 ) -> serde_json::Value {
     let declaration = resolve_for(cli, recipe, "install", receipt, place, root)
         .ok()
-        .and_then(|path| levitate_recipe::needs::declaration(&path, path.parent()).ok());
+        .and_then(|path| {
+            levitate_recipe::needs::declaration(&path, search_folder(&path, root).as_deref()).ok()
+        });
     let state = if installed.is_some() {
         levitate_recipe::state::State::Installed
     } else {

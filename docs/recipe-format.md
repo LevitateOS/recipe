@@ -1283,7 +1283,9 @@ asked for, by `recipe_digest`, in `system-recipes.json` under `/var/lib/recipe`
 older Recipe refuses a receipt field it does not know. A package installed
 before Recipe kept this has no record: `changes` is `null` and
 `changes_known` is `false`, which must not read as "nothing asked for". A
-package the release carries is at the release's version and is never listed;
+package the release carries is at the release's version and is never listed,
+except `firefox` when a newer signed app update is kept for this release: its
+`app_version` is then the program's own version, and `null` for every other entry;
 neither is one from an earlier release that the current one no longer carries.
 A package has an update when the newer recipe names another version, when its
 recipe's content digest differs from the installed `recipe_digest`, or when

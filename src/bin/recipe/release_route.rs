@@ -18,7 +18,8 @@
 //! 3. Every package the root's receipt holds (but `base` and the effects
 //!    package) that the release has a recipe for is installed from it; one the
 //!    root already holds from the same recipe is skipped, one the release has
-//!    no recipe for stays. The base is in place by now (step 2 wrote it, or
+//!    no recipe for stays, and so does one from a signed app update of this
+//!    same release (`sources::APP_UPDATES`); a newer release replaces it. The base is in place by now (step 2 wrote it, or
 //!    the root had it already), so the release's recipes are the root's own
 //!    `usr/lib/recipe/system-recipes/` (base files, the same recipes as
 //!    `recipes.tar.zst`): what the receipt records, and what later commands
@@ -45,9 +46,9 @@ use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
 use super::system_route::{
-    Records, Roots, Site, effects, finish, history_of, immutable, load_record, mend, now,
-    pending_json, producer_args, record, recover_first, repair_modes, roots, save_record, settle,
-    store, tell, timed,
+    Records, Roots, Site, booted_root, effects, finish, history_of, immutable, load_record, mend,
+    now, pending_json, producer_args, record, recover_first, repair_modes, roots, save_record,
+    settle, store, tell, timed, with_waiting,
 };
 
 /// Where the root is, and what kind of root it is.
@@ -66,10 +67,6 @@ impl Target {
             None => Site::single(&self.root, self.place.clone()),
         }
     }
-}
-
-fn booted_root() -> PathBuf {
-    std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from)
 }
 
 fn target(cli: &Cli) -> Result<Target> {
@@ -195,6 +192,38 @@ pub(super) fn unfinished_by_1_0(root: &Path, receipt: &system::Receipt) -> Vec<S
     }
 }
 
+/// The versions of the programs a signed app update may change
+/// ([`sources::APP_UPDATE_NAMES`]) that this computer holds: the newer of the
+/// two roots' on an A/B system, where an update waits in the other root for a
+/// restart. recupdate offers what is newer.
+fn apps(cli: &Cli, receipt: &system::Receipt) -> serde_json::Map<String, serde_json::Value> {
+    let mut held = vec![receipt.clone()];
+    if cli.root.is_none()
+        && immutable()
+        && let Ok(roots) = roots()
+        && let Ok(mut other) = system::read_receipt(&roots.other)
+        && with_waiting(cli, &roots, &mut other, &mut Vec::new()).is_ok()
+    {
+        held.push(other);
+    }
+    sources::APP_UPDATE_NAMES
+        .iter()
+        .filter_map(|name| {
+            let versions = held.iter().filter_map(|held| held.packages.get(*name));
+            versions
+                .map(|package| package.version.as_str())
+                .reduce(|one, other| {
+                    if levitate_recipe::updates::is_newer(other, one) {
+                        other
+                    } else {
+                        one
+                    }
+                })
+                .map(|version| ((*name).to_owned(), version.into()))
+        })
+        .collect()
+}
+
 /// `recipe --system release-state`: whether the release the root records is
 /// installed as a whole. Reads only; the root is `--root`, else the booted one.
 pub(crate) fn release_state(cli: &Cli) -> Result<()> {
@@ -203,7 +232,7 @@ pub(crate) fn release_state(cli: &Cli) -> Result<()> {
         return finish(
             cli,
             serde_json::json!({"schema_version": 1, "root": root, "os": null, "version": null,
-                "serial": null, "unfinished": [], "complete": true}),
+                "serial": null, "unfinished": [], "complete": true, "apps": {}}),
             format!("{} records no system release.", root.display()),
         );
     };
@@ -230,7 +259,8 @@ pub(crate) fn release_state(cli: &Cli) -> Result<()> {
         cli,
         serde_json::json!({"schema_version": 1, "root": root, "os": installed.os,
             "version": installed.version, "serial": installed.serial,
-            "unfinished": state.unfinished, "complete": state.complete}),
+            "unfinished": state.unfinished, "complete": state.complete,
+            "apps": apps(cli, &receipt)}),
         text,
     )
 }
@@ -577,6 +607,15 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         let path = recipes.join(format!("{name}.rhai"));
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             not_in_release.push(name);
+            continue;
+        }
+        // The release applied again over a signed app update of it, which is
+        // newer than its own recipe.
+        if receipt.packages.get(&name).is_some_and(|installed| {
+            sources::app_update_serial(&installed.recipe) == Some(m.serial)
+        }) {
+            eprintln!("{name} came with a signed update to this release; it stays as it is.");
+            seen.insert(name);
             continue;
         }
         let canonical = std::fs::canonicalize(&path)?;

@@ -23,7 +23,9 @@
 //! index and no refresh, and cannot be removed: a newer release replaces it.
 //! System groups change only with a release (`docs/release-engineering.md`
 //! in LevitateOS, section 8 item 7), so on such a root a name it carries is
-//! its recipe, and a system group of a remote source is not installed.
+//! its recipe, and a system group of a remote source is not installed. The
+//! names in [`APP_UPDATE_NAMES`] also change with an app update signed like a
+//! release, which recupdate checks and keeps in [`APP_UPDATES`].
 
 use crate::catalog::{self, Published};
 use anyhow::{Context, Result, bail, ensure};
@@ -57,6 +59,23 @@ pub const RELEASE_RECIPES_1_0: &str = "usr/lib/recipe/release-recipes";
 /// of the programs the installer put in, the same recipes as the release's.
 const MEDIUM_RECIPES: &str = "usr/lib/recsetup/default-set/recipes";
 
+/// Where recupdate keeps the app updates whose signature it checked, one
+/// folder per release serial, relative to the root whose `/var` it is.
+pub const APP_UPDATES: &str = "var/lib/recupdate/app-updates";
+/// The record recupdate writes beside the recipe files of an app update.
+const APP_UPDATE_RECORD: &str = "update.json";
+/// The only programs an app update may change between two releases (the owner,
+/// 2026-12-21). recupdate has the same list.
+pub const APP_UPDATE_NAMES: [&str; 1] = ["firefox"];
+
+/// The signed app updates kept for one release.
+#[derive(Debug, Clone)]
+pub struct AppUpdates {
+    path: PathBuf,
+    /// Recipe name to the program's own version ("162.0.2").
+    apps: BTreeMap<String, String>,
+}
+
 /// The release source of one root: its folder of group recipes, and the
 /// release it belongs to.
 #[derive(Debug, Clone)]
@@ -68,6 +87,10 @@ pub struct Release {
     /// `usr/lib/levitate/release.json`; None when the root records none.
     pub os: Option<String>,
     pub version: Option<String>,
+    pub serial: Option<u64>,
+    /// The app updates kept for exactly this release
+    /// ([`Release::with_updates`]).
+    updates: Option<AppUpdates>,
 }
 
 /// The os-release `NAME` of the root at `root`.
@@ -103,8 +126,25 @@ impl Release {
             path,
             title,
             os: installed.as_ref().map(|release| release.os.clone()),
+            serial: installed.as_ref().map(|release| release.serial),
             version: installed.map(|release| release.version),
+            updates: None,
         })
+    }
+
+    /// With the signed app updates `state_root`'s `/var` holds for this
+    /// release. What does not pass [`app_updates`] is not used, and said once.
+    pub fn with_updates(mut self, state_root: &Path) -> Release {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        self.updates = app_updates(state_root, &self).unwrap_or_else(|error| {
+            TOLD.call_once(|| {
+                crate::core::output::warning(&format!(
+                    "the app updates kept on this computer are not used: {error:#}"
+                ));
+            });
+            None
+        });
+        self
     }
 
     /// Whether the release's recipe of this name is the recipe a package
@@ -112,14 +152,48 @@ impl Release {
     /// wherever that package's copy lay (the install medium, an earlier
     /// root's release recipes).
     pub fn carries_same(&self, name: &str, recipe_digest: &str) -> bool {
-        self.carries(name)
+        self.own(name)
             .and_then(|file| crate::needs::declaration(&file, Some(&self.path)).ok())
             .and_then(|declaration| declaration.producer_digest().ok())
             .is_some_and(|digest| digest == recipe_digest)
     }
 
-    /// The release's recipe of this name, if it carries one.
+    /// The recipe a system change takes for this name: a signed app update's,
+    /// else the release's own.
     pub fn carries(&self, name: &str) -> Option<PathBuf> {
+        self.update(name)
+            .map(|(file, _)| file)
+            .or_else(|| self.own(name))
+    }
+
+    /// The signed app update of a program this release carries: its recipe
+    /// and the program's version.
+    pub fn update(&self, name: &str) -> Option<(PathBuf, &str)> {
+        let updates = self.updates.as_ref()?;
+        let version = updates.apps.get(name)?;
+        self.own(name)?;
+        Some((updates.path.join(format!("{name}.rhai")), version))
+    }
+
+    /// Where the recipe `file` finds what it needs and imports when that is not
+    /// beside it: an app update brings only the program's own two files, and
+    /// the rest is the release's.
+    pub fn search(&self, file: &Path) -> PathBuf {
+        match file.parent() {
+            Some(folder) if app_update_serial(file).is_none() => folder.to_owned(),
+            _ => self.path.clone(),
+        }
+    }
+
+    /// Whether `package` was installed from an app update of this release: it
+    /// is newer than the release's own recipe, and stays when that is
+    /// installed again, also once the update's files are gone.
+    pub fn updated(&self, package: &crate::system::Package) -> bool {
+        self.serial.is_some() && app_update_serial(&package.recipe) == self.serial
+    }
+
+    /// The release's own recipe of this name, if it carries one.
+    pub fn own(&self, name: &str) -> Option<PathBuf> {
         if !catalog::is_file_name(name) {
             return None;
         }
@@ -127,13 +201,17 @@ impl Release {
         file.is_file().then_some(file)
     }
 
-    /// The packages of `receipt` this release has a changed recipe for.
+    /// The packages of `receipt` this release has a changed recipe for. A
+    /// signed app update never counts, kept or installed: it is no part of the
+    /// release.
     pub fn changes(&self, receipt: &crate::system::Receipt) -> Vec<String> {
         crate::release::groups(receipt)
             .into_iter()
             .filter(|name| {
-                self.carries(name).is_some()
-                    && !self.carries_same(name, &receipt.packages[name].recipe_digest)
+                let package = &receipt.packages[name];
+                self.own(name).is_some()
+                    && !self.updated(package)
+                    && !self.carries_same(name, &package.recipe_digest)
             })
             .collect()
     }
@@ -153,18 +231,124 @@ pub fn unfinished(root: &Path, receipt: &crate::system::Receipt) -> Vec<String> 
     names
 }
 
-/// A recipe file recorded earlier, as the root at `root` has it now: a
-/// release's copy is the root's current release's of that name when the
-/// recorded one is gone (each release replaces the folder of them).
-pub fn recorded(recipe: &Path, root: &Path) -> PathBuf {
-    if !recipe.is_file()
+/// A recipe file recorded earlier, as a root whose release is `release` has it
+/// now: a release's copy is the root's current release's of that name when the
+/// recorded one is gone (each release replaces the folder of them). An app
+/// update is taken only as it is kept for that release now, else the release's
+/// own recipe is.
+pub fn recorded(recipe: &Path, release: Option<&Release>) -> PathBuf {
+    let update = app_update_serial(recipe).is_some();
+    if (update || !recipe.is_file())
         && from_release(recipe)
         && let Some(name) = recipe.file_stem().and_then(|name| name.to_str())
-        && let Some(current) = Release::of(root).and_then(|release| release.carries(name))
+        && let Some(release) = release
+        && let Some(current) = if update { release.carries(name) } else { release.own(name) }
     {
         return current;
     }
     recipe.to_owned()
+}
+
+/// The serial of the release the recipe file `recipe` is an app update of,
+/// when it lies where recupdate keeps those.
+pub fn app_update_serial(recipe: &Path) -> Option<u64> {
+    let folder = recipe.parent()?;
+    let name = recipe.file_stem()?.to_str()?;
+    (APP_UPDATE_NAMES.contains(&name) && folder.parent()?.ends_with("recupdate/app-updates"))
+        .then(|| folder.file_name()?.to_str()?.parse().ok())
+        .flatten()
+}
+
+/// Read the app updates kept for `release` in `state_root`'s `/var`. recupdate
+/// checked their signature; here they count only when nobody but root can have
+/// written them since, and the files are the ones its record names.
+fn app_updates(state_root: &Path, release: &Release) -> Result<Option<AppUpdates>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[derive(Deserialize)]
+    struct Record {
+        schema: u32,
+        os: String,
+        serial: u64,
+        apps: Vec<App>,
+    }
+    #[derive(Deserialize)]
+    struct App {
+        name: String,
+        app_version: String,
+        /// File name to SHA-256.
+        files: BTreeMap<String, String>,
+    }
+    let Some(serial) = release.serial else {
+        return Ok(None);
+    };
+    let path = state_root.join(APP_UPDATES).join(serial.to_string());
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    let only_root = |path: &Path, metadata: &std::fs::Metadata| {
+        ensure!(
+            metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+            "{} can be changed by others than root",
+            path.display()
+        );
+        Ok(())
+    };
+    for folder in path.ancestors().take_while(|folder| folder.starts_with(state_root)) {
+        let metadata = std::fs::symlink_metadata(folder)
+            .with_context(|| format!("cannot read {}", folder.display()))?;
+        ensure!(metadata.is_dir(), "{} is not a folder", folder.display());
+        only_root(folder, &metadata)?;
+    }
+    let read = |name: &str| -> Result<Vec<u8>> {
+        let file = path.join(name);
+        let mut open = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&file)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+        let metadata = open.metadata()?;
+        ensure!(metadata.is_file(), "{} is not a file", file.display());
+        only_root(&file, &metadata)?;
+        let mut bytes = Vec::new();
+        open.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let record: Record = serde_json::from_slice(&read(APP_UPDATE_RECORD)?)
+        .with_context(|| format!("{} is not a record of app updates", path.display()))?;
+    ensure!(
+        record.schema == 1 && record.serial == serial && Some(&record.os) == release.os.as_ref(),
+        "{} is not for this release",
+        path.display()
+    );
+    let mut known = vec![APP_UPDATE_RECORD.to_owned()];
+    let mut apps = BTreeMap::new();
+    for app in record.apps {
+        ensure!(
+            APP_UPDATE_NAMES.contains(&app.name.as_str()),
+            "{} names {:?}, which changes only with a system release",
+            path.display(),
+            app.name
+        );
+        for file in ["rhai", "pins"].map(|kind| format!("{}.{kind}", app.name)) {
+            ensure!(
+                app.files.get(&file) == Some(&hex::encode(Sha256::digest(read(&file)?))),
+                "{} is not the file recupdate checked",
+                path.join(&file).display()
+            );
+            known.push(file);
+        }
+        apps.insert(app.name, app.app_version);
+    }
+    // A file beside a recipe is found before the release's of that name.
+    for item in std::fs::read_dir(&path)? {
+        let name = item?.file_name();
+        ensure!(
+            known.iter().any(|known| name == known.as_str()),
+            "{} holds {name:?}, which no app update brought",
+            path.display()
+        );
+    }
+    Ok(Some(AppUpdates { path, apps }))
 }
 
 /// Whether a catalog entry (`list --json`, or a published index) is a system
@@ -180,10 +364,15 @@ pub fn is_system_group(entry: &serde_json::Value) -> bool {
 /// carries by name, or a system group the release does not carry.
 pub fn release_refusal(entry: &serde_json::Value, release: &Release) -> Option<String> {
     let name = entry["name"].as_str().unwrap_or_default();
-    if release.carries(name).is_some() {
+    if release.own(name).is_some() {
         return Some(format!(
-            "{name} comes with this system's release, {}, as {RELEASE}:{name}, which is the copy installed here; a newer system release brings a newer one.",
-            release.title
+            "{name} comes with this system's release, {}, as {RELEASE}:{name}, which is the copy installed here; a newer system release{} brings a newer one.",
+            release.title,
+            if APP_UPDATE_NAMES.contains(&name) {
+                " or a signed update of it (`recupdate app-updates`)"
+            } else {
+                ""
+            }
         ));
     }
     is_system_group(entry).then(|| format!(
@@ -194,7 +383,8 @@ pub fn release_refusal(entry: &serde_json::Value, release: &Release) -> Option<S
 
 /// Whether a recipe file is a release's copy: in a root's release recipes,
 /// among those an installer put in, or unpacked from a release's
-/// `recipes.tar.zst` by an `apply-release` (`/var/lib/recipe/release/SERIAL/`).
+/// `recipes.tar.zst` by an `apply-release` (`/var/lib/recipe/release/SERIAL/`),
+/// or a signed app update of one ([`APP_UPDATES`]).
 /// A package installed from another copy of the same recipe is the release's
 /// too: [`installed_from_release`].
 pub fn from_release(recipe: &Path) -> bool {
@@ -207,6 +397,7 @@ pub fn from_release(recipe: &Path) -> bool {
         || folder
             .parent()
             .is_some_and(|parent| parent.ends_with("recipe/release"))
+        || app_update_serial(recipe).is_some()
 }
 
 /// Whether an installed package came from a release's recipes: its recipe
@@ -326,9 +517,9 @@ pub struct Sources {
     /// This person's own cache; root has none. Beside a shared place it takes
     /// what this person may not write there.
     own: Option<PathBuf>,
-    /// Finds the root whose release source is used, when it is first needed
-    /// (finding the other root of an A/B system asks recab).
-    release_root: Option<Box<dyn Fn() -> Option<PathBuf>>>,
+    /// Finds the release source to use, when it is first needed (finding the
+    /// other root of an A/B system asks recab).
+    find_release: Option<Box<dyn Fn() -> Option<Release>>>,
     release: std::cell::OnceCell<Option<Release>>,
     /// For a system change: only the shared indexes count, and a needed recipe
     /// the release source carries comes from the release, not from the remote
@@ -526,7 +717,7 @@ impl Sources {
                 .map(|cache| cache.join("recipe/sources")),
             shipped: std::env::var_os("RECIPE_SHIPPED_SOURCES")
                 .map_or_else(crate::runtime::shipped_sources, PathBuf::from),
-            release_root: None,
+            find_release: None,
             release: std::cell::OnceCell::new(),
             system: false,
         }
@@ -542,10 +733,10 @@ impl Sources {
         self
     }
 
-    /// With the release source of the root `root` names: the root a system
-    /// change targets. Without this there is no release source.
-    pub fn with_release(mut self, root: impl Fn() -> Option<PathBuf> + 'static) -> Self {
-        self.release_root = Some(Box::new(root));
+    /// With the release source `find` gives: that of the root a system change
+    /// targets. Without this there is no release source.
+    pub fn with_release(mut self, find: impl Fn() -> Option<Release> + 'static) -> Self {
+        self.find_release = Some(Box::new(find));
         self.release = std::cell::OnceCell::new();
         self
     }
@@ -554,10 +745,7 @@ impl Sources {
     pub fn release(&self) -> Option<&Release> {
         self.release
             .get_or_init(|| {
-                self.release_root
-                    .as_ref()
-                    .and_then(|find| find())
-                    .and_then(|root| Release::of(&root))
+                self.find_release.as_ref().and_then(|find| find())
             })
             .as_ref()
     }
@@ -871,11 +1059,19 @@ impl Sources {
             }
             Kind::Release(release) => {
                 read_folder(&release.path, &mut recipes, &mut problems);
+                for recipe in &mut recipes {
+                    let name = recipe["name"].as_str().unwrap_or_default();
+                    if let Some((file, _)) = release.update(name)
+                        && let Ok(newer) = catalog::entry(&file, Some(&release.path))
+                    {
+                        *recipe = newer;
+                    }
+                }
                 serde_json::json!({
                     "name": source.name,
                     "kind": "release",
                     "title": release.title,
-                    "about": "The group recipes of the system release this root runs. System groups change only with a system release.",
+                    "about": "The group recipes of the system release this root runs. System groups change only with a system release; Firefox also with a signed update.",
                     "address": null,
                     "keeper": null,
                     "path": release.path,
