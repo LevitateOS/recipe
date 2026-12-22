@@ -287,7 +287,12 @@ fn the_guard_accepts_the_config_recipe_renders_and_refuses_each_widening_of_it()
     let other_backend = set_line(&config, "[execution]", "backend", "backend = \"kvm\"");
     let allow_default = set_line(&config, "[contract]", "default", "default = \"allow\"");
     let other_catalog = set_line(&config, "[contract]", "catalog", "catalog = 1");
-    let write_root = set_line(&config, "[contract.filesystem]", "write", "write = [\"/\"]");
+    let other_write = set_line(
+        &config,
+        "[contract.filesystem]",
+        "write",
+        "write = [\"/work\"]",
+    );
     let no_input_deny = mutate(&config, "deny = [\"/inputs\"]\n", "");
     let other_deny = set_line(
         &config,
@@ -359,7 +364,7 @@ fn the_guard_accepts_the_config_recipe_renders_and_refuses_each_widening_of_it()
         ("backend", &other_backend),
         ("default-allow", &allow_default),
         ("catalog", &other_catalog),
-        ("write-root", &write_root),
+        ("other-write", &other_write),
         ("no-input-deny", &no_input_deny),
         ("other-deny", &other_deny),
         ("storage", &storage),

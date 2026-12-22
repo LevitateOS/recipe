@@ -68,7 +68,9 @@ pub const ENGINE_BEHAVIOUR: u32 = 3;
 // 2: the public lifecycle (native configured runtime, catalog 2, virtual uid
 // from `[access]`, root-overlay host tree, inputs injected as copies without
 // hard links, `/etc/hosts` always present, shared network).
-pub const GINUX_BEHAVIOUR: u32 = 2;
+// 3: `memory_mib` limits all of a run's processes together, and Ginux applies
+// the write and create lists by path.
+pub const GINUX_BEHAVIOUR: u32 = 3;
 
 /// What a host run does differently from a Ginux run (`crate::execution`),
 /// beyond [`ENGINE_BEHAVIOUR`]: the host directories that stand in for the

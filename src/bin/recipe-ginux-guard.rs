@@ -152,7 +152,7 @@ mod shape {
         "syscall.*sockopt",
     ];
     pub const FS_READ: [&str; 1] = ["/"];
-    pub const FS_WRITE: [&str; 2] = ["/work", "/out"];
+    pub const FS_WRITE: [&str; 1] = ["/"];
     pub const FS_DENY: [&str; 1] = ["/inputs"];
     pub const DEVICES: [&str; 3] = ["null", "random", "urandom"];
     pub const MAX_PORTS: usize = 8;
