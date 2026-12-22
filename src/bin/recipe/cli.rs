@@ -476,6 +476,21 @@ pub(crate) enum Commands {
     )]
     RepairModes,
 
+    /// Run by `recab combine`: put the other root's own system changes back after a copy
+    #[command(
+        name = "replay",
+        hide = true,
+        after_help = "Example:\n  recipe replay --receipt FILE --plan FILE --machine-events\n\nThe receipt is the other root's from before the copy. The plan is\n{\"schema_version\": 1, \"put_back\": [NAME...], \"remove\": [NAME...], \"drop\": [NAME...]}.\nEach put_back program is installed into the other root from exactly the recipe the\nreceipt names, by its digest, from the copies Recipe keeps of them; one that is no\nlonger here is a failure that names the program, never a newer version. remove\nprograms are removed, and the waiting changes of drop programs are forgotten. What\nis in the root already is left alone, so a run that was cut off is run again."
+    )]
+    Replay {
+        /// The other root's receipt from before the copy.
+        #[arg(long, value_name = "FILE")]
+        receipt: PathBuf,
+        /// What to put back, remove and forget.
+        #[arg(long, value_name = "FILE")]
+        plan: PathBuf,
+    },
+
     /// Show what a recipe declares, read without running it
     #[command(
         after_help = "Examples:\n  recipe info kitty\n  recipe info ./recipes/kitty.rhai --json\n\nReads the declarations (PACKAGE, SOURCES, FILES, PACKAGES with the pins file, ...)\nand refuses an old recipe form with the line to change. --json prints the entry\n'recipe list --json' gives for it, without its state here, and also\nthe digest --approve takes (approval) and the files it covers beside the recipe,\neach with its SHA-256 (also_reads)."

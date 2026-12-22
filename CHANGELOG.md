@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- On an A/B system `install`, `update` and `remove` run `recab other-prepare` before they read the other root, so a change goes onto a fresh copy of the running system when the other root was only behind it.
+- On an A/B system the recipes of system changes are kept by digest in `system-kept/`, and `recipe replay` (run by `recab combine`) installs exactly them into the other root again after a copy.
+- A system change that `recab copy --discard-changes` dropped is forgotten instead of made again.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

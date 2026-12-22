@@ -36,6 +36,7 @@ pub(super) struct Lookup<'a> {
 /// for a command that changes nothing.
 fn changed_package(command: &Commands) -> Option<Option<String>> {
     let recipe = match command {
+        Commands::Replay { .. } => return Some(None),
         Commands::Install { recipe, .. }
         | Commands::Update { recipe, .. }
         | Commands::Download { recipe, .. }
@@ -805,6 +806,7 @@ fn run(cli: Cli) -> Result<()> {
         | Commands::CheckLibraries
         | Commands::ReleaseState
         | Commands::RepairModes
+        | Commands::Replay { .. }
         | Commands::Recover { .. } => {
             unreachable!("system commands are handled by the system route")
         }

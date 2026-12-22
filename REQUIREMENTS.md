@@ -107,7 +107,29 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   system-scope command Recipe finds the changes neither root holds and writes
   exactly that system part again, never the whole install and never "for me"
   software. Until it has, that part is reported as not done. `updates` and
-  `history` never write: they take a waiting part as there.
+  `history` never write: they take a waiting part as there. A wiped change
+  whose `written_at` is not later than `discarded_before` in recab's
+  `/var/lib/recab/base.json` was dropped on purpose: it is forgotten, with one
+  line. Without that file or field every wiped change is written again.
+- Before `install`, `update` or `remove` reads the other root, Recipe runs `recab
+  other-prepare --json`, which makes that root a copy of the running system when
+  it is only behind it, and shows its note. Everything is read after it. A stop is
+  passed on to recab; after a stop or a failure there Recipe writes nothing.
+  Reports never run it, nor does a change whose every name the running system
+  cannot resolve. `apply-release` does not: `recab update`, which runs it, has made
+  the copy, and an interrupted release is finished in the root as it is.
+- Before a change is written into the other root, the recipes it was made from
+  are kept by digest in `system-kept/` in the package root, each with every file it
+  and what it needs are compiled from, and the options it ran with. A kept recipe
+  stays while the receipt of either root or a waiting change names its digest, and
+  all stay while recab has a plan in `/var/lib/recab/combine`.
+- `recipe replay --receipt FILE --plan FILE` (run by `recab combine`, not in the
+  help) puts the other root's own changes back after a copy: it installs exactly
+  the recipe digests the receipt records, removes, forgets what waits for the
+  dropped names, and brings `other-root.json` up to date. A recorded recipe that is no
+  longer here is a failure that names the program; no other version takes its
+  place. It exits 0 only when all is in, and running it again after a cut-off
+  finishes it.
 - The receipt is true on every road out of a change, failed or stopped; every
   system change a root holds is in the history (`system-history.jsonl`), once,
   and its effects, where it has any, ran or are owed
@@ -132,7 +154,8 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   `passwd` that read it just before Recipe's rename writes back its copy
   without Recipe's new line; the next system change adds the account again.
 - Lock order on that route: `/run/lock/recab.lock` (inherited through
-  `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock.
+  `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock,
+  then `recab other-prepare`, which gets recab's lock.
   Reports take neither by waiting and skip settling when one is busy. Writes
   into the other root are bracketed by `recab other-check` and `recab
   other-written` (also after a failed write), both given the lock. recab's

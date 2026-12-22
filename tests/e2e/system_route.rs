@@ -8,10 +8,12 @@
 //! stands in for recab: a booted root and an other root under the fixture,
 //! `RECIPE_KERNEL_CMDLINE` naming `recab.immutable`, `RECIPE_BOOTED_ROOT`
 //! naming the booted root, and `RECIPE_RECAB_BIN` naming a shell script that
-//! answers `recab status --json`, `recab other-check` and `recab other-written`
-//! and records, for each mark, whether Recipe's change lock is held, whether
+//! answers `recab status --json`, `recab other-prepare --json`, `recab
+//! other-check` and `recab other-written` and records, for each but the first,
+//! whether Recipe's change lock is held, whether
 //! it inherited recab's lock on fd 9, and whether the write is in the other
-//! root yet. A real recab does the same three things; nothing here needs a
+//! root yet. Asked to, its `other-prepare` copies the booted root over the other
+//! one. A real recab does the same four things; nothing here needs a
 //! block device, a VM or root.
 //!
 //! # Preconditions
@@ -63,7 +65,8 @@ fn build(src, out) {
 
 /// The recab stand-in. Every answer recab gives Recipe on this route, with
 /// what must hold at each mark appended to `RECIPE_TEST_RECAB_LOG`:
-/// `other-check` before the first write (the file is absent), `other-written`
+/// `other-prepare` before anything is read of the other root (it copies or
+/// fails as `RECIPE_TEST_PREPARE` says), `other-check` before the first write (the file is absent), `other-written`
 /// after the last (present). `fd9` is the descriptor Recipe passes the shared
 /// lock on, and `change-lock` is Recipe's own change lock, free or held.
 const RECAB: &str = r#"#!/bin/sh
@@ -79,7 +82,7 @@ status)
     printf '{"booted":"%s","other":"%s","other_mount":"%s"}\n' \
         "$RECIPE_TEST_BOOTED_NAME" "$RECIPE_TEST_OTHER_NAME" "$RECIPE_TEST_OTHER_MOUNT"
     ;;
-other-check|other-written)
+other-prepare|other-check|other-written)
     fd9=none
     if [ -e /proc/self/fd/9 ]; then fd9=$(readlink /proc/self/fd/9); fi
     # Recipe's own change lock: `missing` when the lock file is not there or
@@ -101,6 +104,22 @@ other-check|other-written)
         >> "$RECIPE_TEST_RECAB_LOG"
     if [ "$1" = other-check ]; then
         echo "recab: root $RECIPE_TEST_OTHER_NAME was changed by hand since 2026-12-07T09:00:00Z (stand-in)"
+    elif [ "$1" = other-prepare ]; then
+        if [ "$2" != --json ]; then exit 64; fi
+        case "$RECIPE_TEST_PREPARE" in
+        copy)
+            rm -rf "${RECIPE_TEST_OTHER_MOUNT:?}/usr"
+            cp -a "${RECIPE_BOOTED_ROOT:?}/usr" "${RECIPE_TEST_OTHER_MOUNT:?}/usr"
+            echo '{"copied":true,"relation":"behind","note":"Root B is a copy of the running system now (stand-in)."}'
+            ;;
+        fail)
+            echo '{"schema_version":1,"class":null,"code":1,"message":"no room in root B (stand-in)"}' >&2
+            exit 1
+            ;;
+        *)
+            echo '{"copied":false,"relation":"same","note":null}'
+            ;;
+        esac
     fi
     ;;
 *)
@@ -180,6 +199,17 @@ impl Fixture {
     /// The system route on this fixture's A/B system: no `--root`, so Recipe
     /// writes into the other root and calls the recab stand-in.
     fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.bare();
+        command
+            .arg("--system")
+            .args(args)
+            .arg("--recipes-path")
+            .arg(&self.recipes);
+        command
+    }
+
+    /// The same without arguments.
+    fn bare(&self) -> Command {
         let mut command = Command::new(&self.bin);
         for gone in GONE_VARIABLES {
             command.env_remove(gone);
@@ -190,6 +220,7 @@ impl Fixture {
             // runner's shell must not reach these runs.
             .env_remove("RECIPE_TEST_ABORT_AT")
             .env_remove("RECIPE_TEST_FREE_BYTES")
+            .env_remove("RECIPE_TEST_PREPARE")
             .current_dir(&self.base)
             .env("HOME", &self.base)
             .env("XDG_DATA_HOME", self.base.join("data"))
@@ -206,16 +237,78 @@ impl Fixture {
             .env("RECIPE_TEST_OTHER_NAME", "B")
             .env("RECIPE_TEST_WRITTEN_PATH", &self.written)
             .env("RECIPE_TEST_CHANGE_LOCK", &self.change_lock)
-            .arg("--system")
-            .args(args)
-            .arg("--recipes-path")
-            .arg(&self.recipes)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         if as_root() {
             command.uid(NOBODY).gid(NOBODY);
         }
         command
+    }
+
+    /// Run the system route and require success; returns its diagnostics.
+    fn run(&self, args: &[&str]) -> String {
+        let output = self.command(args).output().expect("cannot start recipe");
+        assert_success(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    /// Write the recipe `name`, one file `share/NAME/a.txt` holding `text`.
+    fn recipe(&self, name: &str, version: &str, text: &str) {
+        write_recipe(
+            &self.recipes,
+            name,
+            &DEMO
+                .replace("demo", name)
+                .replace("\"1.0\"", &format!("\"{version}\""))
+                .replace("one", text),
+        );
+        give(&self.recipes);
+    }
+
+    /// Make the fixture root `to` what the fixture root `from` is, as a copy
+    /// does.
+    fn copy(&self, from: &Path, to: &Path) {
+        let _ = std::fs::remove_dir_all(to.join("usr"));
+        if from.join("usr").exists() {
+            let status = Command::new("cp")
+                .arg("-a")
+                .args([from.join("usr"), to.join("usr")])
+                .status()
+                .unwrap();
+            assert!(status.success(), "cp ended {status}");
+        }
+    }
+
+    /// The names of `root`'s receipt with their versions.
+    fn held(&self, root: &Path) -> Vec<String> {
+        let text = std::fs::read(root.join("usr/lib/recipe/system.json")).unwrap_or_default();
+        let receipt: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
+        receipt["packages"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, package)| format!("{name} {}", package["version"].as_str().unwrap()))
+            .collect()
+    }
+
+    /// The A/B record: each change's action and package.
+    fn waiting(&self) -> Vec<String> {
+        let text = std::fs::read(self.base.join("data/recipe/other-root.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        let mut changes: Vec<String> = record["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| {
+                format!(
+                    "{} {}",
+                    change["action"].as_str().unwrap(),
+                    change["package"].as_str().unwrap()
+                )
+            })
+            .collect();
+        changes.sort();
+        changes
     }
 
     /// The stand-in's log lines.
@@ -387,12 +480,18 @@ fn system_route_brackets_the_other_root_write_with_recab_marks() {
     let marks = f.marks();
     assert_eq!(
         marks.len(),
-        2,
-        "the change must run recab other-check once and other-written once:\n{}",
+        3,
+        "the change must run recab other-prepare, other-check and other-written once each:\n{}",
         marks.join("\n")
     );
     let check = mark(&marks, "other-check");
     let written = mark(&marks, "other-written");
+    assert!(
+        marks[0].starts_with("other-prepare ")
+            && marks[0].contains("/run/lock/recab.lock change-lock=held"),
+        "recab other-prepare must come first, under both locks:\n{}",
+        marks.join("\n")
+    );
     assert!(
         check.ends_with("write=absent"),
         "recab other-check ran after the write into the other root began:\n{check}"
@@ -421,4 +520,167 @@ fn system_route_brackets_the_other_root_write_with_recab_marks() {
         "a change that wrote nothing still ran recab's marks:\n{}",
         f.marks().join("\n")
     );
+}
+
+#[test]
+fn a_change_goes_onto_the_copy_recab_makes_first() {
+    let f = Fixture::new();
+    // The booted root has a program the other one lacks: it is behind.
+    f.recipe("base-tool", "1.0", "tool");
+    f.run(&["install", "base-tool"]);
+    f.copy(&f.other, &f.booted);
+    std::fs::remove_dir_all(f.other.join("usr")).unwrap();
+    std::fs::remove_file(&f.log).unwrap();
+    // As if base-tool had been installed and started long ago.
+    std::fs::remove_file(f.base.join("data/recipe/other-root.json")).unwrap();
+
+    // What only reads, and a name nobody knows, cost no copy.
+    for args in [
+        &["installed"][..],
+        &["state", "demo"],
+        &["updates"],
+        &["history"],
+        &["list"],
+    ] {
+        let mut command = f.command(args);
+        command.env("RECIPE_TEST_PREPARE", "copy");
+        assert_success(&command.output().unwrap());
+    }
+    let mut unknown = f.command(&["install", "no-such-program"]);
+    unknown.env("RECIPE_TEST_PREPARE", "copy");
+    assert!(!unknown.output().unwrap().status.success());
+    assert!(f.marks().is_empty(), "{}", f.marks().join("\n"));
+    assert!(f.held(&f.other).is_empty());
+
+    // A failure there leaves the root as it was, with recab's own words.
+    let mut command = f.command(&["install", "demo"]);
+    let output = command.env("RECIPE_TEST_PREPARE", "fail").output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not begun: no room in root B (stand-in)"),
+        "{stderr}"
+    );
+    assert!(f.held(&f.other).is_empty());
+
+    let mut command = f.command(&["install", "demo"]);
+    let output = command.env("RECIPE_TEST_PREPARE", "copy").output().unwrap();
+    assert_success(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Root B is a copy of the running system now (stand-in)."),
+        "{stderr}"
+    );
+    // The receipt read after the copy has the program the copy brought.
+    assert_eq!(f.held(&f.other), ["base-tool 1.0", "demo 1.0"]);
+}
+
+#[test]
+fn a_change_dropped_on_purpose_stays_dropped() {
+    let f = Fixture::new();
+    f.run(&["install", "demo"]);
+    let record = f.base.join("data/recipe/other-root.json");
+    let text: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let written_at = text["changes"][0]["written_at"].as_u64().unwrap();
+    let recab = f.booted.join("var/lib/recab");
+    std::fs::create_dir_all(&recab).unwrap();
+    let base = |before: u64| {
+        std::fs::write(
+            recab.join("base.json"),
+            format!("{{\"schema_version\":1,\"discarded_before\":{before}}}"),
+        )
+        .unwrap();
+        give(&f.booted);
+    };
+
+    // Dropped before this change was made: a copy wiped it, and the next
+    // change makes it again first. (A report settles too, but reads the
+    // system's own store, not this fixture's.)
+    f.recipe("next", "1.0", "next");
+    base(written_at - 1);
+    f.copy(&f.booted, &f.other);
+    f.run(&["install", "next"]);
+    assert_eq!(f.held(&f.other), ["demo 1.0", "next 1.0"]);
+
+    // Dropped with it: only what is asked for now is written.
+    base(written_at + 3600);
+    f.copy(&f.booted, &f.other);
+    let stderr = f.run(&["install", "next"]);
+    assert!(
+        stderr.contains("The waiting install of demo was dropped on purpose"),
+        "{stderr}"
+    );
+    assert_eq!(f.held(&f.other), ["next 1.0"]);
+    assert_eq!(f.waiting(), ["install next"]);
+}
+
+#[test]
+fn replay_puts_back_exactly_the_recorded_recipes() {
+    let f = Fixture::new();
+    f.recipe("old-tool", "1.0", "old");
+    f.run(&["install", "old-tool"]);
+    f.copy(&f.other, &f.booted);
+    // The other root's own changes: a program more, one less, and one that a
+    // clash decided against.
+    f.recipe("unwanted", "1.0", "unwanted");
+    f.run(&["install", "demo", "unwanted"]);
+    f.run(&["remove", "old-tool"]);
+    assert_eq!(f.held(&f.other), ["demo 1.0", "unwanted 1.0"]);
+    let receipt = f.base.join("receipt.json");
+    std::fs::copy(f.other.join("usr/lib/recipe/system.json"), &receipt).unwrap();
+    let plan = f.base.join("plan.json");
+    std::fs::write(
+        &plan,
+        r#"{"schema_version":1,"put_back":["demo"],"remove":["old-tool"],"drop":["unwanted"]}"#,
+    )
+    .unwrap();
+    give(&f.base);
+    // The recipe moves on, and the copy takes the other root's changes.
+    f.recipe("demo", "2.0", "two");
+    f.copy(&f.booted, &f.other);
+    std::fs::remove_file(&f.log).unwrap();
+    let replay = || {
+        let mut command = f.bare();
+        command
+            .args(["replay", "--machine-events", "--receipt"])
+            .arg(&receipt)
+            .arg("--plan")
+            .arg(&plan);
+        command.output().unwrap()
+    };
+
+    assert_success(&replay());
+    assert_eq!(f.held(&f.other), ["demo 1.0"]);
+    assert_eq!(std::fs::read_to_string(&f.written).unwrap(), "one\n");
+    assert_eq!(f.waiting(), ["install demo", "remove old-tool"]);
+    let marks = f.marks();
+    assert_eq!(marks.len(), 2, "{}", marks.join("\n"));
+    mark(&marks, "other-check");
+    mark(&marks, "other-written");
+
+    // Run again after a cut-off: what is in the root stays, and the record
+    // that was not written yet follows.
+    std::fs::write(
+        f.base.join("data/recipe/other-root.json"),
+        r#"{"schema_version":1,"changes":[]}"#,
+    )
+    .unwrap();
+    give(&f.base);
+    std::fs::remove_file(&f.log).unwrap();
+    assert_success(&replay());
+    assert_eq!(f.held(&f.other), ["demo 1.0"]);
+    assert_eq!(f.waiting(), ["install demo", "remove old-tool"]);
+    assert!(f.marks().is_empty(), "{}", f.marks().join("\n"));
+
+    // Without the recorded recipe it fails by name; 2.0 does not take its place.
+    std::fs::remove_dir_all(f.base.join("data/recipe/system-kept")).unwrap();
+    f.copy(&f.booted, &f.other);
+    let output = replay();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the recipe demo 1.0 was installed from is no longer on this computer"),
+        "{stderr}"
+    );
+    assert!(f.held(&f.other).is_empty());
 }

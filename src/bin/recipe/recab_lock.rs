@@ -13,6 +13,9 @@
 //! (before the first) and `recab other-written` (after the last, also when a
 //! write failed part way), so recab knows the other root changed and by whom.
 //!
+//! Before a change reads the other root's receipt, `recab other-prepare` may
+//! make that root a copy of the running one first ([`other_prepare`]).
+//!
 //! The lock file lies under the running root (`RECIPE_BOOTED_ROOT`, `/` by
 //! default; tests name another directory).
 use anyhow::{Context, Result};
@@ -210,6 +213,63 @@ fn words(out: &std::process::Output) -> String {
     } else {
         stderr
     }
+}
+
+/// Before a change of programs reads anything of the other root: `recab
+/// other-prepare` makes that root a copy of the running system when it is only
+/// behind it, and its note is shown. Called with recab's lock and the change
+/// lock held. A stop is passed on to recab. After a stop or a failure Recipe
+/// writes nothing.
+pub(super) fn other_prepare() -> Result<()> {
+    levitate_recipe::bin_support::check_stop()?;
+    let child = recab()
+        .args(["other-prepare", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // A Ctrl-C reaches it once, through this process.
+        .process_group(0)
+        .spawn()
+        .context("cannot run recab other-prepare before the change; nothing was changed")?;
+    let pid = child.id() as libc::pid_t;
+    let finished = std::thread::spawn(move || child.wait_with_output());
+    let mut told = false;
+    while !finished.is_finished() {
+        let signal = levitate_recipe::bin_support::signal();
+        if signal != 0 && !told {
+            told = true;
+            unsafe { libc::kill(pid, signal) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = finished
+        .join()
+        .map_err(|_| anyhow::anyhow!("lost recab other-prepare"))?
+        .context("waiting for recab other-prepare")?;
+    levitate_recipe::bin_support::check_stop()
+        .context("stopped before the system change; Recipe wrote nothing")?;
+    if !out.status.success() {
+        // With --json recab ends a failure with one JSON line.
+        let said = words(&out);
+        let message = said
+            .lines()
+            .last()
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .and_then(|error| error["message"].as_str().map(str::to_owned))
+            .unwrap_or(said);
+        if out.status.code() == Some(i32::from(REFUSED_EXIT)) {
+            return Err(anyhow::Error::new(Refused(message)));
+        }
+        anyhow::bail!(
+            "recab could not prepare the other root, so the system change was not begun: {message}"
+        );
+    }
+    let answer: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("recab other-prepare did not print JSON")?;
+    if let Some(note) = answer["note"].as_str().filter(|note| !note.is_empty()) {
+        eprintln!("{note}");
+    }
+    Ok(())
 }
 
 /// The marks around this run's writes into the other root of an A/B system:

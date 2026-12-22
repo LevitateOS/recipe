@@ -105,7 +105,31 @@ and Recipe writes exactly that system part into the other root again (not the
 whole install, and never the "for me" software in a user's own store), then ends
 as every system change does: the root's effects and library cache, once, after
 all such parts (a failure is a warning; the parts stay written). Until that has
-succeeded, the part is reported as not done.
+succeeded, the part is reported as not done. A change that was dropped on purpose
+(`recab copy --discard-changes`, which notes when in `/var/lib/recab/base.json`)
+is not made again: Recipe says so once and forgets it.
+
+**A change starts from the running system.** Before `install`, `update` or `remove`
+reads the other root, Recipe runs `recab other-prepare`. When the other root has
+nothing of its own and only lacks what the running one has, recab first makes it
+a copy of the running system (this takes a while, and ends the way back to the
+older system) and says so. In every other case it copies nothing, and the change
+goes on. If that step fails or is stopped, Recipe writes nothing. Reports never
+cause a copy, nor does a name nobody knows. `apply-release` does not ask for one:
+`recab update` has made its own.
+
+**Combining both roots.** Recipe keeps the recipes of the changes in the other
+root in `/var/lib/recipe/system-kept`, a folder for each by recipe digest, with all
+the files the recipe needs. One goes when neither root's receipt nor a waiting
+change names it, and none while a `recab combine` is unfinished. `recab combine`
+copies the running system over the other root and then runs `recipe replay
+--receipt FILE --plan FILE --machine-events`. The plan is
+`{"schema_version": 1, "put_back": [NAME...], "remove": [NAME...], "drop": [NAME...]}`.
+Recipe installs the `put_back` programs from exactly the recipes that receipt (the
+other root's from before the copy) names, removes the `remove` ones and forgets
+what waited for the `drop` ones. A configuration file that is there already is kept
+as the person changed it. A program whose recorded recipe is no longer here fails
+by name, and no newer version takes its place. A run that was cut off is run again.
 
 **Accounts.** On A/B, `/etc` is this computer's settings, shared by both roots
 (an overlay over the booted root). When `/run/recab/settings` says `shared`,

@@ -29,6 +29,8 @@ mod outcome;
 mod recab_lock;
 #[path = "recipe/release_route.rs"]
 mod release_route;
+#[path = "recipe/replay.rs"]
+mod replay;
 #[path = "recipe/runtime.rs"]
 mod runtime;
 #[path = "recipe/system_records.rs"]
