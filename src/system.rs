@@ -1805,6 +1805,7 @@ pub fn plan(
     // have them count as done (see [`adopt_written`]).
     let mut old = old.clone();
     for payload in payloads.iter() {
+        take_tool(root, &mut old, &payload.package)?;
         adopt_written(root, &mut old, &payload.package)?;
     }
     let old = &old;
@@ -1814,6 +1815,92 @@ pub fn plan(
     plan.accounts = accounts.files;
     plan.running_accounts = accounts.running;
     Ok(plan)
+}
+
+/// In `old`, hand the programs of a system tool from the base to `incoming`,
+/// a signed update of that tool: the change then replaces them as the files of
+/// an earlier version of it. Only an update signed for the release this root
+/// runs does so, and it brings all of the tool's programs and, but for its
+/// licence notice, nothing else. Any other recipe with a tool's name meets the
+/// base's files as every recipe does, and is refused.
+fn take_tool(root: &Path, old: &mut Receipt, incoming: &Package) -> Result<()> {
+    let name = &incoming.name;
+    let (Some(programs), Some(serial)) = (
+        crate::sources::tool_programs(name),
+        crate::sources::app_update_serial(&incoming.recipe),
+    ) else {
+        return Ok(());
+    };
+    ensure!(
+        crate::release::installed(root)?.is_some_and(|release| release.serial == serial),
+        "the update of {name} is signed for the release with serial {serial}, which is not the one in {}",
+        root.display()
+    );
+    let notice = format!("usr/share/licenses/{name}/");
+    for (path, entry) in &incoming.files {
+        ensure!(
+            entry.kind == "dir"
+                || (entry.kind == "file"
+                    && (programs.contains(&path.as_str()) || path.starts_with(&notice))),
+            "the update of {name} brings /{path}, which is not one of its programs"
+        );
+    }
+    let mut taken = old
+        .packages
+        .get(name)
+        .map(|held| held.files.clone())
+        .unwrap_or_default();
+    let base = old
+        .packages
+        .get_mut(BASE_PACKAGE)
+        .with_context(|| format!("{} records no base", root.display()))?;
+    for path in programs {
+        ensure!(
+            incoming.files.contains_key(*path),
+            "the update of {name} lacks /{path}"
+        );
+        if let Some(entry) = base.files.remove(*path) {
+            ensure!(entry.kind == "file", "/{path} is not a plain file in the base");
+            taken.insert((*path).to_owned(), entry);
+        }
+        ensure!(
+            taken.contains_key(*path),
+            "this system has no /{path}, so there is no {name} to update"
+        );
+    }
+    let mut package = incoming.clone();
+    package.files = taken;
+    package.dependencies.clear();
+    package.accounts.clear();
+    old.packages.insert(name.clone(), package);
+    Ok(())
+}
+
+/// In `old`, give the base back what signed updates of the system's tools took
+/// from it ([`take_tool`]): a newer release brings its own.
+fn return_tools(old: &mut Receipt) {
+    let tools: Vec<String> = old
+        .packages
+        .values()
+        .filter(|package| {
+            crate::sources::tool_programs(&package.name).is_some()
+                && crate::sources::app_update_serial(&package.recipe).is_some()
+        })
+        .map(|package| package.name.clone())
+        .collect();
+    if !old.packages.contains_key(BASE_PACKAGE) {
+        return;
+    }
+    for name in tools {
+        let Some(package) = old.packages.remove(&name) else {
+            continue;
+        };
+        if let Some(base) = old.packages.get_mut(BASE_PACKAGE) {
+            for (path, entry) in package.files {
+                base.files.entry(path).or_insert(entry);
+            }
+        }
+    }
 }
 
 /// What planning a new base did besides the plan itself.
@@ -1879,6 +1966,9 @@ pub fn plan_base(
         .packages
         .get(BASE_PACKAGE)
         .is_some_and(|base| base.recipe_digest == payload.package.recipe_digest);
+    if !same_release {
+        return_tools(&mut old);
+    }
     if !same_release
         && let Some(previous) = old.packages.remove(PREVIOUS_KERNEL_PACKAGE)
         && let Some(base) = old.packages.get_mut(BASE_PACKAGE)

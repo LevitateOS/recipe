@@ -46,7 +46,7 @@ pub(super) struct Change {
     /// `install`, `update` or `remove`.
     pub(super) action: String,
     /// The recipe that produced it (install and update).
-    recipe: Option<PathBuf>,
+    pub(super) recipe: Option<PathBuf>,
     /// The options the producer ran with, to run it the same way again.
     producer_args: Vec<String>,
     /// Package name -> recipe digest that the other root's receipt holds once
@@ -1703,6 +1703,11 @@ fn remove_from(
         "{} keeps the modules of the kernel this system ran before its last update, which stays as the second boot entry; the next update gives them back to the base and removes them",
         system::PREVIOUS_KERNEL_PACKAGE
     );
+    anyhow::ensure!(
+        sources::tool_programs(&name).is_none()
+            || sources::app_update_serial(&old.packages[&name].recipe).is_none(),
+        "{name} is a tool of the system itself, updated since its release; removing it would leave the system without it. A newer update or system release replaces it."
+    );
     release_first(site, old, |names| names.retain(|waiting| *waiting == name))?;
     repair_modes(root, old)?;
     let mut plan = system::plan(root, old, &mut [], Some(&name))?;
@@ -1889,6 +1894,7 @@ fn summary(r: &Receipt, root: &Path) -> Vec<serde_json::Value> {
                 .count();
             let from_release = sources::installed_from_release(p, release.as_ref());
             let not_in_release = from_release
+                && sources::tool_programs(&p.name).is_none()
                 && release
                     .as_ref()
                     .is_some_and(|release| release.carries(&p.name).is_none());
@@ -2137,6 +2143,30 @@ fn updates_command(cli: &Cli) -> Result<()> {
     let mut unknown = Vec::new();
     // A source's list matters when a program is looked for in the sources.
     let mut looked = false;
+    // A tool still in the base is no package yet: only a signed update of it
+    // is something to say.
+    if let Some(release) = &release
+        && !explicit(cli)
+    {
+        for tool in sources::base_tools(&receipt) {
+            let Some((file, version)) = release.update(tool) else {
+                continue;
+            };
+            match levitate_recipe::needs::declaration(&file, Some(&release.path)) {
+                Ok(update) => updates.push(serde_json::json!({"name": tool,
+                    "source": sources::RELEASE,
+                    "from": release.title,
+                    "to": update.version().unwrap_or_default(),
+                    "reason": "version",
+                    "app_version": version,
+                    // It replaces files of the base, which asked for nothing.
+                    "changes": levitate_recipe::updates::changes(&update.needs, &update.needs),
+                    "changes_known": true})),
+                Err(error) => problems
+                    .push(serde_json::json!({"name": tool, "problem": format!("{error:#}")})),
+            }
+        }
+    }
     for package in receipt.packages.values() {
         if hidden(&package.name) {
             continue;
@@ -2753,6 +2783,21 @@ fn prepare(
     let installed = held
         .find(named)
         .or_else(|_| held.find(Path::new(&stem(named))));
+    if action == "update"
+        && installed.is_err()
+        && !explicit(cli)
+        && let Some(tool) = sources::base_tools(held).find(|tool| *tool == stem(named))
+    {
+        // It is in the base, as the release brought it: its first signed
+        // update makes it a package.
+        let update = release_of(cli.root.is_some(), site.root)
+            .and_then(|release| release.update(tool).map(|(file, _)| file));
+        return update.map(Prepared::Run).with_context(|| {
+            format!(
+                "{tool} is as this system's release brought it, and no signed update of it is here; `recupdate app-updates` looks for one"
+            )
+        });
+    }
     if action != "install" && installed.is_err() {
         anyhow::bail!("{} is not installed in {}", stem(named), site.place);
     }
@@ -3270,11 +3315,19 @@ fn stays(
             let version = kept.version().unwrap_or_default();
             levitate_recipe::updates::is_newer(&package.version, version)
         });
+        let back = if sources::tool_programs(&package.name).is_some() {
+            String::new()
+        } else {
+            format!(
+                "; `recipe --system install {}` puts the copy of this system's release, {}, back",
+                package.name, release.title
+            )
+        };
         return older.then(|| (
             package.name.clone(),
             format!(
-                "{} {} came with a signed update, and nothing newer is here, so it stays as it is. `recupdate app-updates` looks for a newer one; `recipe --system install {}` puts the copy of this system's release, {}, back.",
-                package.name, package.version, package.name, release.title
+                "{} {} came with a signed update, and nothing newer is here, so it stays as it is. `recupdate app-updates` looks for a newer one{back}.",
+                package.name, package.version
             ),
         ));
     }

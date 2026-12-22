@@ -209,9 +209,19 @@ fn apps(cli: &Cli, receipt: &system::Receipt) -> serde_json::Map<String, serde_j
     sources::APP_UPDATE_NAMES
         .iter()
         .filter_map(|name| {
-            let versions = held.iter().filter_map(|held| held.packages.get(*name));
+            // A tool still as the release brought it is older than any update
+            // signed for that release.
+            let versions = held.iter().filter_map(|held| {
+                held.packages
+                    .get(*name)
+                    .map(|package| package.version.as_str())
+                    .or_else(|| {
+                        sources::base_tools(held)
+                            .any(|tool| tool == *name)
+                            .then_some("0")
+                    })
+            });
             versions
-                .map(|package| package.version.as_str())
                 .reduce(|one, other| {
                     if levitate_recipe::updates::is_newer(other, one) {
                         other
@@ -604,11 +614,6 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         if seen.contains(&name) {
             continue;
         }
-        let path = recipes.join(format!("{name}.rhai"));
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            not_in_release.push(name);
-            continue;
-        }
         // The release applied again over a signed app update of it, which is
         // newer than its own recipe.
         if receipt.packages.get(&name).is_some_and(|installed| {
@@ -616,6 +621,11 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         }) {
             eprintln!("{name} came with a signed update to this release; it stays as it is.");
             seen.insert(name);
+            continue;
+        }
+        let path = recipes.join(format!("{name}.rhai"));
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            not_in_release.push(name);
             continue;
         }
         let canonical = std::fs::canonicalize(&path)?;
@@ -683,10 +693,19 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     // A change waiting in Recipe's A/B record for a package the release has
     // just replaced is done with: written again after a copy, it would bring
     // back the older recipe. One the release left alone waits on, with the
-    // dependencies it shares with the release as they are now.
+    // dependencies it shares with the release as they are now. A tool's update
+    // for another release goes: this release's base has its own.
     if target.ab.is_some() {
         let mut record = load_record(cli)?;
         record.changes.retain(|c| {
+            let stale = sources::tool_programs(&c.package).is_some()
+                && c.recipe
+                    .as_deref()
+                    .and_then(sources::app_update_serial)
+                    .is_some_and(|serial| serial != m.serial);
+            if stale {
+                return false;
+            }
             c.action == "remove"
                 || c.expects.get(&c.package).is_none_or(|digest| {
                     receipt

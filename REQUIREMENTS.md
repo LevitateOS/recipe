@@ -172,11 +172,19 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   and exits 0.
 - A signed app update that recupdate keeps for the root's serial
   (`/var/lib/recupdate/app-updates/SERIAL/`) replaces the release's recipe of a name
-  in Recipe's own list (`firefox`), and of no other name. It is used only when the
+  in Recipe's own list (`firefox`), and of no other name but the system's tools (below). It is used only when the
   folder, its parents and its files are root's alone, are no links and match the
   recorded SHA-256. What it needs comes from the release. Kept or installed, it never
   makes a release incomplete; the same release applied again leaves it, a newer one
   replaces it.
+- The system's tools (`TOOLS` in `src/sources.rs`) are files of the base, and the release has
+  no recipe of them. A signed update of one for the serial of the root moves exactly the tool's
+  programs from the base's record to a package of its own; it is refused when it lacks one of
+  them, brings another path (but `usr/share/licenses/NAME/`), or is for another serial. A recipe
+  with a tool's name from anywhere else is refused as any that meets a file of the base. The
+  package is not removed. A base of another release takes the programs back into its record and
+  the package ends; the base of the same release leaves them. `release-state` gives a tool
+  still in the base the version `0`.
 - A release carries its group recipes in `usr/lib/recipe/system-recipes/` and an
   empty `usr/lib/recipe/release-recipes/`: the Recipe of release 1.0 looks there
   and leaves every group as it is. While a base record has that empty folder and

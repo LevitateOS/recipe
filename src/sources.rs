@@ -65,8 +65,79 @@ pub const APP_UPDATES: &str = "var/lib/recupdate/app-updates";
 /// The record recupdate writes beside the recipe files of an app update.
 const APP_UPDATE_RECORD: &str = "update.json";
 /// The only programs an app update may change between two releases (the owner,
-/// 2026-12-21). recupdate has the same list.
-pub const APP_UPDATE_NAMES: [&str; 1] = ["firefox"];
+/// 2026-12-21 and 2026-12-22): Firefox, and the [`TOOLS`]. recupdate has the
+/// same list.
+pub const APP_UPDATE_NAMES: [&str; 9] = [
+    "firefox",
+    "recab",
+    "recab-gui",
+    "recagent",
+    "recboot",
+    "recipe",
+    "recmcp",
+    "recupdate",
+    "updater-gui",
+];
+/// The system's own tools and the programs each is made of, the Recab and
+/// Updater apps with their polkit policies among them. They are files of
+/// the root's base, not of a package: a signed update of one takes exactly
+/// these over from the base ([`crate::system::plan`]), and the next release's
+/// base takes them back ([`crate::system::plan_base`]).
+const TOOLS: [(&str, &[&str]); 8] = [
+    ("recab", &["usr/bin/recab"]),
+    (
+        "recab-gui",
+        &[
+            "usr/bin/recab-gui",
+            "usr/share/polkit-1/actions/org.levitateos.recab.policy",
+        ],
+    ),
+    (
+        "recagent",
+        &[
+            "usr/bin/recagent",
+            "usr/libexec/recagent/recagent-check",
+            "usr/libexec/recagent/recagent-launcher",
+            "usr/libexec/recagent/recagent-start",
+        ],
+    ),
+    ("recboot", &["usr/bin/recboot"]),
+    (
+        "recipe",
+        &[
+            "usr/bin/recipe",
+            "usr/libexec/recipe/recipe-ginux-guard",
+        ],
+    ),
+    ("recmcp", &["usr/bin/recmcp"]),
+    ("recupdate", &["usr/bin/recupdate"]),
+    (
+        "updater-gui",
+        &[
+            "usr/bin/updater-gui",
+            "usr/share/polkit-1/actions/org.levitateos.updater.policy",
+        ],
+    ),
+];
+
+/// The programs of the system tool `name`; None for any other name.
+pub fn tool_programs(name: &str) -> Option<&'static [&'static str]> {
+    TOOLS
+        .iter()
+        .find(|(tool, _)| *tool == name)
+        .map(|(_, programs)| *programs)
+}
+
+/// The system tools the base in `receipt` holds as the release brought them.
+pub fn base_tools(receipt: &crate::system::Receipt) -> impl Iterator<Item = &'static str> {
+    let base = receipt.packages.get(crate::system::BASE_PACKAGE);
+    TOOLS
+        .iter()
+        .filter(move |(_, programs)| {
+            base.is_some_and(|base| programs.iter().all(|path| base.files.contains_key(*path)))
+        })
+        .map(|(name, _)| *name)
+}
 
 /// The signed app updates kept for one release.
 #[derive(Debug, Clone)]
@@ -166,12 +237,14 @@ impl Release {
             .or_else(|| self.own(name))
     }
 
-    /// The signed app update of a program this release carries: its recipe
-    /// and the program's version.
+    /// The signed app update of a program this release carries, as a recipe or
+    /// as a tool of its base: the update's recipe and the program's version.
     pub fn update(&self, name: &str) -> Option<(PathBuf, &str)> {
         let updates = self.updates.as_ref()?;
         let version = updates.apps.get(name)?;
-        self.own(name)?;
+        if tool_programs(name).is_none() {
+            self.own(name)?;
+        }
         Some((updates.path.join(format!("{name}.rhai")), version))
     }
 
@@ -323,13 +396,18 @@ fn app_updates(state_root: &Path, release: &Release) -> Result<Option<AppUpdates
     let mut known = vec![APP_UPDATE_RECORD.to_owned()];
     let mut apps = BTreeMap::new();
     for app in record.apps {
-        ensure!(
-            APP_UPDATE_NAMES.contains(&app.name.as_str()),
-            "{} names {:?}, which changes only with a system release",
-            path.display(),
-            app.name
-        );
-        for file in ["rhai", "pins"].map(|kind| format!("{}.{kind}", app.name)) {
+        // recupdate can be the newer of the two and know a name this Recipe
+        // does not: that one is not used, and the others still are.
+        if !APP_UPDATE_NAMES.contains(&app.name.as_str()) {
+            known.extend(app.files.into_keys());
+            continue;
+        }
+        // A tool's recipe names no packages, so it has no pins file.
+        let kinds: &[&str] = match tool_programs(&app.name) {
+            Some(_) => &["rhai"],
+            None => &["rhai", "pins"],
+        };
+        for file in kinds.iter().map(|kind| format!("{}.{kind}", app.name)) {
             ensure!(
                 app.files.get(&file) == Some(&hex::encode(Sha256::digest(read(&file)?))),
                 "{} is not the file recupdate checked",

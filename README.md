@@ -1104,8 +1104,9 @@ existing prepared artifacts.
     receipt records is a note of where that copy lay; an update by name finds
     the release's or a source's recipe by its name, and falls back to that path
     only while the file is still there.
-- One system program, `firefox`, also changes between releases, with an update signed
-  like a release. recupdate checks it and keeps it in
+- `firefox` and each of the system's own tools (`recipe`, `recab`, `recab-gui`, `recagent`,
+  `recboot`, `recmcp`, `recupdate`, `updater-gui`) also change between releases, by
+  themselves, with an update signed like a release. recupdate checks it and keeps it in
   `/var/lib/recupdate/app-updates/SERIAL/`; both A/B roots share that `/var`, and with
   `--root DIR` it is DIR's own. For the names in Recipe's own list (`APP_UPDATE_NAMES`)
   and the serial of the root a change targets, that recipe comes before the release's:
@@ -1114,6 +1115,11 @@ existing prepared artifacts.
   folder above it are real directories of root that no one else can write, each file is
   a regular file of root with the recorded SHA-256, and there is nothing beside them;
   otherwise a warning says why and the release's recipe is used.
+- A tool is a file of the root's base until its first update: `updates` lists it with the
+  release as `from`, and `--system update recab` works although `recab` is no package yet.
+  The update takes the tool's programs over from the base and must bring all of them and,
+  but for its licence notice, nothing else; it is for exactly the release the root runs.
+  `remove` refuses it. The base of a newer release takes the programs back.
 - Naming a recipe of a remote source downloads it with every recipe it needs
   (`deps`, `build_deps`), each file at the index's commit and checked against
   the index's SHA-256 and size; a file that differs stops before anything
