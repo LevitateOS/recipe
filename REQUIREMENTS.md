@@ -118,6 +118,31 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   Reports never run it, nor does a change whose every name the running system
   cannot resolve. `apply-release` does not: `recab update`, which runs it, has made
   the copy, and an interrupted release is finished in the root as it is.
+- When nothing was copied and the other root lacks changes of the running one,
+  `--system install`, `update` and `remove` (also the implicit system route)
+  pause: `relation` in `recab status --json` is `behind` with `copy_when.mode`
+  `days`, or `both`, or `unknown` with an entry of the booted root in `changes`.
+  There is no pause when `recab other-prepare` copied, while the booted root is
+  not the boot default, or while `unfinished` is set (recab's own rules answer).
+  Recipe looks before it takes any lock, and again under the locks right after
+  `recab other-prepare`, before anything is settled, recovered or written. It
+  says what differs (from recab's `changes`; at most ten entries a list) and the
+  ways on: `recab copy` (behind), `recab combine` (both), `recab changes` and
+  `recab copy --discard-changes` (unknown), or `--without-copy`. At the first
+  look on a terminal (no `--json`, `--machine-events`, `--json-output` or
+  `--stop-on-stdin-close`) it asks `Go on without the copy? [y/N]`; else, on any
+  other answer, and at the second look without consent, nothing changes and the
+  exit is 21. recab's note is not shown beside the pause. The failure, with
+  `--json` in the answer's `failure` and with `--machine-events` in the last
+  `failed` event, has `kind` and `class` `other_root_behind`, `code` 21,
+  `message` and `other_root_behind`: `other_root`, `running_root`, `relation`,
+  `by_hand_checked`, `missing` and `only_other` (recab's change entries of the
+  running and the other root), `copy` (`recab copy` or null), `combine`
+  (`recab combine` or null), `go_on`. `--without-copy` goes on, with what
+  differs as a warning; it never stops the copy of a root that is only behind in
+  mode `before-change`; with one root or `--root` it does nothing; for software
+  of one user it is an error. `apply-release`, `replay`, `recover`,
+  `repair-modes`, `record-base` and every report are exempt.
 - Before a change is written into the other root, the recipes it was made from
   are kept by digest in `system-kept/` in the package root, each with every file it
   and what it needs are compiled from, and the options it ran with. A kept recipe

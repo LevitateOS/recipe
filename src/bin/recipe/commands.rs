@@ -92,7 +92,14 @@ pub(crate) fn execute(mut cli: Cli) -> Result<()> {
     let Some(recipe) = changed else {
         return result;
     };
-    let event = bin_support::final_event(recipe.as_deref(), &result);
+    let mut event = bin_support::final_event(recipe.as_deref(), &result);
+    if let Err(error) = &result
+        && let Some(behind) = error.downcast_ref::<super::behind::Behind>()
+        && let (Some(event), serde_json::Value::Object(more)) =
+            (event.as_object_mut(), behind.json())
+    {
+        event.extend(more);
+    }
     // The run a system change starts for a recipe also leaves its last word
     // for the command that started it.
     if let Some(file) = std::env::var_os(SYSTEM_OUTCOME_ENV) {
@@ -552,7 +559,9 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Commands::Remove { recipe, more, keep } => {
+        Commands::Remove {
+            recipe, more, keep, ..
+        } => {
             let names: Vec<PathBuf> = std::iter::once(recipe).chain(more).collect();
             let env = RemoveEnv {
                 store: &package_store,

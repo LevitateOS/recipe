@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::behind::{self, Behind};
 use super::cli::{Cli, Commands};
 use super::commands::{Lookup, history_line, resolve_recipe_path};
 use super::outcome::{Outcomes, failed_step, past, recipe_ended};
@@ -61,6 +62,11 @@ pub(super) struct Roots {
     pub(super) other_name: String,
     pub(super) booted: PathBuf,
     pub(super) other: PathBuf,
+    /// What `recab status --json` said.
+    status: serde_json::Value,
+    /// The person consented to a change although the other root lacks
+    /// something ([`behind`]), so nothing more is said about that.
+    spoken: bool,
 }
 
 #[derive(PartialEq)]
@@ -297,8 +303,8 @@ pub(super) fn search_folder(recipe: &Path, root: &Path) -> Option<PathBuf> {
     recipe.parent().map(Path::to_owned)
 }
 
-/// Which root is booted and where the other one is mounted.
-pub(super) fn roots() -> Result<Roots> {
+/// `recab status --json`.
+pub(super) fn recab_status() -> Result<serde_json::Value> {
     let bin = std::env::var_os("RECIPE_RECAB_BIN").unwrap_or_else(|| "recab".into());
     let out = super::recab_lock::recab()
         .args(["status", "--json"])
@@ -314,8 +320,12 @@ pub(super) fn roots() -> Result<Roots> {
         "recab status failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    let status: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("recab status did not print JSON")?;
+    serde_json::from_slice(&out.stdout).context("recab status did not print JSON")
+}
+
+/// Which root is booted and where the other one is mounted.
+pub(super) fn roots() -> Result<Roots> {
+    let status = recab_status()?;
     let name = |key: &str| {
         status[key]
             .as_str()
@@ -338,6 +348,8 @@ pub(super) fn roots() -> Result<Roots> {
         other_name,
         booted: std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from),
         other,
+        status,
+        spoken: false,
     })
 }
 
@@ -2578,6 +2590,10 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
             && unsafe { libc::geteuid() } == 0
             && ab);
     if !wanted {
+        anyhow::ensure!(
+            !cli.command.without_copy(),
+            "--without-copy belongs to system changes (recipe --system install, update or remove): it goes on although the other root lacks changes of the running one. For your own software, run the command without it. Nothing was started."
+        );
         return Ok(false);
     }
     if let Commands::Remove { more, .. } = &cli.command {
@@ -2599,6 +2615,9 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
     // that while a change runs. On the A/B route recab's lock comes first,
     // always (`recab_lock`): a change waits for a copy or update.
     let reporting = matches!(cli.command, Commands::Installed | Commands::State { .. });
+    // Before any lock, fetch or write: a change into a root that lacks
+    // something of the running one is consented to first.
+    let consented = !reporting && ab && cli.root.is_none() && behind::ask(cli)?;
     let _change = if reporting {
         None
     } else {
@@ -2620,10 +2639,30 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
         root_route(cli, &booted, "running", recipe)?;
         return Ok(true);
     }
-    if !reporting && takes(cli) {
-        super::recab_lock::other_prepare()?;
+    let prepared = if !reporting && takes(cli) {
+        super::recab_lock::other_prepare()?
+    } else {
+        Default::default()
+    };
+    // A copy is told at once: the older system is gone. What recab only
+    // notes is not said on top of the pause's facts.
+    if prepared.copied
+        && let Some(note) = &prepared.note
+    {
+        eprintln!("{note}");
     }
-    let roots = roots()?;
+    let mut roots = roots()?;
+    // Both of the next steps, settling and recovery, write into the other
+    // root.
+    if !reporting && !prepared.copied {
+        roots.spoken = behind::check(cli, &roots.status, consented)?;
+    }
+    if !prepared.copied
+        && !roots.spoken
+        && let Some(note) = &prepared.note
+    {
+        eprintln!("{note}");
+    }
     // Settling writes the other root and the record: only under the locks,
     // and a report skips it while recab (copy or update) or a change holds
     // one; recab's lock is tried first. A caller that may not take the change
@@ -2882,6 +2921,9 @@ fn unanswered(cli: &Cli, error: &anyhow::Error) {
     }
     let mut value = serde_json::json!({"packages": []});
     outcomes.fill(&mut value);
+    if let Some(behind) = error.downcast_ref::<Behind>() {
+        value["failure"] = behind.json();
+    }
     if let Err(error) = finish(cli, value, String::new()) {
         eprintln!("recipe: warning: {error:#}");
     }
@@ -2967,7 +3009,8 @@ fn holds(held: &Receipt, recipe: &Path, root: &Path) -> bool {
 fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> Result<()> {
     let (action, names) = asked(&cli.command).context("not a change")?;
     let mut held = system::read_receipt(site.root)?;
-    if let Some(roots) = roots {
+    // What the person consented to is not said again.
+    if let Some(roots) = roots.filter(|roots| !roots.spoken) {
         let lacking = missing_in_other(&system::read_receipt(&roots.booted)?, &held);
         if !lacking.is_empty() {
             eprintln!(

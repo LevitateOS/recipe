@@ -79,8 +79,13 @@ command -v flock >/dev/null 2>&1 || {
 }
 case "$1" in
 status)
-    printf '{"booted":"%s","other":"%s","other_mount":"%s"}\n' \
-        "$RECIPE_TEST_BOOTED_NAME" "$RECIPE_TEST_OTHER_NAME" "$RECIPE_TEST_OTHER_MOUNT"
+    # What it says once other-prepare has run, when that differs.
+    if [ -n "$RECIPE_TEST_STATUS_AFTER" ] && grep -q '^other-prepare ' "$RECIPE_TEST_RECAB_LOG" 2>/dev/null; then
+        RECIPE_TEST_STATUS_EXTRA=$RECIPE_TEST_STATUS_AFTER
+    fi
+    printf '{"booted":"%s","other":"%s","other_mount":"%s"%s}\n' \
+        "$RECIPE_TEST_BOOTED_NAME" "$RECIPE_TEST_OTHER_NAME" "$RECIPE_TEST_OTHER_MOUNT" \
+        "$RECIPE_TEST_STATUS_EXTRA"
     ;;
 other-prepare|other-check|other-written)
     fd9=none
@@ -221,6 +226,8 @@ impl Fixture {
             .env_remove("RECIPE_TEST_ABORT_AT")
             .env_remove("RECIPE_TEST_FREE_BYTES")
             .env_remove("RECIPE_TEST_PREPARE")
+            .env("RECIPE_TEST_STATUS_EXTRA", "")
+            .env("RECIPE_TEST_STATUS_AFTER", "")
             .current_dir(&self.base)
             .env("HOME", &self.base)
             .env("XDG_DATA_HOME", self.base.join("data"))
@@ -683,4 +690,233 @@ fn replay_puts_back_exactly_the_recorded_recipes() {
         "{stderr}"
     );
     assert!(f.held(&f.other).is_empty());
+}
+
+/// What `recab status` adds about the two roots: A is booted, B is the other.
+fn apart(relation: &str, mode: &str, changes: serde_json::Value) -> String {
+    let status = serde_json::json!({"relation": relation, "changes": changes,
+        "by_hand_checked": false, "booted_is_default": true, "unfinished": null,
+        "relation_note": (relation == "unknown").then_some("No record of a copy (stand-in)."),
+        "copy_when": {"mode": mode, "days": null, "due": null}})
+    .to_string();
+    format!(",{}", &status[1..status.len() - 1])
+}
+
+fn change(root: &str, name: &str, action: &str, from: &str, to: &str) -> serde_json::Value {
+    let version = |v: &str| (!v.is_empty()).then(|| v.to_owned());
+    serde_json::json!({"root": root,
+        "kind": if name == "base" { "release" } else { "package" }, "name": name,
+        "action": action, "from": version(from), "to": version(to),
+        "by_hand": false, "count": 1})
+}
+
+/// What the running root A got since the last copy.
+fn running_got() -> Vec<serde_json::Value> {
+    vec![
+        change("A", "base", "updated", "1.2", "1.3"),
+        change("A", "firefox", "updated", "140.1", "140.2"),
+        change("A", "micro", "installed", "", "2.0"),
+        change("A", "nano", "removed", "8", ""),
+    ]
+}
+
+fn run_with(f: &Fixture, extra: &str, args: &[&str]) -> std::process::Output {
+    f.command(args)
+        .env("RECIPE_TEST_STATUS_EXTRA", extra)
+        .stdout(Stdio::piped())
+        .output()
+        .expect("cannot start recipe")
+}
+
+#[test]
+fn a_change_pauses_when_the_other_root_lacks_something_and_writes_nothing() {
+    let f = Fixture::new();
+    let behind = apart("behind", "days", serde_json::json!(running_got()));
+    let mut both = running_got();
+    both.push(change("B", "htop", "installed", "", "3.4"));
+    let both = apart("both", "before-change", serde_json::json!(both));
+    let unknown = apart("unknown", "before-change", serde_json::json!(running_got()));
+    let cases = [
+        (
+            "behind",
+            &behind,
+            vec![
+                "Root B does not have everything the running root A has.",
+                "  Not in B: release 1.3 (B has 1.2); firefox 140.2 (B has 140.1); micro 2.0; nano, removed in A",
+                "  Files changed by hand were not checked; 'sudo recab changes' looks at them.",
+                "If you change B now and start it, you will not have these there.",
+                "  Copy A to B first:   sudo recab copy",
+            ],
+            serde_json::json!("recab copy"),
+            serde_json::Value::Null,
+        ),
+        (
+            "both",
+            &both,
+            vec![
+                "Roots A and B each have changes the other lacks.",
+                "  Only in B: htop 3.4",
+                "  Bring both together: sudo recab combine",
+            ],
+            serde_json::Value::Null,
+            serde_json::json!("recab combine"),
+        ),
+        (
+            "unknown",
+            &unknown,
+            vec![
+                "Root B does not have everything the running root A has.",
+                "  No record of a copy (stand-in).",
+                "  Look first:          sudo recab changes",
+                "sudo recab copy --discard-changes",
+            ],
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
+    ];
+    for (relation, extra, lines, copy, combine) in cases {
+        for args in [["install", "demo"], ["update", "demo"], ["remove", "demo"]] {
+            let output = run_with(&f, extra, &args);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(
+                output.status.code(),
+                Some(21),
+                "{relation} {args:?}: {stderr}"
+            );
+            for line in &lines {
+                assert!(stderr.contains(line), "{args:?}: no {line:?} in:\n{stderr}");
+            }
+            let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let failure = &answer["failure"];
+            assert_eq!(failure["class"], "other_root_behind", "{answer}");
+            assert_eq!(failure["code"], 21, "{answer}");
+            let facts = &failure["other_root_behind"];
+            assert_eq!(facts["other_root"], "B");
+            assert_eq!(facts["running_root"], "A");
+            assert_eq!(facts["relation"], relation);
+            assert_eq!(facts["by_hand_checked"], false);
+            assert_eq!(facts["missing"], serde_json::json!(running_got()));
+            assert_eq!(
+                facts["only_other"].as_array().unwrap().len(),
+                usize::from(relation == "both")
+            );
+            assert_eq!(facts["copy"], copy, "{answer}");
+            assert_eq!(facts["combine"], combine, "{answer}");
+            assert_eq!(facts["go_on"], "--without-copy");
+        }
+    }
+    // A front end's own flags are not part of the line a person types.
+    let report = f.base.join("report.json").display().to_string();
+    for json_output in [
+        vec!["--json-output".to_owned(), report.clone()],
+        vec![format!("--json-output={report}")],
+    ] {
+        let mut args = vec![
+            "install",
+            "demo",
+            "--machine-events",
+            "--stop-on-stdin-close",
+        ];
+        args.extend(json_output.iter().map(String::as_str));
+        let output = run_with(&f, &behind, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(21), "{args:?}: {stderr}");
+        let failed = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .rfind(|event| event["event"] == "failed")
+            .unwrap_or_else(|| panic!("no failed event: {stderr}"));
+        assert_eq!(failed["class"], "other_root_behind", "{failed}");
+        let message = failed["message"].as_str().unwrap();
+        let go_on = message.lines().last().unwrap();
+        assert!(
+            go_on.starts_with("  Go on as it is:      sudo recipe --system install demo")
+                && go_on.ends_with("--without-copy"),
+            "{message}"
+        );
+        for gone in ["--machine-events", "--json-output", "--stop-on-stdin-close"] {
+            assert!(!go_on.contains(gone), "{message}");
+        }
+    }
+    assert!(!f.written.exists(), "the change was written");
+    assert!(
+        f.marks()
+            .iter()
+            .all(|line| line.starts_with("other-prepare ")),
+        "a write was marked: {:?}",
+        f.marks()
+    );
+    assert!(!f.other.join("usr").exists(), "the other root was written");
+}
+
+#[test]
+fn without_copy_goes_on_and_other_relations_do_not_pause() {
+    let behind = apart("behind", "days", serde_json::json!(running_got()));
+    let f = Fixture::new();
+    let output = run_with(&f, &behind, &["install", "demo", "--without-copy"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_success(&output);
+    assert!(f.written.is_file(), "{stderr}");
+    assert!(
+        stderr.contains("recipe: warning: Root B does not have everything"),
+        "{stderr}"
+    );
+
+    let other_only = serde_json::json!([change("B", "htop", "installed", "", "3.4")]);
+    for extra in [
+        apart("behind", "before-change", serde_json::json!(running_got())),
+        apart("same", "days", serde_json::json!([])),
+        apart("ahead", "days", other_only.clone()),
+        apart("unknown", "days", other_only),
+    ] {
+        let f = Fixture::new();
+        let output = run_with(&f, &extra, &["install", "demo"]);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_success(&output);
+        assert!(f.written.is_file(), "{extra}: {stderr}");
+        assert!(
+            !stderr.contains("you will not have these there"),
+            "{extra}: {stderr}"
+        );
+    }
+
+    // Software of one user has no copy to go without.
+    let cmdline = f.base.join("cmdline-plain");
+    std::fs::write(&cmdline, "console=ttyS0\n").unwrap();
+    give(&cmdline);
+    let output = f
+        .bare()
+        .args(["install", "demo", "--without-copy"])
+        .env("RECIPE_KERNEL_CMDLINE", &cmdline)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("belongs to system changes"), "{stderr}");
+}
+
+/// The full check of `recab other-prepare` can find changes the first look
+/// did not know of: then the command ends without a question.
+#[test]
+fn a_difference_found_by_other_prepare_stops_the_change_under_the_locks() {
+    let f = Fixture::new();
+    let first = apart("behind", "before-change", serde_json::json!(running_got()));
+    let mut found = running_got();
+    found.push(change("B", "htop", "installed", "", "3.4"));
+    let after = apart("both", "before-change", serde_json::json!(found));
+    let output = f
+        .command(&["install", "demo"])
+        .env("RECIPE_TEST_STATUS_EXTRA", first)
+        .env("RECIPE_TEST_STATUS_AFTER", after)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(21), "{stderr}");
+    assert!(stderr.contains("each have changes"), "{stderr}");
+    let marks = f.marks();
+    assert!(
+        marks.len() == 1 && marks[0].starts_with("other-prepare "),
+        "{marks:?}"
+    );
+    assert!(!f.other.join("usr").exists(), "the other root was written");
 }

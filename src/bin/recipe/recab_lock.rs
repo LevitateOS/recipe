@@ -217,10 +217,10 @@ fn words(out: &std::process::Output) -> String {
 
 /// Before a change of programs reads anything of the other root: `recab
 /// other-prepare` makes that root a copy of the running system when it is only
-/// behind it, and its note is shown. Called with recab's lock and the change
+/// behind it; the caller shows its note. Called with recab's lock and the change
 /// lock held. A stop is passed on to recab. After a stop or a failure Recipe
 /// writes nothing.
-pub(super) fn other_prepare() -> Result<()> {
+pub(super) fn other_prepare() -> Result<Prepared> {
     levitate_recipe::bin_support::check_stop()?;
     let child = recab()
         .args(["other-prepare", "--json"])
@@ -266,10 +266,21 @@ pub(super) fn other_prepare() -> Result<()> {
     }
     let answer: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("recab other-prepare did not print JSON")?;
-    if let Some(note) = answer["note"].as_str().filter(|note| !note.is_empty()) {
-        eprintln!("{note}");
-    }
-    Ok(())
+    Ok(Prepared {
+        copied: answer["copied"].as_bool() == Some(true),
+        note: answer["note"]
+            .as_str()
+            .filter(|note| !note.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// What `recab other-prepare` did.
+#[derive(Default)]
+pub(super) struct Prepared {
+    /// The other root is a fresh copy of the running one now.
+    pub(super) copied: bool,
+    pub(super) note: Option<String>,
 }
 
 /// The marks around this run's writes into the other root of an A/B system:
