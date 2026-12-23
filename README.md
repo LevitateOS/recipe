@@ -42,16 +42,21 @@ On an A/B system the booted root is locked and the other root is unlocked,
 mounted read-write where `recab status --json` reports `other_mount`. System
 software goes into the other root, never the booted one; Recipe does not write
 into, remount or unlock the booted root. Root's install/update/remove commands
-(and `--system`, for any user who may write the other root) do this:
+(and `--system`, for any user who may write the other root) do this. It is for
+what belongs to the whole computer, such as the firewall, printing or the desktop:
 
 ```sh
-sudo recipe --system install ripgrep   # written into the other root
+sudo recipe --system install firewall  # written into the other root
 sudo recipe --system installed         # the booted root's software, and the other root's
-sudo recipe --system state ripgrep
-sudo recab boot-other                  # start the other root at the next boot
+sudo recipe --system state firewall
+sudo recab boot-other                  # start the other root at the next boot, once
 sudo reboot
-rg --version
+sudo firewall-cmd --state
 ```
+
+An app for yourself does not take this route. `recipe install ripgrep`, without
+root, puts it into your own store (`~/.local/share/recipe`); it works at once, no
+root is changed and no restart is needed.
 
 The change is active when the other root is booted. If the other root is not
 mounted, the command says so and stops; `recab copy` recreates it. Normal package
