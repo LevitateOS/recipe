@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - The system's own tools (`recipe`, `recab`, `recab-gui`, `recagent`, `recboot`, `recmcp`, `recupdate`, `updater-gui`) update by themselves between two system releases, with a signed app update: `recipe --system updates` lists them and `--system update recab` takes one over from the root's base. A newer release takes them back. A name in the kept updates this Recipe does not know is left out, and no longer turns off the others.
