@@ -76,6 +76,10 @@ command -v flock >/dev/null 2>&1 || {
 }
 case "$1" in
 status)
+    if [ -n "$RECIPE_TEST_RECAB_EXIT" ]; then
+        echo '{"schema_version":1,"class":"stand-in","code":'"$RECIPE_TEST_RECAB_EXIT"',"message":"recab stand-in: no status"}' >&2
+        exit "$RECIPE_TEST_RECAB_EXIT"
+    fi
     printf '{"booted":"%s","other":"%s","other_mount":"%s"}\n' \
         "$RECIPE_TEST_BOOTED_NAME" "$RECIPE_TEST_OTHER_NAME" "$RECIPE_TEST_OTHER_MOUNT"
     ;;
@@ -190,6 +194,7 @@ impl Fixture {
             // runner's shell must not reach these runs.
             .env_remove("RECIPE_TEST_ABORT_AT")
             .env_remove("RECIPE_TEST_FREE_BYTES")
+            .env_remove("RECIPE_TEST_RECAB_EXIT")
             .current_dir(&self.base)
             .env("HOME", &self.base)
             .env("XDG_DATA_HOME", self.base.join("data"))
@@ -421,4 +426,132 @@ fn system_route_brackets_the_other_root_write_with_recab_marks() {
         "a change that wrote nothing still ran recab's marks:\n{}",
         f.marks().join("\n")
     );
+}
+
+/// A folder on another filesystem than `base`, to stand for the mounted other
+/// root (a precondition of the case below).
+fn elsewhere(base: &Path) -> TempDir {
+    use std::os::unix::fs::MetadataExt;
+    let here = base.metadata().unwrap().dev();
+    ["/dev/shm", "/var/tmp", "/tmp"]
+        .iter()
+        .filter(|dir| std::fs::metadata(dir).is_ok_and(|m| m.dev() != here))
+        .find_map(|dir| tempfile::tempdir_in(dir).ok())
+        .expect("precondition: /dev/shm, /var/tmp or /tmp is on another filesystem than the fixture and can be written")
+}
+
+/// `recab status` reads the boot files, which only root may (exit 13). What a
+/// report needs is readable by everyone, so an ordinary account gets the same
+/// report root gets; a change, and every other failure of recab, still fails.
+#[test]
+fn system_reports_need_no_root_when_recab_status_does() {
+    let f = Fixture::new();
+    // As on an installed system: recab's record, the booted partition on the
+    // kernel command line, and the other root mounted at run/recab/other.
+    let record = f.booted.join("var/lib/recab/installation.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, r#"{"version":1,"roots":["aaaa-01","bbbb-02"]}"#).unwrap();
+    let boot = |partition: &str| {
+        std::fs::write(
+            &f.cmdline,
+            format!("root=/dev/ram0 root=PARTUUID={partition} ro recab.immutable\n"),
+        )
+        .unwrap();
+    };
+    boot("AAAA-01");
+    let mounted = elsewhere(&f.base);
+    let point = f.booted.join("run/recab/other");
+    std::os::unix::fs::symlink(mounted.path(), &point).unwrap();
+    for (root, version) in [(f.booted.as_path(), "1.0"), (mounted.path(), "2.0")] {
+        let receipt = root.join("usr/lib/recipe/system.json");
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(
+            receipt,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": levitate_recipe::system::SCHEMA_VERSION,
+                "packages": {"demo": {"name": "demo", "version": version,
+                    "recipe": "/recipes/demo.rhai", "recipe_digest": "0",
+                    "architecture": "x86_64", "target": "", "dependencies": [], "files": []}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    give(&f.base);
+    give(mounted.path());
+    let run = |args: &[&str], exit: &str| {
+        let mut command = f.command(args);
+        command
+            .env("RECIPE_TEST_OTHER_MOUNT", &point)
+            .env("RECIPE_TEST_RECAB_EXIT", exit)
+            // Not this computer's own records of system changes.
+            .arg("--package-root")
+            .arg(f.base.join("data/recipe"))
+            .stdout(Stdio::piped());
+        command.output().expect("cannot start recipe")
+    };
+    let json = |output: &std::process::Output| -> serde_json::Value {
+        assert_success(output);
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    for args in [
+        &["installed", "--json"][..],
+        &["state", "demo", "--json"],
+        &["updates", "--json"],
+        &["release-state", "--json"],
+    ] {
+        let asked = json(&run(args, ""));
+        assert_eq!(
+            json(&run(args, "13")),
+            asked,
+            "{args:?} differs without root"
+        );
+    }
+    let report = json(&run(&["installed", "--json"], "13"));
+    assert_eq!(report["booted"]["root"], "A");
+    assert_eq!(report["booted"]["packages"][0]["version"], "1.0");
+    assert_eq!(report["other"]["root"], "B");
+    assert_eq!(report["other"]["mount"], point.to_str().unwrap());
+    assert_eq!(report["other"]["packages"][0]["version"], "2.0");
+    boot("bbbb-02");
+    let report = json(&run(&["installed", "--json"], "13"));
+    assert_eq!(report["booted"]["root"], "B");
+    assert_eq!(report["other"]["root"], "A");
+
+    let fails = |args: &[&str], exit: &str, says: &[&str]| {
+        let output = run(args, exit);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} did not fail");
+        for text in says {
+            assert!(
+                stderr.contains(text),
+                "{args:?} does not say {text:?}:\n{stderr}"
+            );
+        }
+    };
+    // Another failure of recab stays one, and a change needs recab's answer.
+    fails(
+        &["installed"],
+        "21",
+        &["recab status failed", "\"code\":21"],
+    );
+    for change in ["install", "update", "remove"] {
+        fails(
+            &[change, "demo"],
+            "13",
+            &["recab status failed", "\"code\":13"],
+        );
+    }
+    fails(&["recover"], "13", &["recab status failed", "\"code\":13"]);
+    assert!(f.marks().is_empty(), "a refused change ran recab's marks");
+    // Nothing is guessed: a partition of neither root, no record, no mount.
+    boot("cccc-03");
+    fails(&["installed"], "13", &["cannot tell which root", "sudo"]);
+    boot("aaaa-01");
+    std::fs::remove_file(&point).unwrap();
+    std::fs::create_dir(&point).unwrap();
+    fails(&["installed"], "13", &["The other root (B) is not mounted"]);
+    std::fs::remove_file(&record).unwrap();
+    fails(&["installed"], "13", &["cannot tell which root", "sudo"]);
 }

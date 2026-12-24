@@ -60,6 +60,9 @@ pub(super) struct Roots {
     pub(super) other_name: String,
     pub(super) booted: PathBuf,
     pub(super) other: PathBuf,
+    /// Recipe read them itself ([`roots_to_read`]): enough for a report,
+    /// never for a write.
+    only_reads: bool,
 }
 
 #[derive(PartialEq)]
@@ -257,7 +260,7 @@ pub(super) fn target_release(
     move || {
         let root = match &dir {
             Some(dir) => std::fs::canonicalize(dir).ok()?,
-            None => match immutable().then(roots) {
+            None => match immutable().then(roots_to_read) {
                 Some(Ok(roots)) => roots.other,
                 _ => booted_root(),
             },
@@ -293,6 +296,93 @@ fn search_folder(recipe: &Path, root: &Path) -> Option<PathBuf> {
     recipe.parent().map(Path::to_owned)
 }
 
+/// recab's exit status when it needs root (its `permission` class).
+const RECAB_NEEDS_ROOT: i32 = 13;
+
+/// `recab status` ended because only root may read what it reads.
+#[derive(Debug)]
+struct RecabNeedsRoot(String);
+
+impl std::fmt::Display for RecabNeedsRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recab status failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for RecabNeedsRoot {}
+
+/// [`roots`] for a report, which everyone may ask for: `recab status` also
+/// reads the boot files, which only root may, and Recipe needs nothing of
+/// them. When recab ends for that reason, Recipe reads the three facts where
+/// recab has them from. Every other failure of recab stays one.
+pub(super) fn roots_to_read() -> Result<Roots> {
+    match roots() {
+        Err(error) if error.is::<RecabNeedsRoot>() => {
+            let status = status_for_everyone().with_context(|| {
+                format!("{error}\nWithout root, Recipe cannot tell which root is which; run it with sudo")
+            })?;
+            Ok(Roots {
+                only_reads: true,
+                ..roots_in(&status)?
+            })
+        }
+        other => other,
+    }
+}
+
+/// `booted`, `other` and `other_mount` of `recab status --json`, from what
+/// everyone may read: recab's installation record names the partitions of
+/// root A and root B, the kernel command line the one that was booted, and
+/// the other root is mounted at `/run/recab/other`.
+fn status_for_everyone() -> Result<serde_json::Value> {
+    use std::os::unix::fs::MetadataExt;
+    let root = booted_root();
+    let file = root.join("var/lib/recab/installation.json");
+    let text =
+        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let record: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("reading {}", file.display()))?;
+    let cmdline =
+        std::env::var_os("RECIPE_KERNEL_CMDLINE").unwrap_or_else(|| "/proc/cmdline".into());
+    let cmdline = std::fs::read_to_string(cmdline).context("reading the kernel command line")?;
+    // The kernel takes the last `root=`.
+    let booted = cmdline
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("root="))
+        .next_back()
+        .and_then(|value| value.strip_prefix("PARTUUID="))
+        .context("the kernel command line names no root=PARTUUID=")?;
+    let is = |slot: usize| {
+        record["roots"][slot]
+            .as_str()
+            .is_some_and(|partition| partition.eq_ignore_ascii_case(booted))
+    };
+    let (booted, other) = match (is(0), is(1)) {
+        (true, false) => ("A", "B"),
+        (false, true) => ("B", "A"),
+        _ => anyhow::bail!(
+            "{} does not say which root has the booted partition {booted}",
+            file.display()
+        ),
+    };
+    // Mounted: another filesystem than the folder it is in, and not the
+    // booted root itself.
+    let folder = root.join("run/recab");
+    let point = folder.join("other");
+    let mounted = match std::fs::metadata(&point) {
+        Ok(at) => {
+            at.dev() != std::fs::metadata(&folder)?.dev()
+                && at.dev() != std::fs::metadata(&root)?.dev()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", point.display()));
+        }
+    };
+    Ok(serde_json::json!({"booted": booted, "other": other,
+        "other_mount": mounted.then_some(point)}))
+}
+
 /// Which root is booted and where the other one is mounted.
 pub(super) fn roots() -> Result<Roots> {
     let bin = std::env::var_os("RECIPE_RECAB_BIN").unwrap_or_else(|| "recab".into());
@@ -305,13 +395,18 @@ pub(super) fn roots() -> Result<Roots> {
                 Path::new(&bin).display()
             )
         })?;
-    anyhow::ensure!(
-        out.status.success(),
-        "recab status failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if out.status.code() == Some(RECAB_NEEDS_ROOT) {
+        return Err(anyhow::Error::new(RecabNeedsRoot(said)));
+    }
+    anyhow::ensure!(out.status.success(), "recab status failed: {said}");
     let status: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("recab status did not print JSON")?;
+    roots_in(&status)
+}
+
+/// The roots `status` (`recab status --json`) names.
+fn roots_in(status: &serde_json::Value) -> Result<Roots> {
     let name = |key: &str| {
         status[key]
             .as_str()
@@ -334,6 +429,7 @@ pub(super) fn roots() -> Result<Roots> {
         other_name,
         booted: std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from),
         other,
+        only_reads: false,
     })
 }
 
@@ -2136,7 +2232,7 @@ fn updates_command(cli: &Cli) -> Result<()> {
     let mut problems = Vec::new();
     let ab = cli.root.is_none() && immutable();
     let (root, label, receipt) = if ab {
-        let roots = roots()?;
+        let roots = roots_to_read()?;
         let mut receipt = system::read_receipt(&roots.other)?;
         with_waiting(cli, &roots, &mut receipt, &mut problems)?;
         (roots.other, Some(roots.other_name), receipt)
@@ -2541,13 +2637,17 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
         root_route(cli, &booted, "running", recipe)?;
         return Ok(true);
     }
-    let roots = roots()?;
+    let roots = if reporting {
+        roots_to_read()?
+    } else {
+        roots()?
+    };
     // Settling writes the other root and the record: only under the locks,
     // and a report skips it while recab (copy or update) or a change holds
     // one; recab's lock is tried first. A caller that may not take the change
     // lock (a person, who reads the system's records) may not write either:
     // it reports only.
-    let (_report_lock, busy, only_reads) = if reporting {
+    let (_report_lock, busy, only_reads) = if reporting && !roots.only_reads {
         if !super::recab_lock::recab_lock(false).unwrap_or(true) {
             (None, true, false)
         } else {
@@ -2561,7 +2661,7 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
             }
         }
     } else {
-        (None, false, false)
+        (None, false, roots.only_reads)
     };
     // Accounts go into this computer's settings and the other root's own
     // files; recab hears of the writes into the other root.

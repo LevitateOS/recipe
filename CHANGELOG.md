@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-24
+
+### Fixed
+
+- `put_link` over a file a package shipped works in a system recipe: the tree's target metadata now describes the new link, owned by root. Before, it still described the replaced file, and the change stopped with "target type changed without metadata update: usr/bin/ld": `dev-c`, and `dev-rust` which needs it, could not be installed. `put` over a link or a folder had the same fault. Other names of a replaced hard-linked file stay one file.
+- On an A/B system, `recipe --system installed`, `state`, `updates` and `release-state` work without root and say the same as with it. `recab status` also reads the boot files, which only root may, so they failed with "Permission denied", or left the other root out. When recab stops for that reason, a report now finds which root is booted, which is the other and where it is mounted from what everyone may read. A change still needs recab's own answer.
+
 ## [0.3.1] - 2026-12-24
 
 ### Fixed

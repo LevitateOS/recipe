@@ -185,6 +185,11 @@ restart). If the other root is not mounted, Recipe says so and stops; recab copy
 recreates it. Packages go under the other root's usr/lib/recipe/profile, recorded
 in its usr/lib/recipe/system.json.
 .PP
+installed, state and updates need no root. recab status needs it, for the boot
+files; when it stops for that reason (exit 13), these reports take which root is
+which from /var/lib/recab/installation.json and the kernel command line, and the
+other root from /run/recab/other. A change always needs recab's own answer.
+.PP
 Recipe records what it wrote in other-root.json in its package root
 (/var/lib/recipe/other-root.json for root). recab copy makes the other root a
 copy of the booted root and so wipes those changes. Before any system-scope

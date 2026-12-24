@@ -762,6 +762,29 @@ fn set_entry(root: &Path, path: &Path, change: impl FnOnce(&mut Entry)) -> Resul
     Ok(resolved)
 }
 
+/// Drop what the manifest records of a member that something new took the
+/// place of, and of everything that was below it, so the new one is recorded
+/// as it is. An entry of one of the kinds `stays` still describes it and is
+/// kept. Names recorded as hardlinks to it stay one file: [`restore_links`]
+/// chooses another first name.
+pub fn forget(root: &Path, path: &Path, stays: &[&str]) -> Result<()> {
+    let resolved = resolve_member(root, &relative(path)?)?;
+    let name = resolved
+        .strip_prefix(root)?
+        .to_str()
+        .context("non-UTF8 target path")?;
+    let below = format!("{name}/");
+    let mut manifest = load(root)?;
+    let before = manifest.entries.len();
+    manifest.entries.retain(|member, entry| {
+        !member.starts_with(&below) && (member != name || stays.contains(&entry.kind.as_str()))
+    });
+    if manifest.entries.len() != before {
+        save(root, &manifest)?;
+    }
+    Ok(())
+}
+
 /// Copy a published package/product without adopting host ownership or following
 /// directory symlinks. Metadata for replaced files is replaced too.
 pub fn merge_tree(source: &Path, destination: &Path) -> Result<()> {

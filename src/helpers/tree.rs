@@ -84,15 +84,27 @@ pub fn put(tree: &str, path: &str, content: &str, mode: i64) -> Result<(), Box<E
     parent_of(&dest)?;
     clear(&dest)?;
     super::install::write_file(text(&dest)?, content)?;
+    // A file keeps the owner its package gave it; a link or a folder that was
+    // here says nothing about the file.
+    forget(&tree, path, &["file", "hardlink"])?;
     super::target::mode(&tree, path, mode)
 }
 
-/// `put_link(tree, path, target)`: a symbolic link at `path` to `target`.
+/// The tree's target metadata without what it held of the replaced `path`
+/// ([`crate::target::forget`]).
+fn forget(tree: &str, path: &str, stays: &[&str]) -> Result<(), Box<EvalAltResult>> {
+    crate::target::forget(Path::new(tree), Path::new(path), stays)
+        .map_err(|error| format!("{error:#}").into())
+}
+
+/// `put_link(tree, path, target)`: a symbolic link at `path` to `target`,
+/// replacing a file or link that is there (a folder is refused).
 pub fn put_link(tree: &str, path: &str, target: &str) -> Result<(), Box<EvalAltResult>> {
     let tree = confine::write(tree)?;
     let dest = member(&tree, path, Access::Entry, "put_link")?;
     parent_of(&dest)?;
-    super::install::symlink_force(target, text(&dest)?)
+    super::install::symlink_force(target, text(&dest)?)?;
+    forget(&tree, path, &[])
 }
 
 /// `tree_text(tree, path)`: the text of a packaged file; fails naming it when

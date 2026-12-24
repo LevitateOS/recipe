@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 use super::cli::Cli;
 use super::system_route::{
     Records, Roots, Site, booted_root, effects, finish, history_of, immutable, load_record, mend,
-    now, pending_json, producer_args, record, recover_first, repair_modes, roots, save_record,
-    settle, store, tell, timed, with_waiting,
+    now, pending_json, producer_args, record, recover_first, repair_modes, roots, roots_to_read,
+    save_record, settle, store, tell, timed, with_waiting,
 };
 
 /// Where the root is, and what kind of root it is.
@@ -200,7 +200,7 @@ fn apps(cli: &Cli, receipt: &system::Receipt) -> serde_json::Map<String, serde_j
     let mut held = vec![receipt.clone()];
     if cli.root.is_none()
         && immutable()
-        && let Ok(roots) = roots()
+        && let Ok(roots) = roots_to_read()
         && let Ok(mut other) = system::read_receipt(&roots.other)
         && with_waiting(cli, &roots, &mut other, &mut Vec::new()).is_ok()
     {

@@ -365,3 +365,220 @@ fn build(src, out) {
     // The manifest still writes a tar.
     levitate_recipe::target::write_tar(&second, std::io::sink()).unwrap();
 }
+
+/// `put_link` and `put` over a member its package shipped as something else:
+/// the target metadata describes the new member, and the other names of a
+/// replaced file stay right. Runs on the host (the recipes start no program),
+/// so it needs no Ginux.
+#[test]
+fn cli_put_and_put_link_replace_the_metadata_of_what_was_there() {
+    use levitate_recipe::target::{Entry, Manifest, save, write_tar, write_tree};
+    use std::collections::BTreeMap;
+
+    let (dir, recipes) = create_test_env();
+    let base = dir.path();
+    let tree = base.join("tree");
+    // What a package gives a member beyond its kind: none of it is a link's.
+    let packaged = |kind: &str, mode: u32, link: Option<&str>| Entry {
+        kind: kind.into(),
+        mode,
+        uid: 74,
+        gid: 81,
+        user: None,
+        group: None,
+        xattrs: BTreeMap::from([(
+            "security.capability".into(),
+            "0100000200200000000000000000000000000000".into(),
+        )]),
+        link: link.map(str::to_owned),
+        sha256: None,
+    };
+    let mut manifest = Manifest::default();
+    fs::create_dir_all(tree.join("usr/bin")).unwrap();
+    fs::create_dir_all(tree.join("etc/folder")).unwrap();
+    std::os::unix::fs::symlink("usr/bin", tree.join("bin")).unwrap();
+    for path in ["usr/bin/ld", "usr/bin/first", "etc/folder/child"] {
+        fs::write(tree.join(path), format!("packaged {path}\n")).unwrap();
+        manifest
+            .entries
+            .insert(path.into(), packaged("file", 0o4755, None));
+    }
+    for path in ["usr/bin/second", "usr/bin/third"] {
+        fs::hard_link(tree.join("usr/bin/first"), tree.join(path)).unwrap();
+        manifest.entries.insert(
+            path.into(),
+            packaged("hardlink", 0o4755, Some("usr/bin/first")),
+        );
+    }
+    std::os::unix::fs::symlink("first", tree.join("usr/bin/link")).unwrap();
+    manifest.entries.insert(
+        "usr/bin/link".into(),
+        packaged("symlink", 0o777, Some("first")),
+    );
+    manifest
+        .entries
+        .insert("etc/folder".into(), packaged("dir", 0o750, None));
+    save(&tree, &manifest).unwrap();
+    let archive = base.join("tree.tar");
+    write_tree(&tree, File::create(&archive).unwrap(), false).unwrap();
+
+    let run = |name: &str, body: &str| {
+        write_recipe(
+            &recipes,
+            name,
+            &format!(
+                r#"
+const RECIPE_API = 1;
+const NEEDS = #{{ inputs: #{{ "archive": "file" }}, outputs: #{{ rootfs: "directory" }} }};
+fn build(src, out) {{
+{body}
+}}
+"#
+            ),
+        );
+        let json = base.join(format!("{name}.json"));
+        let out = host_command(&recipes)
+            .args(["install", name, "--no-persist-state"])
+            .arg("--recipes-path")
+            .arg(&recipes)
+            .arg("--build-dir")
+            .arg(base.join(format!("{name}-work")))
+            .arg("--input")
+            .arg(format!("archive={}", archive.display()))
+            .arg("--json-output")
+            .arg(&json)
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        let ctx: serde_json::Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
+        Ok(std::path::PathBuf::from(
+            ctx["outputs"]["rootfs"].as_str().unwrap(),
+        ))
+    };
+    let link = |to: &str| ("symlink", 0o777, 0, Some(to.to_owned()));
+    let file = |mode: u32, uid: u32| ("file", mode, uid, None);
+    let hard = |to: &str| ("hardlink", 0o4755, 74, Some(to.to_owned()));
+    // The call, and then what the metadata says: kind, mode, owner, link.
+    let cases = [
+        (
+            "over_file",
+            r#"put_link(out, "usr/bin/ld", "ld.bfd");"#,
+            vec![("usr/bin/ld", Some(link("ld.bfd")))],
+        ),
+        (
+            "over_file_through_a_linked_folder",
+            r#"put_link(out, "bin/ld", "ld.bfd");"#,
+            vec![("usr/bin/ld", Some(link("ld.bfd")))],
+        ),
+        (
+            "over_hardlink",
+            r#"put_link(out, "usr/bin/third", "ld");"#,
+            vec![
+                ("usr/bin/first", Some(file(0o4755, 74))),
+                ("usr/bin/second", Some(hard("usr/bin/first"))),
+                ("usr/bin/third", Some(link("ld"))),
+            ],
+        ),
+        (
+            "over_hardlink_target",
+            r#"put_link(out, "usr/bin/first", "ld");"#,
+            vec![
+                ("usr/bin/first", Some(link("ld"))),
+                ("usr/bin/second", Some(file(0o4755, 74))),
+                ("usr/bin/third", Some(hard("usr/bin/second"))),
+            ],
+        ),
+        (
+            "over_link",
+            r#"put_link(out, "usr/bin/link", "ld");"#,
+            vec![("usr/bin/link", Some(link("ld")))],
+        ),
+        (
+            "file_over_file",
+            r#"put(out, "usr/bin/ld", "new\n", 0o640);"#,
+            vec![("usr/bin/ld", Some(file(0o640, 74)))],
+        ),
+        (
+            "file_over_link",
+            r#"put(out, "usr/bin/link", "new\n", 0o640);"#,
+            vec![
+                ("usr/bin/link", Some(file(0o640, 0))),
+                ("usr/bin/first", Some(file(0o4755, 74))),
+            ],
+        ),
+        (
+            "file_over_hardlink_target",
+            r#"put(out, "usr/bin/first", "new\n", 0o640);"#,
+            vec![
+                ("usr/bin/first", Some(file(0o640, 74))),
+                ("usr/bin/second", Some(file(0o4755, 74))),
+                ("usr/bin/third", Some(hard("usr/bin/second"))),
+            ],
+        ),
+        (
+            "file_over_folder",
+            r#"put(out, "etc/folder", "new\n", 0o640);"#,
+            vec![
+                ("etc/folder", Some(file(0o640, 0))),
+                ("etc/folder/child", None),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, call, expected) in cases {
+        let body = format!(
+            "    target_unpack_tree(INPUTS.archive, out);\n    {call}\n    target_finalize(out);"
+        );
+        let root = match run(name, &body) {
+            Ok(root) => root,
+            Err(error) => {
+                wrong.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        let after = levitate_recipe::target::load(&root).unwrap();
+        for (path, expected) in expected {
+            let found = after
+                .entries
+                .get(path)
+                .map(|e| (e.kind.as_str(), e.mode, e.uid, e.link.clone()));
+            if found != expected {
+                wrong.push(format!("{name}: {path} is {found:?}, not {expected:?}"));
+            }
+            let entry = after.entries.get(path);
+            if entry.is_some_and(|e| (e.uid == 0) != (e.gid == 0 && e.xattrs.is_empty())) {
+                wrong.push(format!("{name}: {path} keeps metadata of what it replaced"));
+            }
+        }
+        if let Err(error) = write_tar(&root, std::io::sink()) {
+            wrong.push(format!("{name}: no image can be written: {error:#}"));
+        }
+    }
+    // A tree without target metadata gets none from a link.
+    match run(
+        "no_metadata",
+        r#"    write_file(join_path(out, "a"), "a\n");
+    put_link(out, "a", "b");"#,
+    ) {
+        Ok(root) => {
+            if fs::read_link(root.join("a")).ok() != Some("b".into())
+                || root.join(levitate_recipe::target::MANIFEST).exists()
+            {
+                wrong.push("no_metadata: not the link alone".into());
+            }
+        }
+        Err(error) => wrong.push(format!("no_metadata: {error}")),
+    }
+    // A folder is not replaced by a link.
+    match run(
+        "over_folder",
+        r#"    target_unpack_tree(INPUTS.archive, out);
+    put_link(out, "etc/folder", "b");"#,
+    ) {
+        Err(error) if error.contains("existing directory") => {}
+        other => wrong.push(format!("over_folder: {other:?}")),
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
