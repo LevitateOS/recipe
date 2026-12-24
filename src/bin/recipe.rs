@@ -17,6 +17,8 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
+#[path = "recipe/behind.rs"]
+mod behind;
 #[path = "recipe/cli.rs"]
 mod cli;
 #[path = "recipe/commands.rs"]
@@ -29,6 +31,8 @@ mod outcome;
 mod recab_lock;
 #[path = "recipe/release_route.rs"]
 mod release_route;
+#[path = "recipe/replay.rs"]
+mod replay;
 #[path = "recipe/runtime.rs"]
 mod runtime;
 #[path = "recipe/system_records.rs"]
@@ -81,8 +85,9 @@ fn main() -> std::process::ExitCode {
             let signal = levitate_recipe::bin_support::signal();
             std::process::ExitCode::from(if signal != 0 {
                 (128 + signal) as u8
-            } else if recab_lock::refused(&error) {
-                // recab's refusal by the write rule, passed through.
+            } else if recab_lock::refused(&error) || error.is::<behind::Behind>() {
+                // recab's refusal by the write rule, passed through; or the
+                // pause before a change into a root that lacks something.
                 recab_lock::REFUSED_EXIT
             } else {
                 1

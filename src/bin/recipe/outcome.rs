@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use levitate_recipe::bin_support;
 
 pub(super) struct Outcomes {
-    /// `install`, `update` or `remove`.
+    /// `install`, `update`, `remove` or `replay`.
     operation: &'static str,
     /// One recipe was asked for, so its failure is the command's.
     single: bool,
@@ -16,11 +16,12 @@ pub(super) struct Outcomes {
     stopped: bool,
 }
 
-/// `installed`, `updated`, `removed`.
+/// `installed`, `updated`, `carried over`, `removed`.
 pub(super) fn past(operation: &str) -> &'static str {
     match operation {
         "install" => "installed",
         "update" => "updated",
+        "replay" => "carried over",
         _ => "removed",
     }
 }

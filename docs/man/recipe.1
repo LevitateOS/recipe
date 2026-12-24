@@ -190,6 +190,16 @@ files; when it stops for that reason (exit 13), these reports take which root is
 which from /var/lib/recab/installation.json and the kernel command line, and the
 other root from /run/recab/other. A change always needs recab's own answer.
 .PP
+Before install, update and remove, \fBrecab other\-prepare\fR copies the running
+root over an other root that is only behind it. When nothing is copied and the
+other root lacks changes of the running one (\fBrecab status\fR: behind with
+\fBrecab copy\-when days\fR, both, or unknown with a change of the booted root),
+the command pauses: Recipe says what differs and the ways on and, on a terminal,
+asks whether to go on. Elsewhere it exits 21 (other_root_behind, under failure
+with \-\-json) and nothing is written. \fB\-\-without\-copy\fR, an option of
+install, update and remove, goes on with a warning; it does not stop the copy of
+a root that is only behind.
+.PP
 Recipe records what it wrote in other-root.json in its package root
 (/var/lib/recipe/other-root.json for root). recab copy makes the other root a
 copy of the booted root and so wipes those changes. Before any system-scope

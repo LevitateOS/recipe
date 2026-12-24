@@ -233,7 +233,7 @@ pub(crate) enum Commands {
     Diff { old: PathBuf, new: PathBuf },
     /// Do every step still missing (download, build, install) and activate the package output, if declared
     #[command(
-        after_help = "Examples:\n  recipe install ripgrep\n  recipe install ripgrep fd\n  recipe install ./hello.rhai\n  recipe install ./producer.rhai --no-activate\n  recipe install bat --approve bat=DIGEST\n\nRecipe decides what is done from its own records: downloads kept by SHA-256, a\nkept result with the current identity whose files still match, the receipt. A\nprogram installed from the same recipe file is not installed again. A directory\noutput named package is activated atomically in the selected package root's\nprofile; other outputs are published. OS builders use --no-activate. A failure\npreserves the old profile.\n\nSeveral names install each on its own: one failure neither undoes nor stops the\nothers, the plan event lists them all, each failure is a step with status failed,\nand the exit is not zero when one failed. (A --system install ends at its first\nfailure.)\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed (false\nwhen it was installed already) and version, or error (and stopped, when a stop\nkept it from being done)."
+        after_help = "Examples:\n  recipe install ripgrep\n  recipe install ripgrep fd\n  recipe install ./hello.rhai\n  recipe install ./producer.rhai --no-activate\n  recipe install bat --approve bat=DIGEST\n\nRecipe decides what is done from its own records: downloads kept by SHA-256, a\nkept result with the current identity whose files still match, the receipt. A\nprogram installed from the same recipe file is not installed again. A directory\noutput named package is activated atomically in the selected package root's\nprofile; other outputs are published. OS builders use --no-activate. A failure\npreserves the old profile.\n\nSeveral names install each on its own: one failure neither undoes nor stops the\nothers, the plan event lists them all, each failure is a step with status failed,\nand the exit is not zero when one failed. (A --system install ends at its first\nfailure.)\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed (false\nwhen it was installed already) and version, or error (and stopped, when a stop\nkept it from being done).\n\nA system change on an A/B system pauses (exit 21) when the other root lacks\nchanges of the running one and no copy is made by itself: it says what differs\nand the ways on, and asks on a terminal. --without-copy goes on."
     )]
     Install {
         /// Recipe path or recipe name. If the file is not found directly, recipe will also look in --recipes-path and try appending `.rhai`.
@@ -248,11 +248,15 @@ pub(crate) enum Commands {
 
         #[command(flatten)]
         keep: KeepFlags,
+
+        /// With a system change on an A/B system: go on although the other root lacks changes of the running one. A root that is only behind is still copied first, unless recab is set to wait some days.
+        #[arg(long)]
+        without_copy: bool,
     },
 
     /// Update installed packages to the versions pinned by their current recipes
     #[command(
-        after_help = "Examples:\n  recipe update ripgrep\n  recipe update ripgrep fd\n  sudo recipe --system update ripgrep fd\n\nUses the current catalog recipe, or the installed source path if no catalog entry\nexists. It does not edit version pins or fetch an unverified latest release.\nThe previous package remains active until the replacement is active; then it is\ndeleted. Several names update each on its own: one failure neither undoes nor\nstops the others, the plan event lists them all, each failure is a step with\nstatus failed, and the exit is not zero when one failed. A program that is not\ninstalled is a failure.\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed and\nversion, or error (and stopped, when a stop kept it from being done)."
+        after_help = "Examples:\n  recipe update ripgrep\n  recipe update ripgrep fd\n  sudo recipe --system update ripgrep fd\n\nUses the current catalog recipe, or the installed source path if no catalog entry\nexists. It does not edit version pins or fetch an unverified latest release.\nThe previous package remains active until the replacement is active; then it is\ndeleted. Several names update each on its own: one failure neither undoes nor\nstops the others, the plan event lists them all, each failure is a step with\nstatus failed, and the exit is not zero when one failed. A program that is not\ninstalled is a failure.\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed and\nversion, or error (and stopped, when a stop kept it from being done).\n\nA system change on an A/B system pauses (exit 21) when the other root lacks\nchanges of the running one and no copy is made by itself: it says what differs\nand the ways on, and asks on a terminal. --without-copy goes on."
     )]
     Update {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
@@ -267,6 +271,10 @@ pub(crate) enum Commands {
 
         #[command(flatten)]
         keep: KeepFlags,
+
+        /// With a system change on an A/B system: go on although the other root lacks changes of the running one. A root that is only behind is still copied first, unless recab is set to wait some days.
+        #[arg(long)]
+        without_copy: bool,
     },
 
     /// Download a recipe's sources and pins only (the download step)
@@ -330,7 +338,7 @@ pub(crate) enum Commands {
 
     /// Remove installed programs by their receipts, and their downloads and build material
     #[command(
-        after_help = "Examples:\n  recipe remove ripgrep\n  recipe remove ripgrep fd\n  recipe remove ripgrep --keep\n  recipe remove ./producer.rhai --no-activate\n\nThe installed files are removed by the receipt; no recipe code runs and no\nGinux is needed. Then whatever is left of the program's downloads and build\nmaterial is deleted, unless --keep. A program that is not installed loses only\nits material.\n\nSeveral names remove each on its own, as 'recipe install' installs several: one\nfailure neither undoes nor stops the others, and the exit is not zero when one\nfailed. With --json their result has \"outcomes\": one entry per program with\nrecipe, name and ok, and changed (false when it was not installed) and version,\nor error. (--system removes one program at a time.)"
+        after_help = "Examples:\n  recipe remove ripgrep\n  recipe remove ripgrep fd\n  recipe remove ripgrep --keep\n  recipe remove ./producer.rhai --no-activate\n\nThe installed files are removed by the receipt; no recipe code runs and no\nGinux is needed. Then whatever is left of the program's downloads and build\nmaterial is deleted, unless --keep. A program that is not installed loses only\nits material.\n\nSeveral names remove each on its own, as 'recipe install' installs several: one\nfailure neither undoes nor stops the others, and the exit is not zero when one\nfailed. With --json their result has \"outcomes\": one entry per program with\nrecipe, name and ok, and changed (false when it was not installed) and version,\nor error. (--system removes one program at a time.)\n\nA system change on an A/B system pauses (exit 21) when the other root lacks\nchanges of the running one and no copy is made by itself: it says what differs\nand the ways on, and asks on a terminal. --without-copy goes on."
     )]
     Remove {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
@@ -343,6 +351,10 @@ pub(crate) enum Commands {
         /// Remove only the installed program; keep its downloads and build material.
         #[arg(long)]
         keep: bool,
+
+        /// With a system change on an A/B system: go on although the other root lacks changes of the running one. A root that is only behind is still copied first, unless recab is set to wait some days.
+        #[arg(long)]
+        without_copy: bool,
     },
 
     /// Delete downloads and build material; installed programs stay
@@ -476,6 +488,21 @@ pub(crate) enum Commands {
     )]
     RepairModes,
 
+    /// Run by `recab combine`: put the other root's own system changes back after a copy
+    #[command(
+        name = "replay",
+        hide = true,
+        after_help = "Example:\n  recipe replay --receipt FILE --plan FILE --machine-events\n\nThe receipt is the other root's from before the copy. The plan is\n{\"schema_version\": 1, \"put_back\": [NAME...], \"remove\": [NAME...], \"drop\": [NAME...]}.\nEach put_back program is installed into the other root from exactly the recipe the\nreceipt names, by its digest, from the copies Recipe keeps of them; one that is no\nlonger here is a failure that names the program, never a newer version. remove\nprograms are removed, and the waiting changes of drop programs are forgotten. What\nis in the root already is left alone, so a run that was cut off is run again."
+    )]
+    Replay {
+        /// The other root's receipt from before the copy.
+        #[arg(long, value_name = "FILE")]
+        receipt: PathBuf,
+        /// What to put back, remove and forget.
+        #[arg(long, value_name = "FILE")]
+        plan: PathBuf,
+    },
+
     /// Show what a recipe declares, read without running it
     #[command(
         after_help = "Examples:\n  recipe info kitty\n  recipe info ./recipes/kitty.rhai --json\n\nReads the declarations (PACKAGE, SOURCES, FILES, PACKAGES with the pins file, ...)\nand refuses an old recipe form with the line to change. --json prints the entry\n'recipe list --json' gives for it, without its state here, and also\nthe digest --approve takes (approval) and the files it covers beside the recipe,\neach with its SHA-256 (also_reads)."
@@ -496,6 +523,23 @@ pub(crate) enum Commands {
 }
 
 impl Commands {
+    /// Whether `--without-copy` was given (install, update, remove).
+    pub(crate) fn without_copy(&self) -> bool {
+        matches!(
+            self,
+            Commands::Install {
+                without_copy: true,
+                ..
+            } | Commands::Update {
+                without_copy: true,
+                ..
+            } | Commands::Remove {
+                without_copy: true,
+                ..
+            }
+        )
+    }
+
     /// What `--approve` gave; empty for a command without it.
     pub(crate) fn approvals(&self) -> &[(String, String)] {
         match self {
