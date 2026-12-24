@@ -555,6 +555,8 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
             );
         }
     }
+    // What a killed apply left of its groups goes before the base needs room.
+    super::system_route::take_outputs(cli)?;
     step_event(cli, 1, "Checking the release's archives");
     eprintln!("Checking the release's archives...");
     timed("verify release", || {
@@ -610,6 +612,8 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     let args = producer_args(cli)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut group_batch = Vec::new();
+    // With what the earlier groups produced (`ProducedBatchItem::enter`).
+    let mut batch_held = receipt.clone();
     for name in release::groups(&receipt) {
         if seen.contains(&name) {
             continue;
@@ -628,7 +632,13 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
             not_in_release.push(name);
             continue;
         }
-        let canonical = std::fs::canonicalize(&path)?;
+        let canonical = match std::fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            Err(e) => {
+                failed.push((name, format!("{}: {e}", path.display())));
+                continue;
+            }
+        };
         // Pre-skip groups whose release recipe digest already matches the root
         // receipt so unchanged groups do not spawn a child producer process.
         if let Some(installed) = receipt.packages.get(&name)
@@ -640,9 +650,16 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
             continue;
         }
         eprintln!("Installing {name} from the release's recipes...");
-        match super::system_route::produce_for_batch(cli, &site, &receipt, &name, &canonical, &args)
-        {
+        match super::system_route::produce_for_batch(
+            cli,
+            &site,
+            &batch_held,
+            &name,
+            &canonical,
+            &args,
+        ) {
             Ok(item) => {
+                item.enter(&mut batch_held);
                 seen.insert(name);
                 seen.extend(item.present.iter().cloned());
                 seen.extend(item.payloads.iter().map(|p| p.package.name.clone()));

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
+### Fixed
+
+- A system update downloads and unpacks what several packages share once. Before, `recipe --system apply-release` fetched the shared desktop libraries again for every package that needs them and kept every copy on the disk until the end: an update of LevitateOS took over an hour, and failed with "No space left on device" on a 40 GB disk. `recipe --system update A B C` did the same when an older version of the shared package was installed.
+- An update that was cut off no longer leaves its unpacked packages on the disk while the next one starts: `apply-release` deletes them before it writes anything.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

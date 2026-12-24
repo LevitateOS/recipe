@@ -691,18 +691,7 @@ fn produce_with(
     args: &[String],
     context: &str,
 ) -> Result<serde_json::Value> {
-    let (base, state, build) = producer_dirs(cli)?;
-    levitate_recipe::fsx::shared_dir(&base)?;
-    // The producer's outputs are this process's to write and delete: a
-    // `recipe cleanup` of the producer's state leaves them meanwhile.
-    std::fs::create_dir_all(&state)?;
-    let kept = std::path::absolute(&state)?;
-    if cli.state_dir.is_none() {
-        // Only system changes publish there.
-        levitate_recipe::state::take_publications(&kept)?;
-    } else {
-        levitate_recipe::state::hold_publications(Some(&kept))?;
-    }
+    let (base, state, build) = take_outputs(cli)?;
     // A folder of this run's own: a producer whose command was killed may
     // still be ending, and never writes into another run's.
     let runs = base.join("runs");
@@ -854,6 +843,23 @@ impl std::fmt::Display for ProducerFailure {
 }
 
 impl std::error::Error for ProducerFailure {}
+
+/// [`producer_dirs`], with the producer's published outputs this process's to
+/// write and delete until it ends: a `recipe cleanup` leaves them meanwhile.
+/// The first call deletes what a change that was cut off left there.
+pub(super) fn take_outputs(cli: &Cli) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let (base, state, build) = producer_dirs(cli)?;
+    levitate_recipe::fsx::shared_dir(&base)?;
+    std::fs::create_dir_all(&state)?;
+    let kept = std::path::absolute(&state)?;
+    if cli.state_dir.is_none() {
+        // Only system changes publish there.
+        levitate_recipe::state::take_publications(&kept)?;
+    } else {
+        levitate_recipe::state::hold_publications(Some(&kept))?;
+    }
+    Ok((base, state, build))
+}
 
 /// The producer's directory, state directory and build directory.
 pub(super) fn producer_dirs(cli: &Cli) -> Result<(PathBuf, PathBuf, PathBuf)> {
@@ -1093,6 +1099,20 @@ pub(super) struct ProducedBatchItem {
     pub(super) present: Vec<String>,
 }
 
+impl ProducedBatchItem {
+    /// Enter what this recipe produced in `view`, what the root holds once the
+    /// batch is committed, in place of an older version: the batch's later
+    /// recipes then find a dependency they share present instead of producing
+    /// it again and keeping one more copy of it on disk until the commit. The
+    /// commit itself takes the root's own receipt.
+    pub(super) fn enter(&self, view: &mut Receipt) {
+        for payload in &self.payloads {
+            let package = payload.package.clone();
+            view.packages.insert(package.name.clone(), package);
+        }
+    }
+}
+
 /// Produce a single recipe's payloads without committing them yet, for batched
 /// multi-recipe installs/updates (`>= 2` recipes committed in one journalled
 /// `system::apply` transaction).
@@ -1129,10 +1149,13 @@ pub(super) fn produce_for_batch(
         .flatten()
         .filter_map(|v| v["name"].as_str().map(str::to_owned))
         .collect();
-    let payloads = if produced["system_producers"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty())
-    {
+    let payloads = (|| -> Result<Vec<system::Payload>> {
+        if produced["system_producers"]
+            .as_array()
+            .is_none_or(|a| a.is_empty())
+        {
+            return Ok(Vec::new());
+        }
         let payloads = system::payloads(&produced, site.context)?;
         for p in &payloads {
             anyhow::ensure!(
@@ -1142,10 +1165,14 @@ pub(super) fn produce_for_batch(
                 std::env::consts::ARCH
             );
         }
-        payloads
-    } else {
-        Vec::new()
-    };
+        Ok(payloads)
+    })()
+    .inspect_err(|_| {
+        // Nothing takes these outputs any more.
+        if let Err(error) = discard_outputs(cli, &produced) {
+            eprintln!("recipe: warning: {error:#}; 'recipe cleanup' deletes it");
+        }
+    })?;
     let name = produced["name"]
         .as_str()
         .or_else(|| payloads.last().map(|p| p.package.name.as_str()))
@@ -2904,10 +2931,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
             .count()
             > 1;
     let mut batch_items: Vec<ProducedBatchItem> = Vec::new();
-    // Packages an earlier recipe in this batch already produced are in this
-    // batch's final apply, so later recipes see them as held instead of
-    // rebuilding the same dependencies and keeping another copy of their
-    // outputs until the commit.
+    // With what the batch's earlier recipes produced ([`ProducedBatchItem::enter`]).
     let mut batch_held = held.clone();
     for (named, this) in prepared {
         if check_stop(cli).is_err() {
@@ -2940,22 +2964,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
                 Prepared::Run(path) => {
                     match produce_for_batch(cli, site, &batch_held, &named, &path, &args) {
                         Ok(item) => {
-                            for payload in &item.payloads {
-                                let package = &payload.package;
-                                batch_held.packages.entry(package.name.clone()).or_insert_with(|| {
-                                    system::Package {
-                                        name: package.name.clone(),
-                                        version: package.version.clone(),
-                                        recipe: package.recipe.clone(),
-                                        recipe_digest: package.recipe_digest.clone(),
-                                        architecture: package.architecture.clone(),
-                                        target: package.target.clone(),
-                                        dependencies: package.dependencies.clone(),
-                                        files: BTreeMap::new(),
-                                        accounts: Vec::new(),
-                                    }
-                                });
-                            }
+                            item.enter(&mut batch_held);
                             batch_items.push(item);
                         }
                         Err(error) => {

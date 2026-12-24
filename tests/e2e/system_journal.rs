@@ -708,3 +708,36 @@ fn journal_space_check_counts_only_copies() {
         65536
     );
 }
+
+#[test]
+fn journal_batch_produces_a_shared_dependency_once() {
+    let f = Fixture::new();
+    let version = |version: &str| {
+        for (name, deps) in [("shared", ""), ("one", "\"shared\""), ("two", "\"shared\"")] {
+            f.recipe(
+                name,
+                version,
+                &format!("    write_file(out + \"/{name}\", \"{version}\\n\");"),
+            );
+            let path = f.recipes.join(format!("{name}.rhai"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{text}let deps = [{deps}];\n")).unwrap();
+        }
+    };
+    // An older version of the dependency in the root is replaced once too.
+    for (action, at) in [("install", "1.0"), ("update", "2.0")] {
+        version(at);
+        let output = f.system(&[action, "one", "two"], &[]);
+        assert_success(&output);
+        let text = stderr(&output);
+        assert_eq!(
+            text.matches("recipe: shared: runs on the host").count(),
+            1,
+            "{text}"
+        );
+        for name in ["shared", "one", "two"] {
+            let file = f.root.join("usr/lib/recipe/profile").join(name);
+            assert_eq!(std::fs::read_to_string(file).unwrap(), format!("{at}\n"));
+        }
+    }
+}
