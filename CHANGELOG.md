@@ -11,10 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- On an A/B system `install`, `update` and `remove` run `recab other-prepare` before they read the other root, so a change goes onto a fresh copy of the running system when the other root was only behind it.
-- On an A/B system, `--system install`, `update` and `remove` pause when the other root lacks changes of the running one and no copy is made by itself (`recab copy-when days`, changes of both roots, or recab cannot tell): they say what differs and the ways on, and ask on a terminal (`Go on without the copy? [y/N]`), else exit 21 with the failure `other_root_behind` and nothing written. Before such a pause rests on a record that did not look at files changed by hand, `recab changes` looks. A change that was cut off is finished first. `--without-copy` goes on.
-- On an A/B system the recipes of system changes are kept by digest in `system-kept/`, and `recipe replay` (run by `recab combine`) installs exactly them into the other root again after a copy.
-- A system change that `recab copy --discard-changes` dropped is forgotten instead of made again.
+- On an A/B system the recipes of system changes are kept by digest in `system-kept/`, and `recipe replay` (run by `recab copy`) installs exactly them into the other root again after a copy, so the other root keeps its own programs.
+
+### Changed
+
+- On an A/B system the other root is open: `--system install`, `update` and `remove` write into it as it is, also when it lacks changes of the running root, and no longer print which software it lacks. Needs recab 0.4.0.
+
+### Removed
+
+- Recipe no longer writes a system change again that a copy took from the other root, so what `recab copy --fresh` threw away stays away. The A/B record `other-root.json` is gone, and with it `not_done` in `installed`, `state` and `apply-release` results. The receipts say what each root holds.
 
 ## [0.3.2] - 2026-12-24
 

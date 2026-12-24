@@ -1,5 +1,5 @@
 //! Versioned records: one reader for every record Recipe keeps with a schema
-//! number (the system receipt, the user store receipt, the A/B record, the
+//! number (the system receipt, the user store receipt, the
 //! apply-release record).
 //!
 //! The rules (REQUIREMENTS.md, "Record schemas"):

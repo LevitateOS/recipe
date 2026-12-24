@@ -13,10 +13,8 @@
 //! (before the first) and `recab other-written` (after the last, also when a
 //! write failed part way), so recab knows the other root changed and by whom.
 //!
-//! Before a change reads the other root's receipt, `recab other-prepare` may
-//! make that root a copy of the running one first ([`other_prepare`]), and
-//! `recab changes` reads both roots when a pause would rest on a record that
-//! did not look at files changed by hand ([`changes`]).
+//! Both only record: the other root is open. The lock is taken before a change
+//! reads anything of that root, so no `recab copy` replaces it in between.
 //!
 //! The lock file lies under the running root (`RECIPE_BOOTED_ROOT`, `/` by
 //! default; tests name another directory).
@@ -110,11 +108,10 @@ fn held() -> Option<RawFd> {
 }
 
 /// Hold recab's lock for the rest of the run: the inherited one, or the file
-/// locked here. True when held; false when another process holds it and
-/// `wait` is not given. With `wait`, prints who holds it and waits.
-pub(super) fn recab_lock(wait: bool) -> Result<bool> {
+/// locked here. While another process holds it, prints who and waits.
+pub(super) fn recab_lock() -> Result<()> {
     if held().is_some() {
-        return Ok(true);
+        return Ok(());
     }
     let path = path();
     if let Some(parent) = path.parent() {
@@ -131,9 +128,6 @@ pub(super) fn recab_lock(wait: bool) -> Result<bool> {
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        if !wait {
-            return Ok(false);
-        }
         let mut holder = String::new();
         let _ = file.read_to_string(&mut holder);
         eprintln!(
@@ -153,7 +147,7 @@ pub(super) fn recab_lock(wait: bool) -> Result<bool> {
     file.rewind()?;
     file.write_all(line.as_bytes())?;
     *OWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
-    Ok(true)
+    Ok(())
 }
 
 /// Wait for another process to give up the lock on `file`, and take it. A
@@ -172,12 +166,6 @@ pub(super) fn wait_for(file: &File) -> Result<()> {
         levitate_recipe::bin_support::check_stop()?;
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-}
-
-/// Give up the lock this process took itself (a report that found the
-/// change lock busy). An inherited lock stays: it is the parent's.
-pub(super) fn release() {
-    OWN.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 /// A `recab` command (`RECIPE_RECAB_BIN` names another program) that gets
@@ -217,100 +205,6 @@ fn words(out: &std::process::Output) -> String {
     }
 }
 
-/// Run `recab VERB --json` to its end, with the lock this process holds, in a
-/// process group of its own. A stop is passed on to it and then ends the
-/// command.
-fn run(verb: &str) -> Result<std::process::Output> {
-    levitate_recipe::bin_support::check_stop()?;
-    let child = recab()
-        .args([verb, "--json"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        // A Ctrl-C reaches it once, through this process.
-        .process_group(0)
-        .spawn()
-        .with_context(|| {
-            format!("cannot run recab {verb} before the change; nothing was changed")
-        })?;
-    let pid = child.id() as libc::pid_t;
-    let finished = std::thread::spawn(move || child.wait_with_output());
-    let mut told = false;
-    while !finished.is_finished() {
-        let signal = levitate_recipe::bin_support::signal();
-        if signal != 0 && !told {
-            told = true;
-            unsafe { libc::kill(pid, signal) };
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let out = finished
-        .join()
-        .map_err(|_| anyhow::anyhow!("lost recab {verb}"))?
-        .with_context(|| format!("waiting for recab {verb}"))?;
-    levitate_recipe::bin_support::check_stop()
-        .context("stopped before the system change; it was not begun")?;
-    Ok(out)
-}
-
-/// `recab changes`: both roots read, files changed by hand included. Returns
-/// its `status`, which is `recab status --json` after that check. Called with
-/// recab's lock held.
-pub(super) fn changes() -> Result<serde_json::Value> {
-    let out = run("changes")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "recab changes failed: {}",
-        words(&out)
-    );
-    let mut answer: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("recab changes did not print JSON")?;
-    let status = answer["status"].take();
-    anyhow::ensure!(status.is_object(), "recab changes gave no status");
-    Ok(status)
-}
-
-/// Before a change of programs reads anything of the other root: `recab
-/// other-prepare` makes that root a copy of the running system when it is only
-/// behind it; the caller shows its note. Called with recab's lock and the change
-/// lock held. After a stop or a failure the change is not begun.
-pub(super) fn other_prepare() -> Result<Prepared> {
-    let out = run("other-prepare")?;
-    if !out.status.success() {
-        // With --json recab ends a failure with one JSON line.
-        let said = words(&out);
-        let message = said
-            .lines()
-            .last()
-            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .and_then(|error| error["message"].as_str().map(str::to_owned))
-            .unwrap_or(said);
-        if out.status.code() == Some(i32::from(REFUSED_EXIT)) {
-            return Err(anyhow::Error::new(Refused(message)));
-        }
-        anyhow::bail!(
-            "recab could not prepare the other root, so the system change was not begun: {message}"
-        );
-    }
-    let answer: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("recab other-prepare did not print JSON")?;
-    Ok(Prepared {
-        copied: answer["copied"].as_bool() == Some(true),
-        note: answer["note"]
-            .as_str()
-            .filter(|note| !note.is_empty())
-            .map(str::to_owned),
-    })
-}
-
-/// What `recab other-prepare` did.
-#[derive(Default)]
-pub(super) struct Prepared {
-    /// The other root is a fresh copy of the running one now.
-    pub(super) copied: bool,
-    pub(super) note: Option<String>,
-}
-
 /// The marks around this run's writes into the other root of an A/B system:
 /// `recab other-check` runs at the first write ([`before_write`]), `recab
 /// other-written` when this guard ends (or at [`WriteMarks::end`]). A run
@@ -346,13 +240,12 @@ impl Drop for WriteMarks {
     }
 }
 
-/// The exit status of recab's refusal by the write rule (design 14, section
-/// 2): the booted root is not the boot default yet, so the other root is the
-/// one that starts if it fails. Recipe exits with it too.
+/// The exit status of recab's refusals (`state_or_detection`: it cannot tell
+/// which root is which, or will not have the write). Recipe exits with it too.
+/// A lock another program holds is no refusal: both wait for it.
 pub(crate) const REFUSED_EXIT: u8 = 21;
 
-/// recab refused the write into the other root by the write rule; the text
-/// is recab's own (the facts and `recab keep`).
+/// recab refused the write into the other root; the text is recab's own.
 #[derive(Debug)]
 pub(crate) struct Refused(String);
 
@@ -373,15 +266,15 @@ pub(super) fn refusal_of(error: &anyhow::Error) -> Option<anyhow::Error> {
         .map(|refused| anyhow::Error::new(Refused(refused.0.clone())))
 }
 
-/// Whether `error` is (or wraps) recab's refusal by the write rule.
+/// Whether `error` is (or wraps) recab's refusal.
 pub(crate) fn refused(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<Refused>())
 }
 
 /// Call before writing into the other root. The first call of a run with
 /// [`WriteMarks`] runs `recab other-check`: a line it prints is shown, and
-/// its refusal stops the run with recab's message (exit 21 by the write
-/// rule is kept as [`Refused`], so Recipe exits 21 too). Without marks (one
+/// its refusal stops the run with recab's message (exit 21 is kept as
+/// [`Refused`], so Recipe exits 21 too). Without marks (one
 /// root, `--root DIR`) it does nothing.
 pub(super) fn before_write() -> Result<()> {
     let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());

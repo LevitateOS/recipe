@@ -102,70 +102,27 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   the unlocked other root, at the `other_mount` that `recab status --json`
   reports, and are active when that root is booted. If the other root is not
   mounted, Recipe stops and says so.
-- Recipe keeps `other-root.json` in its package root (`/var/lib/recipe`) to know
-  what it wrote there. `recab copy` overwrites the other root; before any
-  system-scope command Recipe finds the changes neither root holds and writes
-  exactly that system part again, never the whole install and never "for me"
-  software. Until it has, that part is reported as not done. `updates` and
-  `history` never write: they take a waiting part as there. A wiped change
-  whose `written_at` is not later than `discarded_before` in recab's
-  `/var/lib/recab/base.json` was dropped on purpose: it is forgotten, with one
-  line. Without that file or field every wiped change is written again.
-- Before `install`, `update` or `remove` reads the other root, Recipe runs `recab
-  other-prepare --json`, which makes that root a copy of the running system when
-  it is only behind it, and shows its note. Everything is read after it. A stop is
-  passed on to recab; after a stop or a failure there the change is not begun.
-  Reports never run it, nor does a change whose every name the running system
-  cannot resolve. `apply-release` does not: `recab update`, which runs it, has made
-  the copy, and an interrupted release is finished in the root as it is.
+- The other root is open: a change goes into it as it is, also when it lacks
+  changes of the running root. Recipe does not ask, pause, warn or copy first.
+- Everything a change reads of the other root is read after it holds recab's
+  lock, so no `recab copy` replaces that root between the reading and the write.
+- What a root holds is what its receipt says. Recipe never writes a change into
+  it again that it has lost, so nothing `recab copy --fresh` threw away comes
+  back.
 - When `unfinished` in `recab status --json` is `recipe`, a change first
   finishes or undoes the cut-off one, between `recab other-check` and `recab
-  other-written` (also when no journal is left), and only then comes to
-  `recab other-prepare` and the pause. The root's effects that this owes stay
-  marked in that root also when the command ends at the pause.
-- When nothing was copied and the other root lacks changes of the running one,
-  `--system install`, `update` and `remove` (also the implicit system route)
-  pause: `relation` in `recab status --json` is `behind` with `copy_when.mode`
-  `days`, or `both`, or `unknown` with an entry of the booted root in `changes`.
-  There is no pause when `recab other-prepare` copied, while the booted root is
-  not the boot default, or while `unfinished` is set (recab's own rules answer).
-  Recipe looks before it takes any lock, and again under the locks right after
-  `recab other-prepare`, before anything is settled or written for this change.
-  A pause that `recab status` would call for with `by_hand_checked` not true is
-  decided by the `status` of `recab changes --json` instead: at the first look
-  under recab's lock, held for that check only, and under the locks before
-  `recab other-prepare` when nothing was consented to. One line on stderr says
-  so. When the check fails, the status read before decides; a stop ends the
-  command. `--without-copy` runs no check. It
-  says what differs (from recab's `changes`; at most ten entries a list) and the
-  ways on: `recab copy` (behind), `recab combine` (both), `recab changes` and
-  `recab copy --discard-changes` (unknown), or `--without-copy`. At the first
-  look on a terminal (no `--json`, `--machine-events`, `--json-output` or
-  `--stop-on-stdin-close`) it asks `Go on without the copy? [y/N]`; else, on any
-  other answer, and at the second look without consent, nothing changes and the
-  exit is 21. recab's note is not shown beside the pause. The failure, with
-  `--json` in the answer's `failure` and with `--machine-events` in the last
-  `failed` event, has `kind` and `class` `other_root_behind`, `code` 21,
-  `message` and `other_root_behind`: `other_root`, `running_root`, `relation`,
-  `by_hand_checked`, `missing` and `only_other` (recab's change entries of the
-  running and the other root), `copy` (`recab copy` or null), `combine`
-  (`recab combine` or null), `go_on`. `--without-copy` goes on, with what
-  differs as a warning; it never stops the copy of a root that is only behind in
-  mode `before-change`; with one root or `--root` it does nothing; for software
-  of one user it is an error. `apply-release`, `replay`, `recover`,
-  `repair-modes`, `record-base` and every report are exempt.
+  other-written` (also when no journal is left).
 - Before a change is written into the other root, the recipes it was made from
   are kept by digest in `system-kept/` in the package root, each with every file it
   and what it needs are compiled from, and the options it ran with. A kept recipe
-  stays while the receipt of either root or a waiting change names its digest, and
-  all stay while recab has a plan in `/var/lib/recab/combine`.
-- `recipe replay --receipt FILE --plan FILE` (run by `recab combine`, not in the
+  stays while the receipt of either root names its digest, and all stay while recab
+  has a plan in `/var/lib/recab/combine`.
+- `recipe replay --receipt FILE --plan FILE` (run by `recab copy`, not in the
   help) puts the other root's own changes back after a copy: it installs exactly
-  the recipe digests the receipt records, removes, forgets what waits for the
-  dropped names, and brings `other-root.json` up to date. A recorded recipe that is no
-  longer here is a failure that names the program; no other version takes its
-  place. It exits 0 only when all is in, and running it again after a cut-off
-  finishes it.
+  the recipe digests the receipt records and removes what the plan names. A
+  recorded recipe that is no longer here is a failure that names the program; no
+  other version takes its place. It exits 0 only when all is in, and running it
+  again after a cut-off finishes it.
 - The receipt is true on every road out of a change, failed or stopped; every
   system change a root holds is in the history (`system-history.jsonl`), once,
   and its effects, where it has any, ran or are owed
@@ -190,15 +147,11 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   `passwd` that read it just before Recipe's rename writes back its copy
   without Recipe's new line; the next system change adds the account again.
 - Lock order on that route: `/run/lock/recab.lock` (inherited through
-  `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock,
-  then `recab changes` when a check is due and `recab other-prepare`, which both
-  get recab's lock.
-  Reports take neither by waiting and skip settling when one is busy. Writes
-  into the other root are bracketed by `recab other-check` and `recab
-  other-written` (also after a failed write), both given the lock. recab's
-  refusal by the write rule (exit 21, the running root is not the boot default
-  yet) stops a change with recab's text and exit 21; a report skips settling,
-  prints that the running root is not the boot default yet, and still reports.
+  `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock.
+  Reports only read and take neither. Writes into the other root are bracketed
+  by `recab other-check` and `recab other-written` (also after a failed write),
+  both given the lock; both only record. recab's refusal (exit 21) stops a
+  change with recab's text and exit 21.
 - Without `recab.immutable` the system has one root and no recab: `--system`
   means root's own package root and Recipe does not look for an other root.
 - `recipe --system check-libraries [--json]` reads, for every installed package
@@ -257,7 +210,7 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
 - Every record Recipe keeps with a schema number is read through
   `src/schema.rs`: the system receipt (`usr/lib/recipe/system.json`, schema 2
   since 1.0), the user store receipt (schema 1; this release also reads 2),
-  the A/B record (`other-root.json`, schema 1), the apply-release record
+  the apply-release record
   (`apply-release.json`, schema 1) and the change journal
   (`usr/lib/recipe/change.json`, schema 1; readable by everyone, so it holds
   no account file's text).

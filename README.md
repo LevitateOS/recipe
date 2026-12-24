@@ -69,16 +69,13 @@ refuse conflicting ownership and administrator edits.
 `recipe installed` and `state` say which software is in the running (booted)
 root and which is in the other root and becomes active when that root is booted.
 `update` resolves the current catalog first, then falls back to the recipe the
-package was installed from. When the running root has software the other root's
-receipt lacks, a change prints one line naming it; `recab copy` makes the other
-root a copy of the running system. It is information only.
+package was installed from.
 
 `recipe --system updates` says what `recipe --system update` would change in the
 other root, and `recipe --system history` lists the system changes that are in a
 root, newest first, each with the root it went into. Both only read: they fetch
 and write nothing and wait for no lock (`updates` asks `recab status` where the
-other root is), and what a `recab copy` wiped and waits to be written again
-counts as there. Whoever asks, `installed`, `state`, `updates` and `history`
+other root is). Whoever asks, `installed`, `state`, `updates` and `history`
 read the system's own records and sources, under `/var/lib/recipe` (the `/var`
 both roots share) or the `--package-root` given, never a person's store: a bare
 name is looked for in `recipes` there (or `--recipes-path`), then in the system's
@@ -89,48 +86,31 @@ what each installed recipe asked for, by recipe digest. The receipt cannot hold
 the latter, because an older Recipe refuses a receipt field it does not know;
 software installed before Recipe kept it reports that what a newer recipe asks
 for is not known, which is not the same as nothing. Digests no root's receipt
-and no waiting change names any more are dropped. These files, the receipt and
+names any more are dropped. These files, the receipt and
 the lists of the system's sources (`/var/lib/recipe/indexes`) are readable by
 everyone, whatever the umask. A record that cannot be written is a warning and
 never fails or undoes the change; a `system-recipes.json` that cannot be
 understood is kept as `system-recipes.json.damaged-TIME` and a new one begins.
 
-`recab copy` overwrites the other root, and with it the system changes Recipe
-wrote there. Recipe keeps a record of those changes in `other-root.json` in its
-package root (on the shared `/var`: `/var/lib/recipe`). Before any system-scope
-command but `updates` and `history`, run by someone who may write it, it
-compares the record with both roots' receipts. A change that the booted root now
-holds was booted into and is forgotten; a change neither root holds was wiped,
-and Recipe writes exactly that system part into the other root again (not the
-whole install, and never the "for me" software in a user's own store), then ends
-as every system change does: the root's effects and library cache, once, after
-all such parts (a failure is a warning; the parts stay written). Until that has
-succeeded, the part is reported as not done. A change that was dropped on purpose
-(`recab copy --discard-changes`, which notes when in `/var/lib/recab/base.json`)
-is not made again: Recipe says so once and forgets it.
+**The other root is open.** A change goes into it as it is, also when it lacks
+changes of the running root: Recipe neither asks nor copies anything first.
+Bringing the two together is `recab copy`, at any time. What a root holds is what
+its receipt says, and Recipe never writes a change into it again that it has lost.
 
-**A change starts from the running system.** Before `install`, `update` or `remove`
-reads the other root, Recipe runs `recab other-prepare`. When the other root has
-nothing of its own and only lacks what the running one has, recab first makes it
-a copy of the running system (this takes a while, and ends the way back to the
-older system) and says so. In every other case it copies nothing, and the change
-goes on. If that step fails or is stopped, the change is not begun. A change that
-was cut off is finished or undone before that step. Reports never
-cause a copy, nor does a name nobody knows. `apply-release` does not ask for one:
-`recab update` has made its own.
-
-**Combining both roots.** Recipe keeps the recipes of the changes in the other
-root in `/var/lib/recipe/system-kept`, a folder for each by recipe digest, with all
-the files the recipe needs. One goes when neither root's receipt nor a waiting
-change names it, and none while a `recab combine` is unfinished. `recab combine`
-copies the running system over the other root and then runs `recipe replay
---receipt FILE --plan FILE --machine-events`. The plan is
-`{"schema_version": 1, "put_back": [NAME...], "remove": [NAME...], "drop": [NAME...]}`.
+**A copy keeps the changes.** Recipe keeps the recipes of the changes in the
+other root in `/var/lib/recipe/system-kept`, a folder for each by recipe digest,
+with all the files the recipe needs. One goes when neither root's receipt names
+it, and none while a `recab copy` is unfinished. When the other root has changes
+of its own, `recab copy` copies the running system over it and then runs
+`recipe replay --receipt FILE --plan FILE --machine-events`. The plan is
+`{"schema_version": 1, "put_back": [NAME...], "remove": [NAME...]}` (recab may
+also name the programs it gave up, under `drop`; Recipe does nothing about them).
 Recipe installs the `put_back` programs from exactly the recipes that receipt (the
-other root's from before the copy) names, removes the `remove` ones and forgets
-what waited for the `drop` ones. A configuration file that is there already is kept
-as the person changed it. A program whose recorded recipe is no longer here fails
-by name, and no newer version takes its place. A run that was cut off is run again.
+other root's from before the copy) names and removes the `remove` ones. A
+configuration file that is there already is kept as the person changed it. A
+program whose recorded recipe is no longer here fails by name, and no newer
+version takes its place. A run that was cut off is run again. `recab copy --fresh`
+keeps nothing of the other root and runs none of this.
 
 **Accounts.** On A/B, `/etc` is this computer's settings, shared by both roots
 (an overlay over the booted root). When `/run/recab/settings` says `shared`,
@@ -156,22 +136,19 @@ A change into the other root (`install`, `update`, `remove`, `apply-release`)
 takes it first, then Recipe's change lock, and waits for a `recab copy` or
 `update` that holds it (it prints that command's line). `recab update` passes
 its lock to the Recipe it runs (`RECAB_LOCK_FD`), and Recipe passes it to the
-`recab` commands it runs. `installed` and `state` never wait: while either lock
-is busy they report without writing again what a copy wiped. Before the first
-write into the other root Recipe runs `recab other-check` (its line is shown;
-its refusal stops the change), and after the last, also after a failed write,
-`recab other-written`, so recab knows the root changed. While the running root
-is not the boot default yet (it is still starting, or it was held back), recab
-refuses with exit 21 and its own text (the facts and `recab keep`): a change
-then stops with recab's text and exits 21 too (of several names, when every
-failure is that refusal; the names after the first refused one are not produced
-for nothing), and `installed` and `state`
-skip writing again what a copy wiped and say so ("The running root is not the
-boot default yet, ...") but still report.
+`recab` commands it runs. `installed` and `state` only read and take neither
+lock. Before the first write into the other root Recipe runs `recab other-check`
+(what it prints is shown), and after the last, also after a failed write,
+`recab other-written`, so recab knows the root changed. Both only record. When
+recab refuses (exit 21: it cannot tell which root is which, or will not have the
+write), a change stops with recab's text and exits 21 too (of several names, when
+every failure is that refusal; the names after the first refused one are not
+produced for nothing). A lock another program holds is not a refusal: Recipe
+waits for it.
 
 A system without `recab.immutable` on its kernel command line has one root, the
 running one, and no recab. `--system` there writes the change into that root with
-its receipt (`/usr/lib/recipe/system.json`), with no A/B record and no call to
+its receipt (`/usr/lib/recipe/system.json`), with no call to
 recab; `system` outputs (a desktop, say) install there like anywhere else. Without
 `--system`, root's install there still uses its own package root, `/var/lib/recipe`.
 
@@ -180,7 +157,7 @@ recab; `system` outputs (a desktop, say) install there like anywhere else. Witho
 `--system --root DIR` writes a system change into DIR and reads `installed`,
 `state`, `updates` and `history` from it: an installer's target before the first
 boot, or an image tree. It does what a change to the other root does, without
-recab and without the `other-root.json` record; `--root` given the booted root of
+recab; `--root` given the booted root of
 an A/B system is refused. Its own records (`system-recipes.json`,
 `system-history.jsonl`) go into DIR/var/lib/recipe.
 
@@ -317,7 +294,7 @@ changed yet. Then the journal says `committing` and the staged files are renamed
 place (a folder that becomes a file is moved aside as `.recipe-old-NAME` first);
 only then are the old files, the old folders and the empty folders removed, the
 receipt renamed. The journal carries what the command records of the change (the
-A/B record with the command's options, the history, what the recipes asked for) and
+history, what the recipes asked for) and
 is deleted once that is recorded, so a change that was cut off is recorded as any
 other, and once. Everyone may read it; of account files it holds digests only. A
 power cut or crash leaves the journal:
@@ -439,8 +416,7 @@ write `base` as the last step: `recipe --system --root TREE record-base --releas
 release.json`. Without A/B the step in progress is recorded in
 `/var/lib/recipe/apply-release.json`, and running the same command again finishes an
 interrupted apply; a step cut off inside its writes is first undone or finished at
-file level by the journal (see "Interrupted changes"). On A/B, waiting changes are written again first, and record
-entries the release replaced are dropped. With `--json`, step lines
+file level by the journal (see "Interrupted changes"). With `--json`, step lines
 (`{"event":"step","n":2,"of":4,"text":...}`) and `{"event":"failed","error":...}`
 precede the result object.
 

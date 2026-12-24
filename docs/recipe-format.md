@@ -1182,7 +1182,7 @@ Gone: `hooks`.
 
 What is installed for this user. `recipe --system installed --json` answers for
 the roots instead: `schema_version` (1) and, on an A/B system, `booted` and
-`other` (each with `root` and `packages`) and `not_done`; on one root, or with
+`other` (each with `root` and `packages`); on one root, or with
 `--root DIR`, `root` and `packages`. A system package has `name`, `version`,
 `recipe`, `recipe_digest`, `dependencies`, `sessions`, `from_release` and
 `not_in_release`.
@@ -1295,9 +1295,7 @@ that of the source it was installed from while that is there (and no other's, al
 when its list is not on this computer: then the package is in `problems`), else that
 of the system's recipe folder (`/var/lib/recipe/recipes`), else that of the only
 source that has the name unless its version is older (a problem too), else the recipe
-file it was installed from. On an
-A/B system what a `recab copy` wiped from the other root counts as still there:
-the next system change writes it again before anything else.
+file it was installed from.
 
 ```json
 {"schema_version": 1, "root": "/run/recab/other", "root_name": "B", "upstream_checked": false,
@@ -1535,8 +1533,7 @@ a change wrote or removed, written as soon as the root holds it, so also when a
 later step of the same command failed: `install`, `update` and `remove`, the base
 and each group of a release (`apply-release`, the base as `base`), an image
 tree's base (`record-base`), and a change that was interrupted and then finished.
-A change that wrote nothing writes nothing; a change a
-`recab copy` wiped and Recipe wrote again is recorded again. `source` is the
+A change that wrote nothing writes nothing. `source` is the
 source the recipe came from, as `updates` names it: a remote or folder source,
 `system` for the release, `local` for the system's recipe folder, null for a recipe file
 that lies in none. The file is

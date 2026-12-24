@@ -46,9 +46,8 @@ use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
 use super::system_route::{
-    Records, Roots, Site, booted_root, effects, finish, history_of, immutable, load_record, mend,
-    now, pending_json, producer_args, record, recover_first, repair_modes, roots, roots_to_read,
-    save_record, settle, store, tell, timed, with_waiting,
+    Records, Roots, Site, booted_root, effects, finish, history_of, immutable, mend, now,
+    producer_args, record, recover_first, repair_modes, roots, roots_to_read, store, tell, timed,
 };
 
 /// Where the root is, and what kind of root it is.
@@ -201,8 +200,7 @@ fn apps(cli: &Cli, receipt: &system::Receipt) -> serde_json::Map<String, serde_j
     if cli.root.is_none()
         && immutable()
         && let Ok(roots) = roots_to_read()
-        && let Ok(mut other) = system::read_receipt(&roots.other)
-        && with_waiting(cli, &roots, &mut other, &mut Vec::new()).is_ok()
+        && let Ok(other) = system::read_receipt(&roots.other)
     {
         held.push(other);
     }
@@ -391,7 +389,7 @@ fn apply_base(
             )
         })?;
         // It is in the root: recorded before anything that can fail.
-        record(cli, &site, records, None, &based.plan.receipt)?;
+        record(cli, &site, records, None, &based.plan.receipt);
         system::written(&target.root, true, true)?;
         let created: Vec<(String, system::Account)> = payload
             .package
@@ -448,28 +446,6 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     // is undone or finished at file level before anything else, and before
     // the step record is looked at.
     recover_first(cli, &target.site())?;
-    // Changes waiting for the other root that a copy wiped are written
-    // first, so the release lands on top of them. Where Recipe 1.0 wrote the
-    // base they come last: until this apply ends, what it still has to update
-    // takes no other change.
-    let wiped_last = !unfinished_by_1_0(&root, &system::read_receipt(&root)?).is_empty();
-    let settle_wiped = |cli: &Cli| -> Result<Vec<(String, String)>> {
-        let not_done = match &target.ab {
-            Some(roots) => settle(cli, roots, None)?.failed,
-            None => Vec::new(),
-        };
-        for (package, why) in &not_done {
-            eprintln!(
-                "{package} was waiting to be written into the other root and writing it again failed: {why}"
-            );
-        }
-        Ok(not_done)
-    };
-    let mut not_done = if wiped_last {
-        Vec::new()
-    } else {
-        settle_wiped(cli)?
-    };
     let host = levitate_recipe::clibrary::detect_root(&root);
     anyhow::ensure!(
         host.os_id.as_deref() == Some(m.os.as_str()),
@@ -672,14 +648,7 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     }
     if !group_batch.is_empty() {
         let names_in_batch: Vec<String> = group_batch.iter().map(|i| i.named.clone()).collect();
-        match super::system_route::write_produced_batch(
-            cli,
-            &site,
-            &receipt,
-            group_batch,
-            &args,
-            None,
-        ) {
+        match super::system_route::write_produced_batch(cli, &site, &receipt, group_batch) {
             Ok((w, wrote)) => {
                 receipt = wrote;
                 written.extend(w);
@@ -706,43 +675,6 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     }
     for name in &not_in_release {
         eprintln!("{name} is not in the release's recipes; it stays as it is.");
-    }
-    // A change waiting in Recipe's A/B record for a package the release has
-    // just replaced is done with: written again after a copy, it would bring
-    // back the older recipe. One the release left alone waits on, with the
-    // dependencies it shares with the release as they are now. A tool's update
-    // for another release goes: this release's base has its own.
-    if target.ab.is_some() {
-        let mut record = load_record(cli)?;
-        record.changes.retain(|c| {
-            let stale = sources::tool_programs(&c.package).is_some()
-                && c.recipe
-                    .as_deref()
-                    .and_then(sources::app_update_serial)
-                    .is_some_and(|serial| serial != m.serial);
-            if stale {
-                return false;
-            }
-            c.action == "remove"
-                || c.expects.get(&c.package).is_none_or(|digest| {
-                    receipt
-                        .packages
-                        .get(&c.package)
-                        .is_none_or(|p| &p.recipe_digest == digest)
-                })
-        });
-        for change in &mut record.changes {
-            for (name, digest) in &mut change.expects {
-                if let Some(held) = receipt.packages.get(name) {
-                    digest.clone_from(&held.recipe_digest);
-                }
-            }
-        }
-        save_record(cli, &record)?;
-    }
-    if wiped_last {
-        not_done = settle_wiped(cli)?;
-        receipt = system::read_receipt(&root)?;
     }
     // 3. The effects, once.
     step(&mut record, "effects")?;
@@ -787,7 +719,6 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         value["other_root"] = roots.other_name.clone().into();
         value["other_mount"] = serde_json::json!(roots.other);
         value["running_root"] = roots.booted_name.clone().into();
-        value["not_done"] = pending_json(&not_done).into();
     }
     if running {
         value["progress_record"] = serde_json::json!(progress);
@@ -879,7 +810,7 @@ pub(crate) fn record_base(cli: &Cli, manifest: &Path) -> Result<()> {
             history: history_of(cli, &[change]),
             ..Records::default()
         };
-        record(cli, &site, records, None, &after)?;
+        record(cli, &site, records, None, &after);
     }
     finish(
         cli,

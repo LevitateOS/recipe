@@ -268,7 +268,7 @@ fn drop_kept(cli: &Cli, live: &BTreeSet<String>) -> Result<()> {
 
 /// Record a system change that is in `root` (its slot's name, or its path):
 /// the packages it wrote or removed, and what their recipes asked for. `live`
-/// is every recipe digest a root's receipt or a waiting change still names;
+/// is every recipe digest a root's receipt still names;
 /// what is kept of any other recipe goes. What the log has of `changes` from
 /// `since` on is not written twice. A record that cannot be written
 /// never undoes or fails the change; it is reported on the diagnostic stream.

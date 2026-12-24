@@ -3,16 +3,15 @@
 //! On an A/B system the booted root is locked and the other root is unlocked,
 //! mounted read-write where `recab status --json` says (`other_mount`). A system
 //! change is written there and nowhere else; it becomes active when that root
-//! is booted. Recipe keeps a record of what it wrote (`other-root.json` in the
-//! package root, on the shared `/var`) so that, when `recab copy` overwrites the
-//! other root, only that system part is applied again. A change dropped on
-//! purpose (`recab copy --discard-changes`) is forgotten instead.
+//! is booted. What is in it is what its receipt says: Recipe never writes a
+//! change into it again that it has lost, so what `recab copy --fresh` threw
+//! away stays away.
 //!
 //! A system without `recab.immutable` on its kernel command line has one root,
 //! the running one, and no recab: a system change is written into it with its
 //! receipt (`usr/lib/recipe/system.json`), as into any root. `--root DIR` writes
 //! into a root that is not running (an installer's target, an image tree) the
-//! same way. Neither calls recab or keeps the A/B record.
+//! same way. Neither calls recab.
 use anyhow::{Context, Result};
 use levitate_recipe::bin_support;
 use levitate_recipe::needs::Needs;
@@ -26,60 +25,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::behind::{self, Behind};
 use super::cli::{Cli, Commands};
 use super::commands::{Lookup, history_line, resolve_recipe_path};
 use super::outcome::{Outcomes, failed_step, past, recipe_ended};
 use super::system_records::{self, Change as Recorded};
 use levitate_recipe::sources::{self, Sources};
 
-/// What Recipe wrote into the other root, so it can write it again if a copy
-/// of the running system wipes it.
-#[derive(Default, Serialize, Deserialize)]
-pub(super) struct Record {
-    pub(super) schema_version: u32,
-    pub(super) changes: Vec<Change>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Change {
-    /// The package the change is about.
-    pub(super) package: String,
-    /// `install`, `update` or `remove`.
-    pub(super) action: String,
-    /// The recipe that produced it (install and update).
-    pub(super) recipe: Option<PathBuf>,
-    /// The options the producer ran with, to run it the same way again.
-    pub(super) producer_args: Vec<String>,
-    /// Package name -> recipe digest that the other root's receipt holds once
-    /// the change is in it (install and update; empty for remove).
-    pub(super) expects: BTreeMap<String, String>,
-    pub(super) written_at: u64,
-}
-
 pub(super) struct Roots {
     pub(super) booted_name: String,
     pub(super) other_name: String,
     pub(super) booted: PathBuf,
     pub(super) other: PathBuf,
-    /// What `recab status --json` said.
-    status: serde_json::Value,
-    /// The person consented to a change although the other root lacks
-    /// something ([`behind`]), so nothing more is said about that.
-    spoken: bool,
-    /// Recipe read them itself ([`roots_to_read`]): enough for a report,
-    /// never for a write.
-    only_reads: bool,
-}
-
-#[derive(PartialEq)]
-pub(super) enum State {
-    /// The booted root holds it: that root was booted into. Nothing to do.
-    Booted,
-    /// The other root holds it.
-    InOther,
-    /// Neither root holds it: it was in the other root and a copy wiped it.
-    Wiped,
 }
 
 pub(super) fn immutable() -> bool {
@@ -116,10 +72,6 @@ pub(super) fn store(cli: &Cli) -> Result<PathBuf> {
         return Ok(SYSTEM_STORE.into());
     }
     super::metadata::default_package_root()
-}
-
-fn record_path(cli: &Cli) -> Result<PathBuf> {
-    Ok(store(cli)?.join("other-root.json"))
 }
 
 /// The root a system change goes into, and how it is named.
@@ -214,47 +166,6 @@ impl Drop for Unstoppable<'_> {
     }
 }
 
-/// The A/B record's schema. It lives under the shared `/var`, so both roots'
-/// Recipes read and write it (the two-release rule, REQUIREMENTS.md).
-const RECORD_SCHEMA: u32 = 1;
-const RECORD_KIND: levitate_recipe::schema::Kind<'static> = levitate_recipe::schema::Kind {
-    what: "record of system changes in the other root",
-    field: "schema_version",
-    current: RECORD_SCHEMA,
-    newest: RECORD_SCHEMA,
-    oldest: RECORD_SCHEMA,
-    migrations: &[],
-    newer: "Boot the root whose Recipe wrote it, or run 'recab copy' to make the other root a copy of this one.",
-    older: "Run 'recab copy' to make the other root a copy of this one, then make the system changes again.",
-};
-
-pub(super) fn load_record(cli: &Cli) -> Result<Record> {
-    let path = record_path(cli)?;
-    match std::fs::read_to_string(&path) {
-        Ok(text) => levitate_recipe::schema::read::<Record>(&text, &RECORD_KIND)
-            .map(|read| read.value)
-            .with_context(|| format!("{} is not a usable record", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Record::default()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
-pub(super) fn save_record(cli: &Cli, record: &Record) -> Result<()> {
-    let path = record_path(cli)?;
-    levitate_recipe::fsx::shared_dir(path.parent().unwrap())?;
-    let temp = path.with_extension("json.new");
-    let mut out = levitate_recipe::fsx::shared_file(&temp)?;
-    // Written back in the schema it was read in (a new record: this
-    // release's): never older, never newer than found.
-    out.write_all(&serde_json::to_vec_pretty(&Record {
-        schema_version: record.schema_version.max(RECORD_SCHEMA),
-        changes: record.changes.clone(),
-    })?)?;
-    out.sync_all()?;
-    std::fs::rename(temp, path)?;
-    Ok(())
-}
-
 pub(super) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -331,10 +242,7 @@ pub(super) fn roots_to_read() -> Result<Roots> {
             let status = status_for_everyone().with_context(|| {
                 format!("{error}\nWithout root, Recipe cannot tell which root is which; run it with sudo")
             })?;
-            Ok(Roots {
-                only_reads: true,
-                ..roots_in(status)?
-            })
+            roots_in(status)
         }
         other => other,
     }
@@ -442,243 +350,15 @@ fn roots_in(status: serde_json::Value) -> Result<Roots> {
         other_name,
         booted: std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from),
         other,
-        status,
-        spoken: false,
-        only_reads: false,
     })
 }
 
-pub(super) fn state(change: &Change, booted: &Receipt, other: &Receipt) -> State {
-    if change.action == "remove" {
-        return if !booted.packages.contains_key(&change.package) {
-            State::Booted
-        } else if !other.packages.contains_key(&change.package) {
-            State::InOther
-        } else {
-            State::Wiped
-        };
-    }
-    let holds = |r: &Receipt| {
-        change
-            .expects
-            .iter()
-            .all(|(n, d)| r.packages.get(n).is_some_and(|p| &p.recipe_digest == d))
-    };
-    if holds(booted) {
-        State::Booted
-    } else if holds(other) {
-        State::InOther
-    } else {
-        State::Wiped
-    }
-}
-
-/// When the changes of the other root were last dropped on purpose (unix
-/// seconds, `discarded_before` in recab's base record); None when they were
-/// not, or recab has no such record.
-fn discarded_before() -> Option<u64> {
-    let base = std::fs::read(booted_root().join("var/lib/recab/base.json")).ok()?;
-    serde_json::from_slice::<serde_json::Value>(&base).ok()?["discarded_before"].as_u64()
-}
-
-/// Compare Recipe's record with both roots' receipts. A change the booted root
-/// now holds is done and forgotten. A change neither root holds was wiped from
-/// the other root: write that part again (only that part), unless it was
-/// dropped on purpose ([`discarded_before`]): then it is forgotten.
-pub(super) fn settle(cli: &Cli, roots: &Roots, skip: Option<&str>) -> Result<Settled> {
-    let names: Vec<String> = load_record(cli)?
-        .changes
-        .into_iter()
-        .map(|change| change.package)
-        .collect();
-    if names.is_empty() {
-        return Ok(Settled::default());
-    }
-    let site = Site::other(roots);
-    let booted = system::read_receipt(&roots.booted)?;
-    let mut failed = Vec::new();
-    let mut rewrote = false;
-    let mut ended = None;
-    let discarded = discarded_before();
-    for name in names {
-        if Some(name.as_str()) == skip {
-            continue;
-        }
-        // Read again each time: writing one change again brings the record
-        // of the others up to date.
-        let Some(change) = load_record(cli)?
-            .changes
-            .into_iter()
-            .find(|change| change.package == name)
-        else {
-            continue;
-        };
-        let other = system::read_receipt(&roots.other)?;
-        match state(&change, &booted, &other) {
-            State::Booted => {
-                let mut record = load_record(cli)?;
-                record.changes.retain(|kept| kept.package != name);
-                save_record(cli, &record)?;
-            }
-            State::InOther => {}
-            State::Wiped if discarded.is_some_and(|before| change.written_at <= before) => {
-                let mut record = load_record(cli)?;
-                record.changes.retain(|kept| kept.package != name);
-                save_record(cli, &record)?;
-                eprintln!(
-                    "The waiting {} of {name} was dropped on purpose with the other root's changes, so Recipe does not make it again.",
-                    change.action
-                );
-            }
-            State::Wiped => {
-                eprintln!(
-                    "{name} is no longer in the other root ({}): a copy of the running system replaced it. Applying that system part again.",
-                    roots.other_name
-                );
-                let again = check_stop(cli).and_then(|()| {
-                    if change.action == "remove" {
-                        remove_from(cli, &site, &name, &other, &change.producer_args)
-                    } else {
-                        let recipe = change.recipe.as_ref().context("the record has no recipe")?;
-                        write_into(
-                            cli,
-                            &site,
-                            &other,
-                            &sources::recorded(recipe, release_of(false, &roots.other).as_ref()),
-                            &change.producer_args,
-                            Some(&change.action),
-                        )
-                    }
-                });
-                match again {
-                    Ok(_) => rewrote = true,
-                    // recab refuses every write into the other root while
-                    // the booted root is unproven, and a stop ends the run:
-                    // every change stays recorded for a later settle, and
-                    // the caller decides.
-                    Err(e) if super::recab_lock::refused(&e) || check_stop(cli).is_err() => {
-                        ended = Some(e);
-                        break;
-                    }
-                    Err(e) => match mend(cli, &site)? {
-                        (_, true) => rewrote = true,
-                        _ => failed.push((name, format!("{e:#}"))),
-                    },
-                }
-            }
-        }
-    }
-    // The copy brought the running root's caches: the root the parts were
-    // written into again ends as every system change does, once, after all
-    // of them (the effects recipe unless --no-effects, then the library
-    // cache). A change that follows does it at its own end and answers for
-    // it; otherwise a failure is a warning, and they stay due.
-    let goes_on = ended.is_none()
-        && match cli.command {
-            Commands::Installed | Commands::State { .. } => false,
-            Commands::ApplyRelease { .. } => true,
-            _ => failed.is_empty(),
-        };
-    if rewrote
-        && !goes_on
-        && let Err(error) = system::read_receipt(&roots.other)
-            .and_then(|held| effects(cli, &roots.other, site.place.as_str(), &held).result())
-    {
-        eprintln!("recipe: warning: {error:#}");
-    }
-    match ended {
-        Some(error) => Err(error),
-        None => Ok(Settled { failed, rewrote }),
-    }
-}
-
-/// What [`settle`] did.
-#[derive(Default)]
-pub(super) struct Settled {
-    /// The changes that are still not in the other root, with why.
-    pub(super) failed: Vec<(String, String)>,
-    /// It wrote: the root's effects are to run at the end of the change.
-    rewrote: bool,
-}
-
 /// After a recipe failed: the receipt as the root holds it now. A write that
-/// was cut off is undone or finished first, and what the failed recipe did
-/// write stays recorded; the next recipe writes on this receipt, never on the
+/// was cut off is undone or finished first; the next recipe writes on this receipt, never on the
 /// one from before. True when the write that failed was finished all the same.
 pub(super) fn mend(cli: &Cli, site: &Site<'_>) -> Result<(Receipt, bool)> {
     let finished = recover_first(cli, site)?;
     Ok((system::read_receipt(site.root)?, finished))
-}
-
-/// Keep `change` in the A/B record, now that the other root's receipt is
-/// `after`. `change.expects` is what was written; what an earlier change of
-/// the same package brought and the root still holds stays expected. Every
-/// other change is brought up to date with what this one wrote or removed, so
-/// none of them reads as wiped. A change the booted root holds too needs no
-/// record.
-pub(super) fn remember(
-    cli: &Cli,
-    site: &Site<'_>,
-    mut change: Change,
-    after: &Receipt,
-) -> Result<()> {
-    let Some(booted) = site.booted else {
-        return Ok(());
-    };
-    let mut record = load_record(cli)?;
-    let earlier = record
-        .changes
-        .iter()
-        .position(|kept| kept.package == change.package)
-        .map(|at| record.changes.remove(at));
-    if change.action == "remove" {
-        for kept in &mut record.changes {
-            kept.expects.remove(&change.package);
-        }
-        record
-            .changes
-            .retain(|kept| kept.action == "remove" || !kept.expects.is_empty());
-        record.changes.push(change);
-        return save_record(cli, &record);
-    }
-    for kept in &mut record.changes {
-        for (name, digest) in &mut kept.expects {
-            if let Some(written) = change.expects.get(name) {
-                digest.clone_from(written);
-            }
-        }
-    }
-    record
-        .changes
-        .retain(|kept| kept.action != "remove" || !change.expects.contains_key(&kept.package));
-    let wrote = !change.expects.is_empty();
-    let before = earlier
-        .iter()
-        .filter(|earlier| earlier.action != "remove")
-        .flat_map(|earlier| earlier.expects.keys())
-        .chain(std::iter::once(&change.package));
-    for name in before {
-        if !change.expects.contains_key(name)
-            && let Some(held) = after.packages.get(name)
-        {
-            change
-                .expects
-                .insert(name.clone(), held.recipe_digest.clone());
-        }
-    }
-    if !wrote {
-        // Already there: how it came there is what is to be done again.
-        if let Some(earlier) = earlier.filter(|earlier| earlier.action != "remove") {
-            change = Change {
-                expects: change.expects,
-                ..earlier
-            };
-        } else if state(&change, &system::read_receipt(booted)?, after) == State::Booted {
-            return save_record(cli, &record);
-        }
-    }
-    record.changes.push(change);
-    save_record(cli, &record)
 }
 
 /// What Recipe records of a change once the root holds it. The change's journal
@@ -686,8 +366,6 @@ pub(super) fn remember(
 /// that made it would have.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Records {
-    /// For the A/B record.
-    pub(super) change: Option<Change>,
     /// For the history: one entry for each package.
     pub(super) history: Vec<Recorded>,
     /// What the recipes asked for: digest, file digest, NEEDS.
@@ -717,19 +395,15 @@ pub(super) fn history_of(cli: &Cli, changes: &[system::Changed]) -> Vec<Recorded
 
 /// Write `records` of a change that is in the root, whose receipt is now
 /// `after`. `since` is when a recovered change began: what was recorded of it
-/// from then on is not recorded twice. Fails when the A/B record cannot be
-/// written; the others only warn.
+/// from then on is not recorded twice. A record that cannot be written only
+/// warns.
 pub(super) fn record(
     cli: &Cli,
     site: &Site<'_>,
     records: Records,
     since: Option<u64>,
     after: &Receipt,
-) -> Result<()> {
-    let remembered = match records.change {
-        Some(change) => remember(cli, site, change, after),
-        None => Ok(()),
-    };
+) {
     let live = live_digests(cli, site, after);
     system_records::note(
         cli,
@@ -739,14 +413,18 @@ pub(super) fn record(
         live.as_ref(),
         since,
     );
-    remembered
 }
 
 /// Every recipe digest the records still speak of: those of `after`, and on
-/// an A/B system those of the booted root and of the changes waiting for the
-/// other one. None when that cannot be read, or while recab has a plan to
-/// combine the roots that still names others, so nothing is dropped.
+/// an A/B system also those of the booted root. None when that cannot be read,
+/// while `recipe replay` runs, or while recab has the plan of an unfinished
+/// copy, which still names others, so nothing is dropped.
 fn live_digests(cli: &Cli, site: &Site<'_>, after: &Receipt) -> Option<BTreeSet<String>> {
+    // A replay puts programs back one step after the other: what a later step
+    // needs is in no receipt yet.
+    if matches!(cli.command, Commands::Replay { .. }) {
+        return None;
+    }
     let digests = |receipt: &Receipt| -> Vec<String> {
         receipt
             .packages
@@ -764,13 +442,6 @@ fn live_digests(cli: &Cli, site: &Site<'_>, after: &Receipt) -> Option<BTreeSet<
             return None;
         }
         live.extend(digests(&system::read_receipt(booted).ok()?));
-        live.extend(
-            load_record(cli)
-                .ok()?
-                .changes
-                .into_iter()
-                .flat_map(|change| change.expects.into_values()),
-        );
     }
     Some(live)
 }
@@ -803,7 +474,7 @@ fn keep_recipes(cli: &Cli, site: &Site<'_>, produced: &serde_json::Value, args: 
             system_records::keep_recipe(cli, recipe, digest, search.as_deref(), args)
         {
             eprintln!(
-                "recipe: warning: the change goes on, but Recipe cannot keep a copy of the recipe {}, which `recab combine` needs to put this program back: {error:#}",
+                "recipe: warning: the change goes on, but Recipe cannot keep a copy of the recipe {}, which `recab copy` needs to put this program back: {error:#}",
                 recipe.display()
             );
         }
@@ -1263,12 +934,11 @@ impl Written {
 }
 
 /// Produce `recipe` and write it, with the runtime dependencies it brings, into
-/// the root of `site`, whose receipt is `held`. `action` is what the A/B
+/// the root of `site`, whose receipt is `held`.
 /// One produced recipe waiting for a batched [`write_produced_batch`] commit.
 pub(super) struct ProducedBatchItem {
     pub(super) named: String,
     pub(super) name: String,
-    pub(super) recipe: PathBuf,
     pub(super) produced: serde_json::Value,
     pub(super) payloads: Vec<system::Payload>,
     pub(super) present: Vec<String>,
@@ -1357,7 +1027,6 @@ pub(super) fn produce_for_batch(
     Ok(ProducedBatchItem {
         named: named.to_owned(),
         name,
-        recipe: recipe.to_path_buf(),
         produced,
         payloads,
         present,
@@ -1372,8 +1041,6 @@ pub(super) fn write_produced_batch(
     site: &Site<'_>,
     old: &Receipt,
     mut batch: Vec<ProducedBatchItem>,
-    args: &[String],
-    action: Option<&str>,
 ) -> Result<(Vec<Written>, Receipt)> {
     let root = site.root;
     let mut combined_payloads: Vec<system::Payload> = Vec::new();
@@ -1412,19 +1079,6 @@ pub(super) fn write_produced_batch(
     let result = (|| -> Result<(Vec<Written>, Receipt)> {
         repair_modes(root, old)?;
         if combined_payloads.is_empty() {
-            if let Some(act) = action {
-                for item in &batch {
-                    let change = Change {
-                        package: item.name.clone(),
-                        action: act.into(),
-                        recipe: Some(item.recipe.clone()),
-                        producer_args: args.to_vec(),
-                        expects: BTreeMap::new(),
-                        written_at: now(),
-                    };
-                    remember(cli, site, change, old)?;
-                }
-            }
             let written = batch
                 .iter()
                 .map(|item| Written {
@@ -1458,7 +1112,6 @@ pub(super) fn write_produced_batch(
         );
         check_stop(cli)?;
         let records = Records {
-            change: None,
             history: history_of(cli, &plan.changes),
             recipes: all_recipes,
         };
@@ -1473,29 +1126,7 @@ pub(super) fn write_produced_batch(
             )
         })?;
         let receipt = std::mem::take(&mut plan.receipt);
-        // Record each recipe's A/B change entry (if any) and history once.
-        let mut remembered = record(cli, site, records, None, &receipt);
-        if let Some(act) = action
-            && remembered.is_ok()
-        {
-            for (item, expects_map) in batch.iter().zip(item_expects.iter()) {
-                let per = Records {
-                    change: Some(Change {
-                        package: item.name.clone(),
-                        action: act.into(),
-                        recipe: Some(item.recipe.clone()),
-                        producer_args: args.to_vec(),
-                        expects: expects_map.clone(),
-                        written_at: now(),
-                    }),
-                    ..Records::default()
-                };
-                if let Err(err) = record(cli, site, per, None, &receipt) {
-                    remembered = Err(err);
-                    break;
-                }
-            }
-        }
+        record(cli, site, records, None, &receipt);
         system::written(root, plan.beyond_profile(), plan.affects_library_cache())?;
         for found in levitate_recipe::packages::hidden_in_system_profile(
             root,
@@ -1529,12 +1160,6 @@ pub(super) fn write_produced_batch(
             })
             .collect::<Vec<_>>();
         tell(&plan, &created);
-        remembered.with_context(|| {
-            format!(
-                "packages were written into {}, but Recipe cannot record them in other-root.json",
-                site.place
-            )
-        })?;
         let written = batch
             .iter()
             .enumerate()
@@ -1583,14 +1208,12 @@ pub(super) fn write_produced_batch(
     Ok((written, receipt))
 }
 
-/// record calls the change; None for a release's groups, which need no record.
 pub(super) fn write_into(
     cli: &Cli,
     site: &Site<'_>,
     held: &Receipt,
     recipe: &Path,
     args: &[String],
-    action: Option<&str>,
 ) -> Result<Written> {
     release_first(site, held, |names| {
         // A recipe that cannot be read is the producer's to report.
@@ -1613,17 +1236,7 @@ pub(super) fn write_into(
         produce(cli, site.root, held, recipe, args, site.context)
     })?;
     keep_recipes(cli, site, &produced, args);
-    let kept = |package: &str, expects: BTreeMap<String, String>| {
-        action.map(|action| Change {
-            package: package.to_owned(),
-            action: action.into(),
-            recipe: Some(recipe.to_path_buf()),
-            producer_args: args.to_vec(),
-            expects,
-            written_at: now(),
-        })
-    };
-    let written = write_produced(cli, site, held, &produced, &kept);
+    let written = write_produced(cli, site, held, &produced);
     // Written or not, nothing takes the producer's outputs any more. Left
     // behind they cost space only, and the next attempt produces them again.
     let discarded = timed("discard producer output", || {
@@ -1735,17 +1348,12 @@ fn repair_modes_command(cli: &Cli) -> Result<()> {
     )
 }
 
-/// How the A/B record keeps a change: from a name and its details.
-type KeptChange<'a> = dyn Fn(&str, BTreeMap<String, String>) -> Option<Change> + 'a;
-
 /// Write what `produced` (a producer run's result) holds into the root.
-/// `kept` makes the change the A/B record keeps of it.
 fn write_produced(
     cli: &Cli,
     site: &Site<'_>,
     old: &Receipt,
     produced: &serde_json::Value,
-    kept: &KeptChange<'_>,
 ) -> Result<Written> {
     let root = site.root;
     let freed = produced["freed_bytes"].as_u64().unwrap_or(0);
@@ -1766,9 +1374,6 @@ fn write_produced(
             .or(present.last().map(String::as_str))
             .unwrap_or_default()
             .to_owned();
-        if let Some(change) = kept(&name, BTreeMap::new()) {
-            remember(cli, site, change, old)?;
-        }
         return Ok(Written {
             name,
             expects: BTreeMap::new(),
@@ -1814,7 +1419,6 @@ fn write_produced(
         .map(|p| (p.package.name.clone(), p.package.recipe_digest.clone()))
         .collect();
     let records = Records {
-        change: kept(&name, expects.clone()),
         history: history_of(cli, &plan.changes),
         recipes: produced["system_producers"]
             .as_array()
@@ -1836,7 +1440,7 @@ fn write_produced(
     })?;
     let receipt = std::mem::take(&mut plan.receipt);
     // It is in the root: say so in every record before anything else.
-    let remembered = record(cli, site, records, None, &receipt);
+    record(cli, site, records, None, &receipt);
     system::written(root, plan.beyond_profile(), plan.affects_library_cache())?;
     // Commands of the system profile that come before the root's own on
     // PATH are told once (root-safety design, section 7).
@@ -1872,12 +1476,6 @@ fn write_produced(
         })
         .collect::<Vec<_>>();
     tell(&plan, &created);
-    remembered.with_context(|| {
-        format!(
-            "{name} is written into {}, but Recipe cannot record it in other-root.json, so it is lost when `recab copy` overwrites that root",
-            site.place
-        )
-    })?;
     Ok(Written {
         name,
         expects,
@@ -1897,7 +1495,6 @@ pub(super) fn remove_from(
     site: &Site<'_>,
     name: &str,
     old: &Receipt,
-    args: &[String],
 ) -> Result<Written> {
     let root = site.root;
     let name = old.find(Path::new(name))?.name.clone();
@@ -1925,20 +1522,12 @@ pub(super) fn remove_from(
     let _unstoppable = unstoppable(cli, &format!("Removing {name} from {}", site.place), 10);
     check_stop(cli)?;
     let records = Records {
-        change: Some(Change {
-            package: name.clone(),
-            action: "remove".into(),
-            recipe: None,
-            producer_args: args.to_vec(),
-            expects: BTreeMap::new(),
-            written_at: now(),
-        }),
         history: history_of(cli, &plan.changes),
         recipes: Vec::new(),
     };
     system::apply(root, None, &[], &plan, serde_json::to_value(&records)?)?;
     let receipt = std::mem::take(&mut plan.receipt);
-    let remembered = record(cli, site, records, None, &receipt);
+    record(cli, site, records, None, &receipt);
     system::written(root, plan.beyond_profile(), plan.affects_library_cache())?;
     tell(&plan, &[]);
     if had_session && !has_session(root) {
@@ -1946,12 +1535,6 @@ pub(super) fn remove_from(
             "{name} was the last desktop in this root: it now starts to a text login. Install a desktop with Recipe to get a graphical session back."
         );
     }
-    remembered.with_context(|| {
-        format!(
-            "{name} is removed from {}, but Recipe cannot record it in other-root.json, so it comes back when `recab copy` overwrites that root",
-            site.place
-        )
-    })?;
     Ok(Written {
         name,
         expects: BTreeMap::new(),
@@ -2131,17 +1714,6 @@ fn list(r: &Receipt) -> String {
         .collect()
 }
 
-/// Software the running system holds that the other root's receipt lacks,
-/// without the packages a person is not shown ([`hidden`]).
-fn missing_in_other(booted: &Receipt, other: &Receipt) -> Vec<String> {
-    booted
-        .packages
-        .keys()
-        .filter(|n| !hidden(n) && !other.packages.contains_key(*n))
-        .cloned()
-        .collect()
-}
-
 /// What a system-installed recipe is, and whether this machine holds the
 /// newer copy's files (so its content can be compared without fetching).
 struct Candidate {
@@ -2243,74 +1815,6 @@ fn update_entry(
     Ok(None)
 }
 
-/// Put what waits in the A/B record into `receipt`, the other root's: a copy
-/// wiped it there, and the next system change writes it again before anything
-/// else. Nothing is written here. A waiting recipe that cannot be read is a
-/// problem of its own.
-pub(super) fn with_waiting(
-    cli: &Cli,
-    roots: &Roots,
-    receipt: &mut Receipt,
-    problems: &mut Vec<serde_json::Value>,
-) -> Result<()> {
-    let changes = load_record(cli)?.changes;
-    if changes.is_empty() {
-        return Ok(());
-    }
-    let booted = system::read_receipt(&roots.booted)?;
-    let release = release_of(false, &roots.other);
-    let discarded = discarded_before();
-    for change in changes {
-        if state(&change, &booted, receipt) != State::Wiped
-            || discarded.is_some_and(|before| change.written_at <= before)
-        {
-            continue;
-        }
-        if change.action == "remove" {
-            receipt.packages.remove(&change.package);
-            continue;
-        }
-        let Some(recipe) = &change.recipe else {
-            continue;
-        };
-        let recipe = &sources::recorded(recipe, release.as_ref());
-        let read = || -> Result<Vec<system::Package>> {
-            let search = change
-                .producer_args
-                .iter()
-                .position(|arg| arg == "--recipes-path")
-                .and_then(|at| change.producer_args.get(at + 1))
-                .map(PathBuf::from)
-                .or_else(|| search_folder(recipe, &roots.other));
-            levitate_recipe::needs::declarations(recipe, search.as_deref())?
-                .iter()
-                .filter(|node| change.expects.contains_key(node.name()))
-                .map(|node| {
-                    Ok(system::Package {
-                        name: node.name().to_owned(),
-                        version: node.version().unwrap_or_default().to_owned(),
-                        recipe: node.recipe.clone(),
-                        recipe_digest: node.producer_digest()?,
-                        architecture: std::env::consts::ARCH.into(),
-                        target: String::new(),
-                        dependencies: Vec::new(),
-                        files: BTreeMap::new(),
-                        accounts: Vec::new(),
-                    })
-                })
-                .collect()
-        };
-        match read() {
-            Ok(packages) => receipt
-                .packages
-                .extend(packages.into_iter().map(|p| (p.name.clone(), p))),
-            Err(error) => problems.push(serde_json::json!({"name": change.package,
-                "problem": format!("it waits to be written into the other root again, and its recipe {} cannot be read: {error:#}", recipe.display())})),
-        }
-    }
-    Ok(())
-}
-
 /// `recipe --system updates --json`: what `recipe --system update` would
 /// change in the root system changes go to, from the recipes as last fetched.
 /// It only reads: nothing is fetched, run or written, and it waits for no
@@ -2321,8 +1825,7 @@ fn updates_command(cli: &Cli) -> Result<()> {
     let ab = cli.root.is_none() && immutable();
     let (root, label, receipt) = if ab {
         let roots = roots_to_read()?;
-        let mut receipt = system::read_receipt(&roots.other)?;
-        with_waiting(cli, &roots, &mut receipt, &mut problems)?;
+        let receipt = system::read_receipt(&roots.other)?;
         (roots.other, Some(roots.other_name), receipt)
     } else {
         let dir = cli.root.clone().unwrap_or_else(|| {
@@ -2521,7 +2024,7 @@ fn updates_command(cli: &Cli) -> Result<()> {
         "problems": problems,
         "unknown_changes": unknown,
     });
-    pending_report(cli, &root, false);
+    pending_report(cli, &root);
     noted(&mut value, &mut text);
     finish(cli, value, text)
 }
@@ -2588,13 +2091,10 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
                 let folder = folder.clone();
                 let reinstall = *reinstall;
                 // Into the other root of an A/B system: recab's lock first,
-                // then the change lock, and the marks around the writes. No
-                // `recab other-prepare`: `recab update`, which runs this, has
-                // made its own copy of the running system, and an interrupted
-                // release is finished in the root as it is.
+                // then the change lock, and the marks around the writes.
                 let ab = cli.root.is_none() && immutable();
                 if ab {
-                    super::recab_lock::recab_lock(true)?;
+                    super::recab_lock::recab_lock()?;
                 }
                 let _change = change_lock(cli, true)?;
                 let _marks = ab.then(super::recab_lock::WriteMarks::new);
@@ -2655,7 +2155,7 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
                     anyhow::ensure!(stem(recipe) != BASE_PACKAGE, "{}", base_refusal("updated"));
                 }
             }
-            // It only reads, so it waits for no lock and settles nothing.
+            // It only reads, so it waits for no lock.
             Commands::Updates { upstream, .. } => {
                 anyhow::ensure!(
                     !upstream,
@@ -2690,10 +2190,6 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
             && unsafe { libc::geteuid() } == 0
             && ab);
     if !wanted {
-        anyhow::ensure!(
-            !cli.command.without_copy(),
-            "--without-copy belongs to system changes (recipe --system install, update or remove): it goes on although the other root lacks changes of the running one. For your own software, run the command without it. Nothing was started."
-        );
         return Ok(false);
     }
     if let Commands::Remove { more, .. } = &cli.command {
@@ -2710,19 +2206,15 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
     let recipe = command.context(
         "--system supports install, update, remove, installed, state, updates and history",
     )?;
-    // A change waits for the one running; a report (installed, state) never
-    // waits: it takes the lock only to settle the other root below, and skips
-    // that while a change runs. On the A/B route recab's lock comes first,
-    // always (`recab_lock`): a change waits for a copy or update.
+    // A change waits for the one running; a report (installed, state) only
+    // reads and takes no lock. On the A/B route recab's lock comes first
+    // (`recab_lock`): a change waits for a copy or update.
     let reporting = matches!(cli.command, Commands::Installed | Commands::State { .. });
-    // Before any lock, fetch or write: a change into a root that lacks
-    // something of the running one is consented to first.
-    let consented = !reporting && ab && cli.root.is_none() && behind::ask(cli)?;
     let _change = if reporting {
         None
     } else {
         if ab && cli.root.is_none() {
-            super::recab_lock::recab_lock(true)?;
+            super::recab_lock::recab_lock()?;
         }
         change_lock(cli, true)?
     };
@@ -2739,118 +2231,36 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
         root_route(cli, &booted, "running", recipe)?;
         return Ok(true);
     }
-    // A change that was cut off is finished first: `recab other-prepare` and
-    // the pause are about a whole other root. Then the pause, if one is due,
-    // rests on a full check.
-    let mut cut_off = false;
-    if !reporting {
-        let mut status = recab_status()?;
-        if status["unfinished"] == "recipe" {
-            cut_off = finish_cut_off(cli)?;
-            status = recab_status()?;
-        }
-        if !consented {
-            behind::compare(&status)?;
-        }
-    }
-    let prepared = if !reporting && takes(cli) {
-        super::recab_lock::other_prepare()?
-    } else {
-        Default::default()
-    };
-    // A copy is told at once: the older system is gone. What recab only
-    // notes is not said on top of the pause's facts.
-    if prepared.copied
-        && let Some(note) = &prepared.note
-    {
-        eprintln!("{note}");
-    }
-    let mut roots = if reporting {
+    // A change that was cut off is finished first, and recab is told that the
+    // root is whole, also when no journal was left.
+    let cut_off = !reporting && recab_status()?["unfinished"] == "recipe" && finish_cut_off(cli)?;
+    // Everything of the other root is read under recab's lock, taken above, so
+    // no `recab copy` replaces it between the reading and the write.
+    let roots = if reporting {
         roots_to_read()?
     } else {
         roots()?
     };
-    // Both of the next steps, settling and recovery, write into the other
-    // root.
-    if !reporting && !prepared.copied {
-        roots.spoken = behind::check(cli, &roots.status, consented)?;
-    }
-    if !prepared.copied
-        && !roots.spoken
-        && let Some(note) = &prepared.note
-    {
-        eprintln!("{note}");
-    }
-    // Settling writes the other root and the record: only under the locks,
-    // and a report skips it while recab (copy or update) or a change holds
-    // one; recab's lock is tried first. A caller that may not take the change
-    // lock (a person, who reads the system's records) may not write either:
-    // it reports only.
-    let (_report_lock, busy, only_reads) = if reporting && !roots.only_reads {
-        if !super::recab_lock::recab_lock(false).unwrap_or(true) {
-            (None, true, false)
-        } else {
-            match change_lock(cli, false) {
-                Ok(Some(lock)) => (Some(lock), false, false),
-                Ok(None) => {
-                    super::recab_lock::release();
-                    (None, true, false)
-                }
-                Err(_) => (None, false, true),
-            }
-        }
-    } else {
-        (None, false, roots.only_reads)
-    };
-    // Accounts go into this computer's settings and the other root's own
-    // files; recab hears of the writes into the other root.
-    system::share_accounts(&roots.booted, &roots.other_name);
-    let _marks = super::recab_lock::WriteMarks::new();
     // A change first undoes or finishes an interrupted one in the other
     // root; a report only tells of it and writes nothing there.
-    let (journal, finished) = if reporting {
-        let journal = pending_report(cli, &roots.other, _report_lock.is_some());
-        (journal, false)
+    let mut marks = None;
+    let mut finished = false;
+    if reporting {
+        pending_report(cli, &roots.other);
     } else {
-        (false, recover_first(cli, &Site::other(&roots))?)
-    };
-    let Settled { failed, rewrote } = if busy {
-        eprintln!(
-            "A system change is running; this reports the roots as they are now, without first writing again what a copy wiped from the other root."
-        );
-        Settled::default()
-    } else if journal || only_reads {
-        Settled::default()
-    } else {
-        match settle(cli, &roots, skipped(&cli.command).as_deref()) {
-            Ok(settled) => settled,
-            // A report still prints when recab refuses the write (the booted
-            // root is not the boot default yet); a change stops with exit 21.
-            Err(error) if reporting && super::recab_lock::refused(&error) => {
-                eprintln!(
-                    "The running root is not the boot default yet, so this reports the roots as they are now, without first writing again what a copy wiped from the other root."
-                );
-                Settled::default()
-            }
-            Err(error) => return Err(error),
-        }
-    };
+        // Accounts go into this computer's settings and the other root's own
+        // files; recab hears of the writes into the other root.
+        system::share_accounts(&roots.booted, &roots.other_name);
+        marks = Some(super::recab_lock::WriteMarks::new());
+        finished = recover_first(cli, &Site::other(&roots))?;
+    }
     let booted = system::read_receipt(&roots.booted)?;
     match &cli.command {
-        Commands::Installed => report(cli, &roots, &booted, &failed)?,
-        Commands::State { .. } => program_state(cli, &roots, &booted, &recipe.unwrap(), &failed)?,
-        _ => {
-            if let Some((package, why)) = failed.first() {
-                anyhow::bail!(
-                    "{package} was in the other root and is gone, and writing it again failed: {why}\nThe system change you asked for was not made."
-                );
-            }
-            let rewrote = rewrote || cut_off || finished;
-            if !forget_waiting(cli, &roots, rewrote)? {
-                change(cli, &Site::other(&roots), Some(&roots), rewrote)?
-            }
-        }
+        Commands::Installed => report(cli, &roots, &booted)?,
+        Commands::State { .. } => program_state(cli, &roots, &booted, &recipe.unwrap())?,
+        _ => change(cli, &Site::other(&roots), Some(&roots), cut_off || finished)?,
     }
+    drop(marks);
     Ok(true)
 }
 
@@ -2866,31 +2276,6 @@ fn finish_cut_off(cli: &Cli) -> Result<bool> {
     recover_first(cli, &Site::other(&roots))
 }
 
-/// Whether the running system has something to do for this change, which is
-/// what a fresh copy of it would have: a name nobody knows must not cost the
-/// other root, and with it the way back.
-fn takes(cli: &Cli) -> bool {
-    let Some((action, names)) = asked(&cli.command) else {
-        return false;
-    };
-    let root = booted_root();
-    let site = Site::single(&root, "the running system".into());
-    system::read_receipt(&root).is_ok_and(|held| {
-        names.iter().any(|named| {
-            matches!(
-                prepare(cli, &site, action, named, &held),
-                Ok(Prepared::Run(_))
-            )
-        })
-    })
-}
-
-/// The lock that lets one command write system state at a time: a root's
-/// receipt (a change reads it once and writes it back as it changed it; a
-/// second writer in between would be lost from it), Recipe's A/B record and
-/// the system producer's state. Taken once per process, in [`route`], and
-/// held until the command ends. With `wait`, waits for the command holding
-/// it; without, returns None while one does.
 pub(super) fn change_lock(cli: &Cli, wait: bool) -> Result<Option<std::fs::File>> {
     use fs2::FileExt;
     let (base, _, _) = producer_dirs(cli)?;
@@ -2988,14 +2373,6 @@ fn change_running(cli: &Cli) -> Option<bool> {
 /// material go once its outputs are published (decision 23).
 const KEEP_REFUSAL: &str = "a system change keeps no downloads or build material: its producer run deletes them once the change is produced; --keep applies to a person's own installs (recipe install NAME --keep)";
 
-/// A removal does not first re-apply the package it removes.
-fn skipped(command: &Commands) -> Option<String> {
-    match command {
-        Commands::Remove { recipe, .. } => Some(stem(recipe)),
-        _ => None,
-    }
-}
-
 fn stem(recipe: &Path) -> String {
     let text = recipe
         .file_stem()
@@ -3051,9 +2428,6 @@ fn unanswered(cli: &Cli, error: &anyhow::Error) {
     }
     let mut value = serde_json::json!({"packages": []});
     outcomes.fill(&mut value);
-    if let Some(behind) = error.downcast_ref::<Behind>() {
-        value["failure"] = behind.json();
-    }
     if let Err(error) = finish(cli, value, String::new()) {
         eprintln!("recipe: warning: {error:#}");
     }
@@ -3134,22 +2508,10 @@ fn holds(held: &Receipt, recipe: &Path, root: &Path) -> bool {
 /// roots of an A/B system. Every recipe is a change of its own: an update goes
 /// on after a failure, an install ends at it. A stop takes effect before
 /// anything of the running recipe is written, else before the next recipe.
-/// `rewrote`: the root was written before this already ([`settle`],
-/// [`recover_first`]).
+/// `rewrote`: the root was written before this already ([`recover_first`]).
 fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> Result<()> {
     let (action, names) = asked(&cli.command).context("not a change")?;
     let mut held = system::read_receipt(site.root)?;
-    // What the person consented to is not said again.
-    if let Some(roots) = roots.filter(|roots| !roots.spoken) {
-        let lacking = missing_in_other(&system::read_receipt(&roots.booted)?, &held);
-        if !lacking.is_empty() {
-            eprintln!(
-                "The running system has {}, which the other root ({}) does not; `recab copy` makes the other root a copy of the running system.",
-                lacking.join(", "),
-                roots.other_name
-            );
-        }
-    }
     let args = producer_args(cli)?;
     let before = held.clone();
     // Every name resolved before anything runs: the plan event lists all of
@@ -3284,10 +2646,8 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
                     Err(super::recab_lock::refusal_of(refusal)
                         .unwrap_or_else(|| anyhow::anyhow!("{refusal:#}")))
                 }
-                _ if action == "remove" => {
-                    remove_from(cli, site, &path.to_string_lossy(), &held, &args)
-                }
-                _ => write_into(cli, site, &held, &path, &args, Some(action)),
+                _ if action == "remove" => remove_from(cli, site, &path.to_string_lossy(), &held),
+                _ => write_into(cli, site, &held, &path, &args),
             },
         };
         let written = written.or_else(|error| match mend(cli, site) {
@@ -3359,7 +2719,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
     }
     if !batch_items.is_empty() {
         let named_list: Vec<String> = batch_items.iter().map(|i| i.named.clone()).collect();
-        match write_produced_batch(cli, site, &held, batch_items, &args, Some(action)) {
+        match write_produced_batch(cli, site, &held, batch_items) {
             Ok((written_list, wrote)) => {
                 held = wrote;
                 for (named, written) in named_list.into_iter().zip(written_list) {
@@ -3522,48 +2882,6 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
     }
 }
 
-/// A removal of a program that waits for the other root and is not in it:
-/// nothing to remove there, it only stops waiting. True when that was so.
-/// `rewrote` as for [`change`].
-fn forget_waiting(cli: &Cli, roots: &Roots, rewrote: bool) -> Result<bool> {
-    let Commands::Remove { recipe, .. } = &cli.command else {
-        return Ok(false);
-    };
-    let name = stem(recipe);
-    let other = system::read_receipt(&roots.other)?;
-    if other.find(recipe).is_ok() || other.find(Path::new(&name)).is_ok() {
-        return Ok(false);
-    }
-    let mut record = load_record(cli)?;
-    let before = record.changes.len();
-    // A removal that waits goes on waiting: it is what was asked for.
-    record
-        .changes
-        .retain(|kept| kept.package != name || kept.action == "remove");
-    if record.changes.len() == before {
-        return Ok(false);
-    }
-    save_record(cli, &record)?;
-    let mut outcomes = Outcomes::new("remove", true);
-    outcomes.done(&name, &name, false, None);
-    let mut value = serde_json::json!({"package": name, "packages": [], "state": "none",
-        "other_root": roots.other_name, "other_mount": roots.other,
-        "running_root": roots.booted_name, "active_now": false, "in_other_root": false});
-    outcomes.fill(&mut value);
-    let effects = if rewrote {
-        effects(cli, &roots.other, "the other root", &other)
-    } else {
-        Effects::unchanged()
-    };
-    value["effects"] = effects.json();
-    finish(
-        cli,
-        value,
-        format!("{name} was not in the other root; it is no longer waiting to be written."),
-    )?;
-    effects.result().map(|()| true)
-}
-
 /// Whether the collection is explicit (`--recipes-path`, `$RECIPE_PATH`):
 /// it stays isolated, with no sources and no release source.
 fn explicit(cli: &Cli) -> bool {
@@ -3723,7 +3041,7 @@ fn update_path(
 /// System scope on one root that is written directly: a target given with
 /// `--root` (`kind` "target"), or the running root of a system without A/B
 /// (`kind` "running"). The change goes into that root with its receipt; recab
-/// is not called and no A/B record is kept.
+/// is not called.
 fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Result<()> {
     let root = std::fs::canonicalize(dir)
         .with_context(|| format!("the root {} does not exist", dir.display()))?;
@@ -3760,7 +3078,7 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
                 text.push_str(&format!("\n{}", entry.message()));
             }
             let mut value = serde_json::json!({"root": root, "packages": summary(&receipt, &root), "broken_libraries": broken});
-            pending_report(cli, &root, false);
+            pending_report(cli, &root);
             noted(&mut value, &mut text);
             return finish(cli, value, text);
         }
@@ -3778,7 +3096,7 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
             };
             let mut value = state_json(cli, &recipe, found.as_deref(), &receipt, &place, &root);
             value["root"] = serde_json::json!(root);
-            pending_report(cli, &root, false);
+            pending_report(cli, &root);
             noted(&mut value, &mut text);
             return finish(cli, value, text);
         }
@@ -4046,14 +3364,7 @@ fn apply_effects(
     Ok((files, plan.receipt))
 }
 
-pub(super) fn pending_json(failed: &[(String, String)]) -> Vec<serde_json::Value> {
-    failed
-        .iter()
-        .map(|(p, why)| serde_json::json!({"package": p, "error": why}))
-        .collect()
-}
-
-fn report(cli: &Cli, roots: &Roots, booted: &Receipt, failed: &[(String, String)]) -> Result<()> {
+fn report(cli: &Cli, roots: &Roots, booted: &Receipt) -> Result<()> {
     let other = system::read_receipt(&roots.other)?;
     let mut text = format!(
         "System software in the running root ({}, locked):\n{}\nSystem software in the other root ({}, unlocked; it becomes active when root {} is booted):\n{}",
@@ -4063,11 +3374,6 @@ fn report(cli: &Cli, roots: &Roots, booted: &Receipt, failed: &[(String, String)
         roots.other_name,
         list(&other)
     );
-    for (package, why) in failed {
-        text.push_str(&format!(
-            "\nNot done yet: {package} was in the other root and is gone; writing it again failed: {why}\n"
-        ));
-    }
     // The running root's library check for its release, as `recupdate after-update` recorded
     // it (only `check-libraries` runs the check).
     let broken = levitate_recipe::libraries::recorded(&roots.booted);
@@ -4077,7 +3383,6 @@ fn report(cli: &Cli, roots: &Roots, booted: &Receipt, failed: &[(String, String)
     let mut value = serde_json::json!({
         "booted": {"root": roots.booted_name, "packages": summary(booted, &roots.booted), "broken_libraries": broken},
         "other": {"root": roots.other_name, "mount": roots.other, "packages": summary(&other, &roots.other)},
-        "not_done": pending_json(failed),
     });
     noted(&mut value, &mut text);
     finish(cli, value, text)
@@ -4089,13 +3394,7 @@ fn report(cli: &Cli, roots: &Roots, booted: &Receipt, failed: &[(String, String)
 /// them once their outputs are published, and a system change takes no
 /// `--keep`), so `keep` is false and `on_disk` is empty. Exits 0 whatever
 /// the state.
-fn program_state(
-    cli: &Cli,
-    roots: &Roots,
-    booted: &Receipt,
-    recipe: &Path,
-    failed: &[(String, String)],
-) -> Result<()> {
+fn program_state(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> Result<()> {
     let other = system::read_receipt(&roots.other)?;
     let find = |r: &Receipt| {
         r.find(recipe)
@@ -4105,7 +3404,6 @@ fn program_state(
     };
     let (in_booted, in_other) = (find(booted), find(&other));
     let name = stem(recipe);
-    let not_done = failed.iter().any(|(p, _)| *p == name);
     let text = match (&in_booted, &in_other) {
         (Some(v), Some(_)) => format!(
             "{name} {v} is in the running root ({}) and in the other root ({}).",
@@ -4118,10 +3416,6 @@ fn program_state(
         (None, Some(v)) => format!(
             "{name} {v} is in the other root ({}) only; it becomes active when root {} is booted. It is not in the running root ({}).",
             roots.other_name, roots.other_name, roots.booted_name
-        ),
-        (None, None) if not_done => format!(
-            "{name} is not in either root: it was in the other root ({}) and is gone, and writing it again has not succeeded.",
-            roots.other_name
         ),
         (None, None) => format!("{name} is not in the running root or the other root."),
     };
@@ -4136,7 +3430,6 @@ fn program_state(
     );
     value["booted"] = serde_json::json!({"root": roots.booted_name, "installed": in_booted.is_some(), "version": in_booted});
     value["other"] = serde_json::json!({"root": roots.other_name, "installed": in_other.is_some(), "version": in_other});
-    value["not_done"] = not_done.into();
     let mut text = text;
     noted(&mut value, &mut text);
     finish(cli, value, text)
@@ -4199,12 +3492,8 @@ fn operation_of(cli: &Cli) -> String {
         Commands::Update { recipe, more, .. } => format!("update {}", names(recipe, more)),
         Commands::Remove { recipe, .. } => format!("remove {}", recipe.display()),
         Commands::ApplyRelease { folder, .. } => format!("apply-release {}", folder.display()),
-        Commands::Replay { .. } => "combine".into(),
+        Commands::Replay { .. } => "copy".into(),
         Commands::RecordBase { release } => format!("record-base --release {}", release.display()),
-        // A report writes the other root of an A/B system again after a
-        // copy wiped what Recipe had written there.
-        Commands::Installed => "installed".into(),
-        Commands::State { recipe } => format!("state {}", recipe.display()),
         _ => "system change".into(),
     }
 }
@@ -4239,7 +3528,7 @@ fn lacks_records(cli: &Cli, site: &Site<'_>, done: &system::Recovered) -> Option
     let (action, names) = operation.split_once(' ').unwrap_or((operation, ""));
     let prefix = command_prefix(cli);
     let copy = if site.booted.is_some() {
-        "; `recab copy` undoes it and Recipe does not make it again"
+        "; `recab copy --fresh` undoes it"
     } else {
         ""
     };
@@ -4269,13 +3558,12 @@ fn recover(cli: &Cli, site: &Site<'_>, abandon: bool) -> Result<system::Recovere
         let records = serde_json::from_value(recovered.value.clone()).unwrap_or_default();
         let after = system::read_receipt(site.root)?;
         repair_modes(site.root, &after)?;
-        let recorded = record(cli, site, records, Some(recovered.started_at), &after);
+        record(cli, site, records, Some(recovered.started_at), &after);
         system::written(
             site.root,
             recovered.beyond_profile,
             recovered.affects_library_cache,
         )?;
-        recorded?;
     }
     Ok(done)
 }
@@ -4284,17 +3572,12 @@ fn recover(cli: &Cli, site: &Site<'_>, abandon: bool) -> Result<system::Recovere
 static NOTE: std::sync::Mutex<Option<(String, serde_json::Value)>> = std::sync::Mutex::new(None);
 
 /// For a report (which never recovers): whether `root` holds the journal of
-/// a system change, remembered for [`noted`]. `held`: this process holds the
-/// change lock, so the change is not running.
-fn pending_report(cli: &Cli, root: &Path, held: bool) -> bool {
+/// a system change, remembered for [`noted`].
+fn pending_report(cli: &Cli, root: &Path) {
     let Some(operation) = system::pending_change(root) else {
-        return false;
+        return;
     };
-    let running = if held {
-        Some(false)
-    } else {
-        change_running(cli)
-    };
+    let running = change_running(cli);
     let line = system::pending_change_line(&operation, running);
     let field = serde_json::json!({
         "operation": operation,
@@ -4307,7 +3590,6 @@ fn pending_report(cli: &Cli, root: &Path, held: bool) -> bool {
         "message": line,
     });
     *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((line, field));
-    true
 }
 
 /// Add the journal line [`pending_report`] found to a report's text and its
@@ -4326,7 +3608,7 @@ fn noted(value: &mut serde_json::Value, text: &mut String) {
 fn recover_command(cli: &Cli, abandon: bool) -> Result<()> {
     let ab = cli.root.is_none() && immutable();
     if ab {
-        super::recab_lock::recab_lock(true)?;
+        super::recab_lock::recab_lock()?;
     }
     let _change = change_lock(cli, true)?;
     let _marks = ab.then(super::recab_lock::WriteMarks::new);
