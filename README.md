@@ -114,7 +114,8 @@ reads the other root, Recipe runs `recab other-prepare`. When the other root has
 nothing of its own and only lacks what the running one has, recab first makes it
 a copy of the running system (this takes a while, and ends the way back to the
 older system) and says so. In every other case it copies nothing, and the change
-goes on. If that step fails or is stopped, Recipe writes nothing. Reports never
+goes on. If that step fails or is stopped, the change is not begun. A change that
+was cut off is finished or undone before that step. Reports never
 cause a copy, nor does a name nobody knows. `apply-release` does not ask for one:
 `recab update` has made its own.
 

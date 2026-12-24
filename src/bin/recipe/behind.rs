@@ -2,8 +2,10 @@
 //! changes of the running one, and no copy is made by itself: recab is set to
 //! wait some days, both roots have changes of their own, or recab cannot
 //! tell. Everything said comes from `recab status --json` (`relation`,
-//! `changes`). Recipe looks before anything is locked, where it can ask, and
-//! again under the locks, after `recab other-prepare`.
+//! `changes`). A pause recab would call for without having looked at files
+//! changed by hand is decided by `recab changes` instead. Recipe looks before
+//! anything is locked, where it can ask, and again under the locks, after
+//! `recab other-prepare`.
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -281,8 +283,30 @@ fn answer() -> Result<String> {
         .map_err(|_| anyhow::anyhow!("cannot read the answer"))??)
 }
 
-/// Before any lock, so a person who answers does not hold up `recab copy` or
-/// `recab combine` elsewhere: whether the change was consented to. On a
+/// Where `status` calls for a pause and files changed by hand were not looked
+/// at: recab's status after `recab changes`. None otherwise, and when that
+/// check fails. Called with recab's lock held.
+pub(super) fn compare(status: &Value) -> Result<Option<Value>> {
+    let Some(behind) = pause(status).filter(|behind| !behind.facts.by_hand_checked) else {
+        return Ok(None);
+    };
+    eprintln!(
+        "Comparing roots {} and {}, files changed by hand included...",
+        behind.facts.running_root, behind.facts.other_root
+    );
+    match super::recab_lock::changes() {
+        Ok(checked) => Ok(Some(checked)),
+        // A stop is not a failed check.
+        Err(_) => {
+            levitate_recipe::bin_support::check_stop()?;
+            Ok(None)
+        }
+    }
+}
+
+/// Before any question, so a person who answers does not hold up `recab copy`
+/// or `recab combine` elsewhere (recab's lock is held for [`compare`] only):
+/// whether the change was consented to. On a
 /// terminal the person is asked; elsewhere the pause ends the command. False
 /// when there is nothing to pause for, or recab's status cannot be read yet:
 /// [`check`] looks again under the locks.
@@ -290,12 +314,26 @@ pub(super) fn ask(cli: &Cli) -> Result<bool> {
     if cli.command.without_copy() {
         return Ok(true);
     }
-    let Some(mut behind) = super::system_route::recab_status()
-        .ok()
-        .and_then(|status| pause(&status))
-    else {
+    let Ok(status) = super::system_route::recab_status() else {
         return Ok(false);
     };
+    let Some(mut behind) = pause(&status) else {
+        return Ok(false);
+    };
+    if !behind.facts.by_hand_checked {
+        let checked = match super::recab_lock::recab_lock(true) {
+            Ok(_) => compare(&status),
+            // Who may not take the lock cannot check either.
+            Err(_) => levitate_recipe::bin_support::check_stop().map(|()| None),
+        };
+        super::recab_lock::release();
+        if let Some(checked) = checked? {
+            match pause(&checked) {
+                Some(found) => behind = found,
+                None => return Ok(false),
+            }
+        }
+    }
     let person = std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && !cli.json

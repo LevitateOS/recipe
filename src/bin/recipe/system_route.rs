@@ -2639,6 +2639,20 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
         root_route(cli, &booted, "running", recipe)?;
         return Ok(true);
     }
+    // A change that was cut off is finished first: `recab other-prepare` and
+    // the pause are about a whole other root. Then the pause, if one is due,
+    // rests on a full check.
+    let mut cut_off = false;
+    if !reporting {
+        let mut status = recab_status()?;
+        if status["unfinished"] == "recipe" {
+            cut_off = finish_cut_off(cli)?;
+            status = recab_status()?;
+        }
+        if !consented {
+            behind::compare(&status)?;
+        }
+    }
     let prepared = if !reporting && takes(cli) {
         super::recab_lock::other_prepare()?
     } else {
@@ -2727,13 +2741,25 @@ fn route_system(cli: &mut Cli) -> Result<bool> {
                     "{package} was in the other root and is gone, and writing it again failed: {why}\nThe system change you asked for was not made."
                 );
             }
-            let rewrote = rewrote || finished;
+            let rewrote = rewrote || cut_off || finished;
             if !forget_waiting(cli, &roots, rewrote)? {
                 change(cli, &Site::other(&roots), Some(&roots), rewrote)?
             }
         }
     }
     Ok(true)
+}
+
+/// recab knows of a Recipe change into the other root that was cut off: finish
+/// or undo it, as [`recover_first`] does, and tell recab the root is whole,
+/// also when no journal was left. True as there. What it leaves to do (the
+/// root's effects) is marked in that root, for whichever change comes next.
+fn finish_cut_off(cli: &Cli) -> Result<bool> {
+    let roots = roots()?;
+    system::share_accounts(&roots.booted, &roots.other_name);
+    let _marks = super::recab_lock::WriteMarks::new();
+    super::recab_lock::before_write()?;
+    recover_first(cli, &Site::other(&roots))
 }
 
 /// Whether the running system has something to do for this change, which is

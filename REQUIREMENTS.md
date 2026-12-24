@@ -114,10 +114,15 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
 - Before `install`, `update` or `remove` reads the other root, Recipe runs `recab
   other-prepare --json`, which makes that root a copy of the running system when
   it is only behind it, and shows its note. Everything is read after it. A stop is
-  passed on to recab; after a stop or a failure there Recipe writes nothing.
+  passed on to recab; after a stop or a failure there the change is not begun.
   Reports never run it, nor does a change whose every name the running system
   cannot resolve. `apply-release` does not: `recab update`, which runs it, has made
   the copy, and an interrupted release is finished in the root as it is.
+- When `unfinished` in `recab status --json` is `recipe`, a change first
+  finishes or undoes the cut-off one, between `recab other-check` and `recab
+  other-written` (also when no journal is left), and only then comes to
+  `recab other-prepare` and the pause. The root's effects that this owes stay
+  marked in that root also when the command ends at the pause.
 - When nothing was copied and the other root lacks changes of the running one,
   `--system install`, `update` and `remove` (also the implicit system route)
   pause: `relation` in `recab status --json` is `behind` with `copy_when.mode`
@@ -125,7 +130,13 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   There is no pause when `recab other-prepare` copied, while the booted root is
   not the boot default, or while `unfinished` is set (recab's own rules answer).
   Recipe looks before it takes any lock, and again under the locks right after
-  `recab other-prepare`, before anything is settled, recovered or written. It
+  `recab other-prepare`, before anything is settled or written for this change.
+  A pause that `recab status` would call for with `by_hand_checked` not true is
+  decided by the `status` of `recab changes --json` instead: at the first look
+  under recab's lock, held for that check only, and under the locks before
+  `recab other-prepare` when nothing was consented to. One line on stderr says
+  so. When the check fails, the status read before decides; a stop ends the
+  command. `--without-copy` runs no check. It
   says what differs (from recab's `changes`; at most ten entries a list) and the
   ways on: `recab copy` (behind), `recab combine` (both), `recab changes` and
   `recab copy --discard-changes` (unknown), or `--without-copy`. At the first
@@ -180,7 +191,8 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   without Recipe's new line; the next system change adds the account again.
 - Lock order on that route: `/run/lock/recab.lock` (inherited through
   `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock,
-  then `recab other-prepare`, which gets recab's lock.
+  then `recab changes` when a check is due and `recab other-prepare`, which both
+  get recab's lock.
   Reports take neither by waiting and skip settling when one is busy. Writes
   into the other root are bracketed by `recab other-check` and `recab
   other-written` (also after a failed write), both given the lock. recab's

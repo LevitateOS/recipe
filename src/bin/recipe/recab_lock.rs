@@ -14,7 +14,9 @@
 //! write failed part way), so recab knows the other root changed and by whom.
 //!
 //! Before a change reads the other root's receipt, `recab other-prepare` may
-//! make that root a copy of the running one first ([`other_prepare`]).
+//! make that root a copy of the running one first ([`other_prepare`]), and
+//! `recab changes` reads both roots when a pause would rest on a record that
+//! did not look at files changed by hand ([`changes`]).
 //!
 //! The lock file lies under the running root (`RECIPE_BOOTED_ROOT`, `/` by
 //! default; tests name another directory).
@@ -215,22 +217,22 @@ fn words(out: &std::process::Output) -> String {
     }
 }
 
-/// Before a change of programs reads anything of the other root: `recab
-/// other-prepare` makes that root a copy of the running system when it is only
-/// behind it; the caller shows its note. Called with recab's lock and the change
-/// lock held. A stop is passed on to recab. After a stop or a failure Recipe
-/// writes nothing.
-pub(super) fn other_prepare() -> Result<Prepared> {
+/// Run `recab VERB --json` to its end, with the lock this process holds, in a
+/// process group of its own. A stop is passed on to it and then ends the
+/// command.
+fn run(verb: &str) -> Result<std::process::Output> {
     levitate_recipe::bin_support::check_stop()?;
     let child = recab()
-        .args(["other-prepare", "--json"])
+        .args([verb, "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         // A Ctrl-C reaches it once, through this process.
         .process_group(0)
         .spawn()
-        .context("cannot run recab other-prepare before the change; nothing was changed")?;
+        .with_context(|| {
+            format!("cannot run recab {verb} before the change; nothing was changed")
+        })?;
     let pid = child.id() as libc::pid_t;
     let finished = std::thread::spawn(move || child.wait_with_output());
     let mut told = false;
@@ -244,10 +246,36 @@ pub(super) fn other_prepare() -> Result<Prepared> {
     }
     let out = finished
         .join()
-        .map_err(|_| anyhow::anyhow!("lost recab other-prepare"))?
-        .context("waiting for recab other-prepare")?;
+        .map_err(|_| anyhow::anyhow!("lost recab {verb}"))?
+        .with_context(|| format!("waiting for recab {verb}"))?;
     levitate_recipe::bin_support::check_stop()
-        .context("stopped before the system change; Recipe wrote nothing")?;
+        .context("stopped before the system change; it was not begun")?;
+    Ok(out)
+}
+
+/// `recab changes`: both roots read, files changed by hand included. Returns
+/// its `status`, which is `recab status --json` after that check. Called with
+/// recab's lock held.
+pub(super) fn changes() -> Result<serde_json::Value> {
+    let out = run("changes")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "recab changes failed: {}",
+        words(&out)
+    );
+    let mut answer: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("recab changes did not print JSON")?;
+    let status = answer["status"].take();
+    anyhow::ensure!(status.is_object(), "recab changes gave no status");
+    Ok(status)
+}
+
+/// Before a change of programs reads anything of the other root: `recab
+/// other-prepare` makes that root a copy of the running system when it is only
+/// behind it; the caller shows its note. Called with recab's lock and the change
+/// lock held. After a stop or a failure the change is not begun.
+pub(super) fn other_prepare() -> Result<Prepared> {
+    let out = run("other-prepare")?;
     if !out.status.success() {
         // With --json recab ends a failure with one JSON line.
         let said = words(&out);

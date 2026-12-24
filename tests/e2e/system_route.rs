@@ -65,8 +65,10 @@ fn build(src, out) {
 
 /// The recab stand-in. Every answer recab gives Recipe on this route, with
 /// what must hold at each mark appended to `RECIPE_TEST_RECAB_LOG`:
-/// `other-prepare` before anything is read of the other root (it copies or
-/// fails as `RECIPE_TEST_PREPARE` says), `other-check` before the first write (the file is absent), `other-written`
+/// `changes` when a pause would rest on an unchecked record (its status is
+/// `RECIPE_TEST_STATUS_CHECKED`, and it fails without one), `other-prepare`
+/// before anything is read of the other root (it copies or fails as
+/// `RECIPE_TEST_PREPARE` says), `other-check` before the first write (the file is absent), `other-written`
 /// after the last (present). `fd9` is the descriptor Recipe passes the shared
 /// lock on, and `change-lock` is Recipe's own change lock, free or held.
 const RECAB: &str = r#"#!/bin/sh
@@ -77,17 +79,29 @@ command -v flock >/dev/null 2>&1 || {
     echo "recab stand-in: precondition: flock (util-linux) is not on PATH" >&2
     exit 70
 }
-case "$1" in
-status)
-    # What it says once other-prepare has run, when that differs.
+# An other-check that no other-written followed: a change was cut off.
+cut_off() {
+    [ "$(grep -E '^other-(check|written) ' "$RECIPE_TEST_RECAB_LOG" 2>/dev/null | tail -n 1 | cut -d' ' -f1)" = other-check ]
+}
+status() {
+    # What it says once changes or other-prepare has run, when that differs.
+    if [ -n "$RECIPE_TEST_STATUS_CHECKED" ] && grep -q '^changes ' "$RECIPE_TEST_RECAB_LOG" 2>/dev/null; then
+        RECIPE_TEST_STATUS_EXTRA=$RECIPE_TEST_STATUS_CHECKED
+    fi
     if [ -n "$RECIPE_TEST_STATUS_AFTER" ] && grep -q '^other-prepare ' "$RECIPE_TEST_RECAB_LOG" 2>/dev/null; then
         RECIPE_TEST_STATUS_EXTRA=$RECIPE_TEST_STATUS_AFTER
     fi
-    printf '{"booted":"%s","other":"%s","other_mount":"%s"%s}\n' \
+    unfinished=
+    if cut_off; then unfinished=',"unfinished":"recipe"'; fi
+    printf '{"booted":"%s","other":"%s","other_mount":"%s"%s%s}\n' \
         "$RECIPE_TEST_BOOTED_NAME" "$RECIPE_TEST_OTHER_NAME" "$RECIPE_TEST_OTHER_MOUNT" \
-        "$RECIPE_TEST_STATUS_EXTRA"
+        "$RECIPE_TEST_STATUS_EXTRA" "$unfinished"
+}
+case "$1" in
+status)
+    status
     ;;
-other-prepare|other-check|other-written)
+changes|other-prepare|other-check|other-written)
     fd9=none
     if [ -e /proc/self/fd/9 ]; then fd9=$(readlink /proc/self/fd/9); fi
     # Recipe's own change lock: `missing` when the lock file is not there or
@@ -107,10 +121,19 @@ other-prepare|other-check|other-written)
     if [ -e "$RECIPE_TEST_WRITTEN_PATH" ]; then written=present; fi
     printf '%s fd9=%s change-lock=%s write=%s\n' "$1" "$fd9" "$change" "$written" \
         >> "$RECIPE_TEST_RECAB_LOG"
-    if [ "$1" = other-check ]; then
+    if [ "$1" = changes ]; then
+        if [ "$2" != --json ]; then exit 64; fi
+        if [ -z "$RECIPE_TEST_STATUS_CHECKED" ]; then
+            echo '{"schema_version":1,"class":null,"code":1,"message":"cannot read root B (stand-in)"}' >&2
+            exit 1
+        fi
+        printf '{"status":%s}\n' "$(status)"
+    elif [ "$1" = other-check ]; then
         echo "recab: root $RECIPE_TEST_OTHER_NAME was changed by hand since 2026-12-07T09:00:00Z (stand-in)"
     elif [ "$1" = other-prepare ]; then
         if [ "$2" != --json ]; then exit 64; fi
+        # As recab: a change that was cut off is Recipe's to finish.
+        if cut_off; then RECIPE_TEST_PREPARE=; fi
         case "$RECIPE_TEST_PREPARE" in
         copy)
             rm -rf "${RECIPE_TEST_OTHER_MOUNT:?}/usr"
@@ -228,6 +251,7 @@ impl Fixture {
             .env_remove("RECIPE_TEST_PREPARE")
             .env("RECIPE_TEST_STATUS_EXTRA", "")
             .env("RECIPE_TEST_STATUS_AFTER", "")
+            .env("RECIPE_TEST_STATUS_CHECKED", "")
             .current_dir(&self.base)
             .env("HOME", &self.base)
             .env("XDG_DATA_HOME", self.base.join("data"))
@@ -818,7 +842,19 @@ fn a_change_pauses_when_the_other_root_lacks_something_and_writes_nothing() {
             "--stop-on-stdin-close",
         ];
         args.extend(json_output.iter().map(String::as_str));
-        let output = run_with(&f, &behind, &args);
+        // Standard input stays open as a front end holds it: closed, it asks
+        // for a stop.
+        let mut child = f
+            .command(&args)
+            .env("RECIPE_TEST_STATUS_EXTRA", &behind)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cannot start recipe");
+        let held = child.stdin.take();
+        let output = child.wait_with_output().expect("cannot wait for recipe");
+        drop(held);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert_eq!(output.status.code(), Some(21), "{args:?}: {stderr}");
         let failed = stderr
@@ -838,11 +874,10 @@ fn a_change_pauses_when_the_other_root_lacks_something_and_writes_nothing() {
             assert!(!go_on.contains(gone), "{message}");
         }
     }
+    assert!(!f.marks().is_empty(), "the check was not tried");
     assert!(!f.written.exists(), "the change was written");
     assert!(
-        f.marks()
-            .iter()
-            .all(|line| line.starts_with("other-prepare ")),
+        f.marks().iter().all(|line| line.starts_with("changes ")),
         "a write was marked: {:?}",
         f.marks()
     );
@@ -857,6 +892,11 @@ fn without_copy_goes_on_and_other_relations_do_not_pause() {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_success(&output);
     assert!(f.written.is_file(), "{stderr}");
+    assert!(
+        f.marks().iter().all(|line| !line.starts_with("changes ")),
+        "--without-copy ran the check: {:?}",
+        f.marks()
+    );
     assert!(
         stderr.contains("recipe: warning: Root B does not have everything"),
         "{stderr}"
@@ -893,6 +933,167 @@ fn without_copy_goes_on_and_other_relations_do_not_pause() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("belongs to system changes"), "{stderr}");
+}
+
+/// `status` (from [`apart`]) as recab gives it after a full check.
+fn checked(status: String) -> String {
+    status.replace(r#""by_hand_checked":false"#, r#""by_hand_checked":true"#)
+}
+
+/// The marks' verbs, in the order they ran.
+fn verbs(f: &Fixture) -> Vec<String> {
+    f.marks()
+        .iter()
+        .map(|line| line.split(' ').next().unwrap().to_owned())
+        .collect()
+}
+
+/// Cut `install demo` off at `at` (`RECIPE_TEST_ABORT_AT`).
+fn cut_off_install(f: &Fixture, at: &str) {
+    let output = f
+        .command(&["install", "demo"])
+        .env("RECIPE_TEST_ABORT_AT", at)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(86),
+        "the change was not cut off (build with --features test-hooks):\n{stderr}"
+    );
+    // Keep only the stand-in's line of the write that was cut off.
+    let check = f
+        .marks()
+        .into_iter()
+        .rfind(|line| line.starts_with("other-check "))
+        .expect("the cut-off change ran no other-check");
+    std::fs::write(&f.log, check + "\n").unwrap();
+}
+
+#[test]
+fn a_cut_off_change_is_finished_before_the_pause() {
+    let f = Fixture::new();
+    f.recipe("second", "1.0", "two");
+    cut_off_install(&f, "committing:1");
+    let mut changes = running_got();
+    changes.push(change("B", "demo", "installed", "", "1.0"));
+    let both = apart("both", "before-change", serde_json::json!(changes));
+    let output = f
+        .command(&["install", "second"])
+        .env("RECIPE_TEST_STATUS_EXTRA", &both)
+        .env("RECIPE_TEST_STATUS_CHECKED", checked(both.clone()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(21), "{stderr}");
+    assert!(stderr.contains("each have changes"), "{stderr}");
+    assert_eq!(f.held(&f.other), ["demo 1.0"], "{stderr}");
+    assert_eq!(f.waiting(), ["install demo"]);
+    assert_eq!(
+        verbs(&f),
+        [
+            "other-check",
+            "other-check",
+            "other-written",
+            "changes",
+            "other-prepare"
+        ],
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_cut_off_change_leaves_a_root_that_is_only_behind_to_be_copied() {
+    let f = Fixture::new();
+    // The booted root has a program the other one lacks: it is behind.
+    f.recipe("base-tool", "1.0", "tool");
+    f.run(&["install", "base-tool"]);
+    f.copy(&f.other, &f.booted);
+    std::fs::remove_dir_all(f.other.join("usr")).unwrap();
+    std::fs::remove_file(f.base.join("data/recipe/other-root.json")).unwrap();
+    // Cut off before the commit point: undone, so B has nothing of its own.
+    cut_off_install(&f, "staging:1");
+    let behind = apart("behind", "before-change", serde_json::json!(running_got()));
+    let output = f
+        .command(&["install", "demo"])
+        .env("RECIPE_TEST_STATUS_EXTRA", behind)
+        .env("RECIPE_TEST_PREPARE", "copy")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_success(&output);
+    assert_eq!(f.held(&f.other), ["base-tool 1.0", "demo 1.0"], "{stderr}");
+    assert_eq!(
+        verbs(&f),
+        [
+            "other-check",
+            "other-check",
+            "other-written",
+            "other-prepare",
+            "other-check",
+            "other-written"
+        ],
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_record_that_did_not_look_at_hand_changes_is_checked_before_a_pause() {
+    // A file of B changed by hand and since restored: B is only behind.
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.booted.join("usr")).unwrap();
+    let mut changes = running_got();
+    changes.push(change("B", "htop", "installed", "", "3.4"));
+    let both = apart("both", "before-change", serde_json::json!(changes));
+    let behind = apart("behind", "before-change", serde_json::json!(running_got()));
+    let output = f
+        .command(&["install", "demo"])
+        .env("RECIPE_TEST_STATUS_EXTRA", &both)
+        .env("RECIPE_TEST_STATUS_CHECKED", checked(behind))
+        .env("RECIPE_TEST_PREPARE", "copy")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_success(&output);
+    assert!(
+        stderr.contains("Comparing roots A and B, files changed by hand included..."),
+        "{stderr}"
+    );
+    let marks = f.marks();
+    assert!(
+        marks[0].starts_with("changes fd9=")
+            && marks[0].contains("/run/lock/recab.lock ")
+            && !marks[0].contains("change-lock=held"),
+        "the check gets recab's lock and no change lock: {marks:?}"
+    );
+    assert_eq!(
+        verbs(&f),
+        ["changes", "other-prepare", "other-check", "other-written"],
+        "{stderr}"
+    );
+
+    // Waiting days, B changed by hand since the last check: not only behind.
+    let f = Fixture::new();
+    let first = apart("behind", "days", serde_json::json!(running_got()));
+    let found = apart("both", "days", serde_json::json!(changes));
+    let output = f
+        .command(&["install", "demo"])
+        .env("RECIPE_TEST_STATUS_EXTRA", first)
+        .env("RECIPE_TEST_STATUS_CHECKED", checked(found))
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(21), "{stderr}");
+    assert!(!stderr.contains("were not checked"), "{stderr}");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let facts = &answer["failure"]["other_root_behind"];
+    assert_eq!(facts["relation"], "both", "{answer}");
+    assert_eq!(facts["combine"], "recab combine", "{answer}");
+    assert_eq!(facts["copy"], serde_json::Value::Null, "{answer}");
+    assert_eq!(facts["by_hand_checked"], true, "{answer}");
+    assert_eq!(verbs(&f), ["changes"], "{stderr}");
+    assert!(!f.other.join("usr").exists(), "the other root was written");
 }
 
 /// The full check of `recab other-prepare` can find changes the first look
