@@ -24,10 +24,21 @@ pub(super) fn copy_kernel_recipes(recipes: &Path) {
 }
 
 /// The kernel.release a variant's pin in `kernel/metadata.rhai` builds
-/// (`<version>-<target>`), read from the copied recipe so the tests follow a
+/// (`<version>-<target>[-<build>]`), read from the copied recipe so the tests follow a
 /// kernel bump.
 pub(super) fn kernel_release(recipes: &Path, target: &str) -> String {
-    format!("{}-{target}", kernel_version(recipes, target))
+    let build = kernel_build(recipes, target).map_or(String::new(), |build| format!("-{build}"));
+    format!("{}-{target}{build}", kernel_version(recipes, target))
+}
+
+/// The `build: N` of `target`'s pin block, read up to that block's closing brace.
+fn kernel_build(recipes: &Path, target: &str) -> Option<String> {
+    let text = std::fs::read_to_string(recipes.join("kernel/metadata.rhai")).unwrap();
+    let pin = text.find(&format!("{target}: #{{"))?;
+    let block = &text[pin..pin + text[pin..].find('}')?];
+    let marker = "build: ";
+    let start = block.find(marker)? + marker.len();
+    Some(block[start..].split(',').next()?.trim().to_owned())
 }
 
 fn kernel_version(recipes: &Path, target: &str) -> String {
