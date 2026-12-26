@@ -437,3 +437,66 @@ fn hidden_command_is_told_and_listed() {
         "{installed}"
     );
 }
+
+/// What a program writes into its own package folder is not the package: the
+/// next change of the store leaves it out, says so and succeeds. A recorded
+/// file that is gone still stops the change.
+#[test]
+fn files_a_program_wrote_into_its_package_do_not_stop_a_change() {
+    let (_dir, recipes) = create_test_env();
+    package_recipe(
+        &recipes,
+        "tool",
+        r##"    mkdir(join_path(out, "bin"));
+    write_file(join_path(out, "bin/tool"), "#!/bin/sh\necho tool\n");
+    chmod(join_path(out, "bin/tool"), 0o755);
+    mkdir(join_path(out, "lib/tool/empty"));"##,
+    );
+    plain_recipe(&recipes, "base");
+    plain_recipe(&recipes, "other");
+    assert_success(&install(&recipes, "tool"));
+
+    let package = || profile(&recipes).join(".packages/tool");
+    let recorded = receipt(&recipes)["packages"]["tool"].clone();
+    std::fs::write(package().join("bin/tool.stamp"), "created today").unwrap();
+    std::fs::create_dir(package().join("cache")).unwrap();
+    std::fs::write(package().join("cache/data"), "cached").unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", package().join("lib/tool/host")).unwrap();
+
+    let output = install(&recipes, "base");
+    assert_success(&output);
+    let said = stderr_of(&output);
+    for name in [
+        "tool did not install it",
+        "bin/tool.stamp",
+        "cache/data",
+        "lib/tool/host",
+    ] {
+        assert!(said.contains(name), "{name} is not named: {said}");
+    }
+    assert!(package().join("bin/tool").is_file());
+    assert!(package().join("lib/tool/empty").is_dir());
+    for left in ["bin/tool.stamp", "cache", "lib/tool/host"] {
+        assert!(
+            std::fs::symlink_metadata(package().join(left)).is_err(),
+            "{left} was carried over"
+        );
+    }
+    assert_eq!(receipt(&recipes)["packages"]["tool"], recorded);
+
+    // Removal works with such a file too.
+    std::fs::write(package().join("bin/tool.stamp"), "created again").unwrap();
+    assert_success(&recipe(&recipes, &["remove", "base"]));
+
+    std::fs::remove_file(package().join("bin/tool")).unwrap();
+    let output = install(&recipes, "other");
+    assert!(
+        !output.status.success(),
+        "a lost package file went unnoticed"
+    );
+    assert!(
+        stderr_of(&output).contains("no longer match the receipt for tool"),
+        "{}",
+        stderr_of(&output)
+    );
+}

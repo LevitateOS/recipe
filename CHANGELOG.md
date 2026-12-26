@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-26
+
+### Fixed
+
+- A file that a program writes into its own package folder no longer stops every later install, update and removal. wasm-pack, for one, writes `wasm-pack.stamp` next to its program, and the next install of anything failed with "package command is not executable: bin/wasm-pack.stamp". Such a file is not in the receipt, so it is not carried into the new profile, and Recipe names it. A file the receipt records that is missing or changed still stops the change.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

@@ -811,7 +811,7 @@ fn copy_existing(root: &Path, active: &Active, pending: &Path, omit: Option<&str
         let files = copy_package(
             &source,
             &destination,
-            Placing::Link,
+            Placing::Link(&package.files),
             active.schema >= LINK_SCHEMA,
         )?;
         ensure!(
@@ -824,10 +824,12 @@ fn copy_existing(root: &Path, active: &Active, pending: &Path, omit: Option<&str
 
 /// How [`copy_package`] places each file.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Placing {
+enum Placing<'a> {
     /// From the active generation: hard links to its immutable files, and
-    /// its symlinks made again (`symlinkat`).
-    Link,
+    /// its symlinks made again (`symlinkat`). Only the files its receipt
+    /// records (these) are the package: a program may have written others
+    /// next to itself (a cache, a stamp), which are left out and reported.
+    Link(&'a [PackageFile]),
     /// From a publication: moved (renamed) into the generation, read-only;
     /// copied (a link made again) where the two are on different filesystems.
     Move,
@@ -890,6 +892,28 @@ fn check_link(package: &Path, relative: &str, target: &Path) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// Say which files in an installed package's folder are not the package's and
+/// are therefore not in the new generation.
+fn report_left_out(package: &Path, left_out: &[PathBuf]) {
+    const NAMED: usize = 3;
+    if left_out.is_empty() {
+        return;
+    }
+    let mut names = left_out
+        .iter()
+        .take(NAMED)
+        .map(|path| format!("{path:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if left_out.len() > NAMED {
+        names.push_str(&format!(" and {} more", left_out.len() - NAMED));
+    }
+    crate::diagnostics::diag!(
+        "recipe: note: not kept, because {} did not install it: {names} (a program wrote it into the package's own folder)",
+        package.file_name().unwrap_or_default().to_string_lossy()
+    );
+}
+
 /// Package outputs deliberately expose a small install surface. No device,
 /// special permission, arbitrary host path or activation script crosses this
 /// boundary, and no program in the publication is executed here. A symlink
@@ -899,7 +923,7 @@ fn check_link(package: &Path, relative: &str, target: &Path) -> Result<String> {
 fn copy_package(
     source: &Path,
     destination: &Path,
-    placing: Placing,
+    placing: Placing<'_>,
     links: bool,
 ) -> Result<Vec<PackageFile>> {
     let metadata = fs::symlink_metadata(source)?;
@@ -908,6 +932,11 @@ fn copy_package(
         metadata.mode() & 0o6000 == 0,
         "package output directory has setuid/setgid permissions"
     );
+    let recorded: Option<BTreeSet<&Path>> = match placing {
+        Placing::Link(files) => Some(files.iter().map(|file| Path::new(&file.path)).collect()),
+        Placing::Move => None,
+    };
+    let mut left_out = Vec::new();
     let mut entries = Vec::new();
     for entry in walkdir::WalkDir::new(source)
         .follow_links(false)
@@ -917,6 +946,22 @@ fn copy_package(
         crate::cancellation::check()?;
         let entry = entry?;
         let relative = entry.path().strip_prefix(source)?.to_path_buf();
+        // The receipt names no folders, so one is kept (the package may have
+        // shipped it empty) wherever a package may have folders at all.
+        if let Some(recorded) = &recorded
+            && !recorded.contains(relative.as_path())
+        {
+            if !entry.file_type().is_dir() {
+                left_out.push(relative);
+                continue;
+            }
+            if !["bin", "share", "lib"]
+                .iter()
+                .any(|top| relative.starts_with(top))
+            {
+                continue;
+            }
+        }
         let relative_text = relative
             .to_str()
             .context("package paths must be UTF-8")?
@@ -968,6 +1013,7 @@ fn copy_package(
         }
         entries.push((entry.into_path(), relative, relative_text, metadata, link));
     }
+    report_left_out(destination, &left_out);
     create_directory(destination)?;
     let mut files = Vec::new();
     let mut placed = Vec::new();
@@ -976,7 +1022,7 @@ fn copy_package(
         let output = destination.join(&relative);
         if let Some(target) = &link {
             match placing {
-                Placing::Link => symlink(target, &output)?,
+                Placing::Link(_) => symlink(target, &output)?,
                 Placing::Move => match fs::rename(&path, &output) {
                     Ok(()) => {}
                     Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
@@ -1010,7 +1056,7 @@ fn copy_package(
             0o444
         };
         match placing {
-            Placing::Link => {
+            Placing::Link(_) => {
                 fs::hard_link(&path, &output)?;
                 ensure!(
                     fs::symlink_metadata(&output)?.is_file(),
