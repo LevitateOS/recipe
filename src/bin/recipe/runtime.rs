@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use super::cli::{Cli, RuntimeCommands, StageArgs};
 
 const PROFILE: &str = include_str!("../../../data/profile.sh");
+const ENVIRONMENT: &str = include_str!("../../../data/environment.conf");
 const SUDOERS: &str = include_str!("../../../data/sudoers-recipe-ginux");
 const OFFICIAL_SOURCE: &str = "files = \"https://raw.githubusercontent.com/LevitateOS/recipes/{rev}/{path}\"\nbranch = \"master\"\n";
 
@@ -692,6 +693,11 @@ fn stage(stage: &Stage<'_>) -> Result<()> {
     put(
         &root.join("etc/profile.d/recipe.sh"),
         profile.as_bytes(),
+        0o644,
+    )?;
+    put(
+        &base.join("lib/environment.d/50-recipe.conf"),
+        ENVIRONMENT.as_bytes(),
         0o644,
     )?;
     let sudoers_path = under_root(runtime::SUDOERS);

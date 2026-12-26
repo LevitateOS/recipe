@@ -61,7 +61,9 @@ pub const SYSTEM_BIN: [&str; 6] = [
     "bin",
 ];
 
+mod desktop;
 mod history;
+pub use desktop::{NotConnected, full_paths_in_output};
 pub use history::HistoryEntry;
 
 /// An active package, recorded alongside the profile that exposes its files.
@@ -234,10 +236,18 @@ impl PackageStore {
                 .context("missing active generation")?,
         );
         let payload = generation.join(PACKAGES).join(name);
+        let all = commands(active.packages.values());
+        let own = commands([package]);
+        let bin = self.root.canonicalize()?.join("profile/bin");
+        let commands = desktop::Commands {
+            bin: &bin,
+            own: &own,
+            all: &all,
+        };
         for entry in &package.files {
             let file = entry.path.as_str();
             let relative = Path::new(file);
-            let bases: &[&PathBuf] = if private(file) {
+            let bases: &[&PathBuf] = if private(file) || desktop::database(file) {
                 &[&payload]
             } else {
                 &[&generation, &payload]
@@ -274,11 +284,19 @@ impl PackageStore {
                     "installed command is not executable: {file}"
                 );
             }
-            ensure!(
-                private(file)
-                    || fs::read_link(generation.join(relative))? == profile_link_target(name, file),
-                "active package link was changed: {file}"
-            );
+            if private(file) || desktop::database(file) {
+                continue;
+            }
+            // An entry with its full path is a file of the profile; a profile
+            // from before 0.4.2 has a link to every entry, and is made again.
+            let shown = generation.join(relative);
+            let intact = match desktop::entry(&payload, file, &commands)? {
+                Some(text) => {
+                    fs::symlink_metadata(&shown)?.is_file() && fs::read(&shown)? == text.as_bytes()
+                }
+                None => fs::read_link(&shown)? == profile_link_target(name, file),
+            };
+            ensure!(intact, "active package link was changed: {file}");
         }
         Ok(package.clone())
     }
@@ -361,6 +379,10 @@ impl PackageStore {
             active.schema,
             active.target.as_deref(),
         )?;
+        desktop::tell_desktop(
+            &self.profile_path(),
+            installed.files.iter().map(|file| file.path.as_str()),
+        );
         history::record(
             &root,
             HistoryEntry::new(
@@ -394,6 +416,10 @@ impl PackageStore {
             active.schema,
             active.target.as_deref(),
         )?;
+        desktop::tell_desktop(
+            &self.profile_path(),
+            removed.files.iter().map(|file| file.path.as_str()),
+        );
         history::record(
             &root,
             HistoryEntry::new(
@@ -434,6 +460,14 @@ impl PackageStore {
             .map(|command| (package.name.clone(), command.to_owned()))
             .collect();
         hidden_commands(Path::new("/"), &commands)
+    }
+
+    /// The files of `package` that have no effect in a profile.
+    pub fn not_connected(&self, package: &InstalledPackage) -> Vec<NotConnected> {
+        desktop::not_connected(
+            &package.name,
+            package.files.iter().map(|file| file.path.as_str()),
+        )
     }
 
     fn lock(&self) -> Result<(PathBuf, File)> {
@@ -492,6 +526,15 @@ fn valid_name(name: &str) -> Result<()> {
 /// linked nowhere, so two packages never meet over it.
 fn private(file: &str) -> bool {
     file.starts_with("lib/")
+}
+
+/// The commands `packages` put into the profile's `bin`.
+fn commands<'a>(packages: impl IntoIterator<Item = &'a InstalledPackage>) -> BTreeSet<&'a str> {
+    packages
+        .into_iter()
+        .flat_map(|package| &package.files)
+        .filter_map(|file| file.path.strip_prefix("bin/"))
+        .collect()
 }
 
 fn valid_file(path: &str) -> Result<()> {
@@ -1125,7 +1168,11 @@ fn finish_generation(
 ) -> Result<()> {
     let mut owners = BTreeMap::<&str, &str>::new();
     for (name, package) in &packages {
-        for file in package.files.iter().filter(|file| !private(&file.path)) {
+        for file in package
+            .files
+            .iter()
+            .filter(|file| !private(&file.path) && !desktop::database(&file.path))
+        {
             if let Some(other) = owners.insert(&file.path, name) {
                 bail!(
                     "package file conflict: {} is provided by both {other} and {name}",
@@ -1147,22 +1194,43 @@ fn finish_generation(
             }
         }
     }
+    let all = commands(packages.values());
+    let bin = root.join("profile/bin");
+    let mut exposed = BTreeSet::new();
     for (name, package) in &packages {
+        let own = commands([package]);
+        let commands = desktop::Commands {
+            bin: &bin,
+            own: &own,
+            all: &all,
+        };
         for file in package.files.iter().filter(|file| !private(&file.path)) {
             let file = file.path.as_str();
+            // Of a database that several packages ship, the first stands
+            // until the profile's own is made.
+            if !exposed.insert(file) {
+                continue;
+            }
             let destination = pending.path().join(file);
             let parent = destination.parent().context("package file has no parent")?;
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o755)
                 .create(parent)?;
-            // The generated profile only links into its own immutable package
-            // snapshots. Directory/file conflicts fail before profile activation.
+            let package = pending.path().join(PACKAGES).join(name);
+            if let Some(text) = desktop::entry(&package, file, &commands)? {
+                desktop::write(&destination, &text)
+                    .with_context(|| format!("cannot expose package file {file}"))?;
+                continue;
+            }
+            // Everything else in the profile only links into its own immutable
+            // package snapshots. Directory/file conflicts fail before profile activation.
             symlink(profile_link_target(name, file), &destination).with_context(|| {
                 format!("cannot expose package file {file}; conflicting file or directory")
             })?;
         }
     }
+    desktop::databases(pending.path(), &exposed)?;
     // Written back in the schema the store was found in (the two-release
     // rule): never schema 2 into a store that was schema 1.
     let mut receipt = serde_json::to_value(&Receipt {

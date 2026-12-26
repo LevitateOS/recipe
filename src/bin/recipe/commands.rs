@@ -1395,8 +1395,18 @@ fn activate_published(
             eprintln!("{}", found.notice("recipe remove"));
         }
     }
+    // The same for a file that has no effect in a profile.
+    let not_connected = store.not_connected(&installed);
+    for found in &not_connected {
+        if events {
+            eprintln!("{}", found.event());
+        } else {
+            eprintln!("{}", found.notice());
+        }
+    }
     result["activation"] = serde_json::json!({"name": installed.name, "version": installed.version,
-        "profile": profile, "bin": profile.join("bin"), "hidden": hidden});
+        "profile": profile, "bin": profile.join("bin"), "hidden": hidden,
+        "not_connected": not_connected});
     let bin = profile.join("bin");
     if !std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|p| p == bin))
     {

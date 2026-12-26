@@ -749,6 +749,34 @@ hard-linked), and the receipt records it as `{"path": "bin/node", "link":
 "../lib/node/bin/node"}`. A profile link to a package's link resolves through
 it.
 
+#### What the desktop finds
+
+The profile's `share` is on `XDG_DATA_DIRS`, so a package installed for one
+account is found by the desktop as one of the system is. A recipe ships
+upstream's files and does nothing more for it:
+
+| In the package | What Recipe does |
+|---|---|
+| `share/applications/*.desktop`, `share/dbus-1/services/*.service` | The profile shows a copy in which `Exec` (and `TryExec`) name the command by its full path: `Exec=prog %U` or `Exec=/usr/bin/prog %U`, where `bin/prog` is in the package, and the same after `env NAME=VALUE`. Any other command is left as it is. Do not write a path of the profile into it yourself |
+| `MimeType=` in a menu entry | `mimeinfo.cache` of the profile |
+| `share/mime/packages/*.xml` | the MIME database, with this computer's `update-mime-database` |
+| `share/glib-2.0/schemas/*.gschema.xml` | `gschemas.compiled`, with this computer's `glib-compile-schemas` |
+| `share/icons`, `share/fonts`, `share/man`, `share/bash-completion` | linked; nothing to make |
+
+The databases are made anew with every change to the profile. One that a
+package ships (`mimeinfo.cache`, `icon-theme.cache`, `gschemas.compiled`, the
+files `update-mime-database` writes) stays in the package.
+
+Files that work only at a system path have no effect in a package: systemd
+units, autostart entries, services and rules of the system bus, polkit and udev
+rules, login sessions. Recipe installs the program and says so (the event
+`not_connected`). A program that needs one is a system recipe.
+
+In a root's own profile (`--system` with a `package` output) the entries get
+their full path too, but no database is made: a program for everyone that opens
+file types or links has the output `system`, whose caches the root's effects
+recipe makes.
+
 #### Downloading inside `build` (answer 8)
 
 A recipe that declares no `SOURCES` may download in `build` with `download`,
@@ -1375,7 +1403,7 @@ returned `ctx`.
 | `state` | the program's state after the run |
 | `steps` | per step of this run: `step`, `status` (`done`, `already` when it was done before, `none` when the recipe has no such step) |
 | `outputs` | output name to absolute published path, for a run that built or published; `{}` otherwise. The builder reads this. |
-| `activation` | `{"profile", "bin"}` when a package was activated, else `null` |
+| `activation` | `{"profile", "bin"}` when a package was activated, else `null`; with `not_connected`, the package's files that have no effect in a profile (`package`, `path`, `why`; one per folder) |
 | `kept` | whether the material was kept |
 | `freed_bytes` | bytes deleted by cleanup or remove in this run |
 | `dependencies` | per dependency that ran: `name`, `state`, `steps` |
@@ -1498,6 +1526,9 @@ With `--machine-events`, one JSON object per line with an `event` field:
   /usr/bin/rg for the system one, or 'recipe remove ripgrep'.` Nothing is
   refused for it. A `--system` change tells the same for the system profile
   of the root it writes, naming `recipe --system remove`.
+- `not_connected`: `package`, `path`, `why`: a file of an installed package has
+  no effect in a profile ("What the desktop finds", section 3.1). Told once per
+  folder, when the package is activated. Nothing is refused for it.
 - `failed`: `recipe`, `step` (null when no step failed) and `reason`; the last
   event of a run that failed. Of a run asked for several, each recipe that
   failed has one, and the last has `recipe` null. (The `refused` field of the downstream launcher's

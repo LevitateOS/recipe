@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-26
+
+### Added
+
+- The desktop finds what is installed for one account: menu entries, icons, file types, links, settings schemas, fonts, shell completions and D-Bus services. `/etc/profile.d/recipe.sh` puts the profiles' `share` folders on `XDG_DATA_DIRS`, and the new `lib/environment.d/50-recipe.conf` does so for systemd's user manager, which starts D-Bus earlier. Both are files of the system, so they come with a system release.
+- Every install, update and removal makes the profile's own databases: `mimeinfo.cache`, the MIME database (with this computer's `update-mime-database`) and the compiled settings schemas (`glib-compile-schemas`). One that a package ships is not shown, so two packages that ship one no longer conflict. A running KDE desktop is told of the change.
+- Recipe says when a package brings a file that has no effect in a profile, such as a systemd unit, an autostart entry or a polkit rule: a line, the event `not_connected`, and `activation.not_connected` in the result.
+
+### Fixed
+
+- A program was not found by one with another `PATH`: a link in the browser did not open the program, so a sign-in that ends with such a link never arrived. Menu entries and D-Bus services in a profile now name their command by its full path. This holds for a root's own profile (`--system`) as well. The package keeps the file it shipped; a profile an earlier Recipe made gets this with the next change.
+
 ## [0.4.1] - 2026-12-26
 
 ### Fixed

@@ -497,6 +497,10 @@ pub fn payloads(result: &serde_json::Value, target: &str) -> Result<Vec<Payload>
             fs::symlink_metadata(&root)?.is_dir(),
             "system output must be a real directory"
         );
+        if !system {
+            let bin = Path::new("/").join(PROFILE).join("bin");
+            crate::packages::full_paths_in_output(&root, &bin)?;
+        }
         if system {
             ensure!(
                 root.join(target::MANIFEST).is_file(),

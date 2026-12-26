@@ -655,7 +655,10 @@ Packages publish regular `bin/COMMAND` and `share/PATH` files, with a name and
 version. The coordinator copies them into an owned profile generation and commits
 the files and installed receipt through one atomic symlink switch. File conflicts,
 symlinks, special files and setuid/setgid payloads fail before switching. No
-activation script executes on the host. Failed acquisition or activation preserves
+activation script executes on the host. Menu entries (`share/applications`) and D-Bus
+services (`share/dbus-1/services`) are the one exception to links: the profile holds a
+copy with the command's full path (docs/recipe-format.md, "What the desktop finds").
+Failed acquisition or activation preserves
 the previous profile. The store keeps exactly one generation: an install, update or
 remove deletes the generation it replaced once the new one is active (after the
 switch and its directory sync), and the next change deletes any generation an
@@ -667,7 +670,8 @@ selects another store. Its `profile/bin` contains active commands; the login pro
 puts on every user's PATH, before the system's folders and in this order: the user's
 own store, the software installed for this computer (`/var/lib/recipe/profile/bin`,
 not on an A/B system), and the booted root's system software
-(`/usr/lib/recipe/profile/bin`). `remove` uses the installed receipt
+(`/usr/lib/recipe/profile/bin`). The `share` folder beside each is on `XDG_DATA_DIRS` in
+the same order. `remove` uses the installed receipt
 without the recipe or runtime. `installed` only reads, so an ordinary user may
 also read a store root owns (`recipe installed --package-root /var/lib/recipe`);
 changing a store still requires owning it. Removed packages disappear from the

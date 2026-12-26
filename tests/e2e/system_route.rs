@@ -775,3 +775,36 @@ fn a_cut_off_change_is_finished_before_the_next_one() {
         "{stderr}"
     );
 }
+
+/// A program of a root's own profile is named by its full path in that root,
+/// so that one with another PATH (a browser that opens a link) starts it.
+#[test]
+fn a_menu_entry_of_the_system_profile_has_its_full_path() {
+    let fixture = Fixture::new();
+    write_recipe(
+        &fixture.recipes,
+        "menu",
+        r##"const RECIPE_API = 1;
+const NEEDS = #{ outputs: #{ "package": "directory" } };
+const PACKAGE = #{ version: "1.0", description: "A menu entry" };
+fn build(src, out) {
+    mkdir(join_path(out, "bin"));
+    write_file(join_path(out, "bin/menu"), "#!/bin/sh\n");
+    chmod(join_path(out, "bin/menu"), 0o755);
+    mkdir(join_path(out, "share/applications"));
+    write_file(join_path(out, "share/applications/menu.desktop"), "[Desktop Entry]\nType=Application\nName=Menu\nExec=menu %u\n");
+}
+"##,
+    );
+    give(&fixture.recipes);
+    fixture.run(&["install", "menu"]);
+    let entry = fixture
+        .other
+        .join("usr/lib/recipe/profile/share/applications/menu.desktop");
+    assert_eq!(
+        std::fs::read_to_string(entry).unwrap(),
+        "[Desktop Entry]\nType=Application\nName=Menu\nExec=/usr/lib/recipe/profile/bin/menu %u\n"
+    );
+    // The root holds what its receipt says.
+    fixture.run(&["install", "menu"]);
+}

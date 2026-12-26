@@ -444,6 +444,8 @@ mod archives;
 mod cli;
 #[path = "e2e/command_options.rs"]
 mod command_options;
+#[path = "e2e/desktop_profile.rs"]
+mod desktop_profile;
 #[path = "e2e/downloads.rs"]
 mod downloads;
 #[path = "e2e/failures.rs"]
