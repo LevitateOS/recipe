@@ -279,6 +279,18 @@ pub fn cleanup(
     Ok(freed)
 }
 
+/// The unfinished part of `recipe cleanup NAME`: delete the publications of
+/// `recipe` that [`storage`] counts under `unfinished`, unless a run holds
+/// the publications. Returns the bytes freed.
+pub fn cleanup_unfinished(state_dir: Option<&Path>, recipe: &Path) -> Result<u64> {
+    let root = crate::retained::state_root(state_dir)?;
+    let name = recipe.file_stem().context("a recipe file has no name")?;
+    Ok(crate::publication::remove_orphans(
+        &root,
+        Some(&name.to_string_lossy()),
+    ))
+}
+
 /// `recipe cleanup` without a name: delete `what` of every program. A
 /// program a run holds is reported and left for later; the others are
 /// cleaned. With [`Material::All`] (or [`Material::Build`]) also the
@@ -292,7 +304,7 @@ pub fn cleanup_all(state_dir: Option<&Path>, what: Material) -> Result<u64> {
         }
     }
     if what != Material::Downloads {
-        freed += crate::publication::remove_orphans(&crate::retained::state_root(state_dir)?);
+        freed += crate::publication::remove_orphans(&crate::retained::state_root(state_dir)?, None);
     }
     Ok(freed)
 }
@@ -564,7 +576,7 @@ pub fn hold_publications(state_dir: Option<&Path>) -> Result<()> {
 /// is deleted while another process holds them.
 pub fn take_publications(state_dir: &Path) -> Result<()> {
     if !crate::publication::held(&state_dir.join("exports")) {
-        crate::publication::remove_orphans(&crate::retained::state_root(Some(state_dir))?);
+        crate::publication::remove_orphans(&crate::retained::state_root(Some(state_dir))?, None);
     }
     hold_publications(Some(state_dir))
 }

@@ -46,8 +46,8 @@ use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
 use super::system_route::{
-    Records, Roots, Site, booted_root, effects, finish, history_of, immutable, mend, now,
-    producer_args, record, recover_first, repair_modes, roots, roots_to_read, store, tell, timed,
+    Records, Roots, Site, booted_root, effects, finish, history_of, immutable, now, producer_args,
+    record, recover_first, repair_modes, roots, roots_to_read, store, tell, timed,
 };
 
 /// Where the root is, and what kind of root it is.
@@ -647,20 +647,12 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
         }
     }
     if !group_batch.is_empty() {
-        let names_in_batch: Vec<String> = group_batch.iter().map(|i| i.named.clone()).collect();
-        match super::system_route::write_produced_batch(cli, &site, &receipt, group_batch) {
-            Ok((w, wrote)) => {
-                receipt = wrote;
-                written.extend(w);
-            }
-            Err(e) => {
-                let finished;
-                (receipt, finished) = mend(cli, &site)?;
-                if !finished {
-                    for name in names_in_batch {
-                        failed.push((name, format!("{e:#}")));
-                    }
-                }
+        for (name, result) in
+            super::system_route::write_finished(cli, &site, &mut receipt, group_batch, false)
+        {
+            match result {
+                Ok(w) => written.push(w),
+                Err(e) => failed.push((name, format!("{e:#}"))),
             }
         }
     }

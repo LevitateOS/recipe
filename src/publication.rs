@@ -666,17 +666,32 @@ pub(crate) fn published(root: &Path) -> Vec<(String, u64)> {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let recipe = crate::invocation_log::recipe_of(root, &name).unwrap_or(name);
-        found.push((recipe, tree_bytes(&entry.path())));
+        found.push((made_by(root, &name), tree_bytes(&entry.path())));
     }
     found
 }
 
+/// The recipe of the publication `name`: what the invocation's diagnostics
+/// say, else the name its invocation id (`<recipe>-<millis>-<pid>`) starts
+/// with, else (staging) the directory's name.
+fn made_by(root: &Path, name: &str) -> String {
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    crate::invocation_log::recipe_of(root, name).unwrap_or_else(|| {
+        let mut parts = name.rsplitn(3, '-');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(pid), Some(millis), Some(recipe)) if number(pid) && number(millis) => {
+                recipe.to_owned()
+            }
+            _ => name.to_owned(),
+        }
+    })
+}
+
 /// `recipe cleanup`: delete every publication of the state root `root` no
-/// running invocation holds. When any process holds them (a run in
-/// progress), nothing is deleted and that is reported. Returns the bytes
-/// freed.
-pub(crate) fn remove_orphans(root: &Path) -> u64 {
+/// running invocation holds, or with `only` those of that recipe. When any
+/// process holds them (a run in progress), nothing is deleted and that is
+/// reported. Returns the bytes freed.
+pub(crate) fn remove_orphans(root: &Path, only: Option<&str>) -> u64 {
     use fs2::FileExt;
     let base = root.join("exports");
     if !base.is_dir() {
@@ -701,6 +716,10 @@ pub(crate) fn remove_orphans(root: &Path) -> u64 {
     let mut freed = 0;
     for entry in fs::read_dir(&base).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if only.is_some_and(|only| made_by(root, &name.to_string_lossy()) != only) {
             continue;
         }
         let path = entry.path();

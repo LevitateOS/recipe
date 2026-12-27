@@ -236,6 +236,8 @@ impl PackageStore {
                 .context("missing active generation")?,
         );
         let payload = generation.join(PACKAGES).join(name);
+        real_owned_directory(&payload)
+            .with_context(|| format!("the folder of installed package {name} is damaged"))?;
         let all = commands(active.packages.values());
         let own = commands([package]);
         let bin = self.root.canonicalize()?.join("profile/bin");
@@ -688,7 +690,12 @@ fn read_receipt(generation: &Path, directory: fn(&Path) -> Result<()>) -> Result
                 valid_link_text(path, link)?;
             }
         }
-        directory(&generation.join(PACKAGES).join(name))?;
+        // A folder that is gone or replaced is damage to this package alone:
+        // [`copy_package`] and [`PackageStore::verify`] deal with it.
+        let folder = generation.join(PACKAGES).join(name);
+        if fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir()) {
+            directory(&folder)?;
+        }
     }
     Ok(receipt)
 }
@@ -857,10 +864,24 @@ fn copy_existing(root: &Path, active: &Active, pending: &Path, omit: Option<&str
             Placing::Link(&package.files),
             active.schema >= LINK_SCHEMA,
         )?;
-        ensure!(
-            files == package.files,
-            "installed files no longer match the receipt for {name}"
-        );
+        // Damage to one package does not stop a change of another: its record
+        // stays, and what is no longer as recorded is left out.
+        let damaged: Vec<&str> = package
+            .files
+            .iter()
+            .filter(|file| {
+                files
+                    .binary_search_by(|kept| kept.path.cmp(&file.path))
+                    .is_err()
+            })
+            .map(|file| file.path.as_str())
+            .collect();
+        if let Some(first) = damaged.first() {
+            crate::diagnostics::diag!(
+                "recipe: warning: {name} is damaged: {} of its files are missing or changed ({first:?} is one) and are left out. 'recipe install {name}' repairs it.",
+                damaged.len()
+            );
+        }
     }
     Ok(())
 }
@@ -935,6 +956,27 @@ fn check_link(package: &Path, relative: &str, target: &Path) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// Whether the entry at `file`'s path in the installed package folder
+/// `package` is still what the receipt records: the same link, leading where a
+/// package link may, or a plain file without special permissions (a command:
+/// executable).
+fn as_recorded(package: &Path, file: &PackageFile) -> Result<bool> {
+    let path = package.join(&file.path);
+    let metadata = fs::symlink_metadata(&path)?;
+    Ok(match &file.link {
+        Some(target) => {
+            metadata.file_type().is_symlink()
+                && fs::read_link(&path)? == Path::new(target)
+                && check_link(package, &file.path, Path::new(target)).is_ok()
+        }
+        None => {
+            metadata.is_file()
+                && metadata.mode() & 0o6000 == 0
+                && (!file.path.starts_with("bin/") || metadata.mode() & 0o111 != 0)
+        }
+    })
+}
+
 /// Say which files in an installed package's folder are not the package's and
 /// are therefore not in the new generation.
 fn report_left_out(package: &Path, left_out: &[PathBuf]) {
@@ -969,40 +1011,63 @@ fn copy_package(
     placing: Placing<'_>,
     links: bool,
 ) -> Result<Vec<PackageFile>> {
-    let metadata = fs::symlink_metadata(source)?;
-    ensure!(metadata.is_dir(), "package output is not a real directory");
+    let metadata = match fs::symlink_metadata(source) {
+        Ok(metadata) if metadata.is_dir() => metadata,
+        // An installed package whose folder is gone: all of it is missing.
+        _ if matches!(placing, Placing::Link(_)) => {
+            create_directory(destination)?;
+            return Ok(Vec::new());
+        }
+        Ok(_) => bail!("package output is not a real directory"),
+        Err(error) => return Err(error.into()),
+    };
     ensure!(
         metadata.mode() & 0o6000 == 0,
         "package output directory has setuid/setgid permissions"
     );
-    let recorded: Option<BTreeSet<&Path>> = match placing {
-        Placing::Link(files) => Some(files.iter().map(|file| Path::new(&file.path)).collect()),
+    let recorded: Option<BTreeMap<&Path, &PackageFile>> = match placing {
+        Placing::Link(files) => Some(
+            files
+                .iter()
+                .map(|file| (Path::new(&file.path), file))
+                .collect(),
+        ),
         Placing::Move => None,
     };
     let mut left_out = Vec::new();
     let mut entries = Vec::new();
-    for entry in walkdir::WalkDir::new(source)
+    let mut walk = walkdir::WalkDir::new(source)
         .follow_links(false)
         .min_depth(1)
         .sort_by_file_name()
-    {
+        .into_iter();
+    while let Some(entry) = walk.next() {
         crate::cancellation::check()?;
         let entry = entry?;
         let relative = entry.path().strip_prefix(source)?.to_path_buf();
         // The receipt names no folders, so one is kept (the package may have
         // shipped it empty) wherever a package may have folders at all.
-        if let Some(recorded) = &recorded
-            && !recorded.contains(relative.as_path())
-        {
-            if !entry.file_type().is_dir() {
-                left_out.push(relative);
-                continue;
-            }
-            if !["bin", "share", "lib"]
-                .iter()
-                .any(|top| relative.starts_with(top))
-            {
-                continue;
+        if let Some(recorded) = &recorded {
+            match recorded.get(relative.as_path()) {
+                Some(file) if !as_recorded(source, file)? => {
+                    // A folder in the file's place goes with all it holds.
+                    if entry.file_type().is_dir() {
+                        walk.skip_current_dir();
+                    }
+                    continue;
+                }
+                Some(_) => {}
+                None if !entry.file_type().is_dir() => {
+                    left_out.push(relative);
+                    continue;
+                }
+                None if !["bin", "share", "lib"]
+                    .iter()
+                    .any(|top| relative.starts_with(top)) =>
+                {
+                    continue;
+                }
+                None => {}
             }
         }
         let relative_text = relative
@@ -1149,11 +1214,23 @@ fn copy_package(
             .collect::<Vec<_>>(),
     )?;
     // The links again, in the generation as it now stands: what the kernel
-    // resolves there is what the profile exposes.
-    for file in &files {
-        if let Some(target) = &file.link {
-            check_link(destination, &file.path, Path::new(target))?;
+    // resolves there is what the profile exposes. An installed package's link
+    // to a file that was left out is left out with it.
+    loop {
+        let mut broken = None;
+        for (index, file) in files.iter().enumerate() {
+            if let Some(target) = &file.link
+                && let Err(error) = check_link(destination, &file.path, Path::new(target))
+            {
+                if placing == Placing::Move {
+                    return Err(error);
+                }
+                broken = Some(index);
+                break;
+            }
         }
+        let Some(index) = broken else { break };
+        fs::remove_file(destination.join(&files.remove(index).path))?;
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
@@ -1206,6 +1283,10 @@ fn finish_generation(
         };
         for file in package.files.iter().filter(|file| !private(&file.path)) {
             let file = file.path.as_str();
+            // A damaged package's missing file has no place in the profile.
+            if fs::symlink_metadata(pending.path().join(PACKAGES).join(name).join(file)).is_err() {
+                continue;
+            }
             // Of a database that several packages ship, the first stands
             // until the profile's own is made.
             if !exposed.insert(file) {

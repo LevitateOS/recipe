@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A system change on a system with one root adds its accounts to the account files as they are when it is written, under the account locks, so a password or user changed meanwhile stays.
+- A deleted or replaced file of one installed program no longer stops the install, update or removal of another; it is left out with a warning that names the repair.
+- When the one write of several recipes cannot be made, `recipe --system` and `apply-release` write the finished programs one at a time; a stop keeps what was already finished.
+- `recipe update` fails when the newer recipe of a program's source cannot be fetched, instead of saying the program is current.
+- `recipe remove` succeeds when the program is removed and only its downloads and build material could not be deleted.
+- A system update gives an existing folder the new owner and mode its package states, when the folder is unchanged and no other package records it.
+- A program whose file under `etc/` is there already with no program owning it, such as an edited file of one that was removed, installs; its own version goes beside it as `NAME.recipe-new`.
+- `sudo recipe install` of a recipe that runs in Ginux no longer fails with `invalid instance name`.
+- A file download is no longer cut off after five minutes while it is still arriving.
+- `recipe cleanup NAME` and `cleanup NAME --build` delete the program's unfinished outputs that `recipe storage` lists.
+- When an install fails after a needed program was built, the next try uses what that program's run kept instead of downloading and building it again.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

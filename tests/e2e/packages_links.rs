@@ -440,7 +440,8 @@ fn hidden_command_is_told_and_listed() {
 
 /// What a program writes into its own package folder is not the package: the
 /// next change of the store leaves it out, says so and succeeds. A recorded
-/// file that is gone still stops the change.
+/// file that is gone does not stop it either: the warning names the repair and
+/// the record stays.
 #[test]
 fn files_a_program_wrote_into_its_package_do_not_stop_a_change() {
     let (_dir, recipes) = create_test_env();
@@ -490,13 +491,10 @@ fn files_a_program_wrote_into_its_package_do_not_stop_a_change() {
 
     std::fs::remove_file(package().join("bin/tool")).unwrap();
     let output = install(&recipes, "other");
-    assert!(
-        !output.status.success(),
-        "a lost package file went unnoticed"
-    );
-    assert!(
-        stderr_of(&output).contains("no longer match the receipt for tool"),
-        "{}",
-        stderr_of(&output)
-    );
+    assert_success(&output);
+    let said = stderr_of(&output);
+    for part in ["tool is damaged", "'recipe install tool'"] {
+        assert!(said.contains(part), "{part} is not said: {said}");
+    }
+    assert_eq!(receipt(&recipes)["packages"]["tool"], recorded);
 }

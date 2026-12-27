@@ -791,7 +791,7 @@ pub(super) fn tell(plan: &system::Plan, created: &[(String, system::Account)]) {
     for path in &plan.kept {
         if plan.beside.contains(path) {
             eprintln!(
-                "Kept /{path}: it was changed since it was installed. The new version is /{path}.recipe-new."
+                "Kept /{path}: it is not as a package installed it. The new version is /{path}.recipe-new."
             );
         } else if plan.untouched.contains(path) {
             eprintln!(
@@ -805,22 +805,21 @@ pub(super) fn tell(plan: &system::Plan, created: &[(String, system::Account)]) {
     }
     // In shared mode the accounts are this computer's (the running /etc),
     // and the root's own account files get them too.
-    let shared = plan.running_accounts.as_ref();
+    let shared = plan
+        .running_accounts
+        .as_ref()
+        .and_then(|r| r.root_name.as_ref().map(|name| (r, name)));
     for (package, account) in created {
         let place = match shared {
             None => String::new(),
-            Some(r)
+            Some((r, root_name))
                 if r.both
                     .contains(&format!("{}:{}", account.kind, account.name)) =>
             {
-                format!(
-                    " in this computer's settings and in root {}'s own account files",
-                    r.root_name
-                )
+                format!(" in this computer's settings and in root {root_name}'s own account files")
             }
-            Some(r) => format!(
-                " in this computer's settings (root {}'s own account files have it already)",
-                r.root_name
+            Some((_, root_name)) => format!(
+                " in this computer's settings (root {root_name}'s own account files have it already)"
             ),
         };
         match &account.group {
@@ -834,16 +833,16 @@ pub(super) fn tell(plan: &system::Plan, created: &[(String, system::Account)]) {
             ),
         }
     }
-    if let Some(r) = shared {
+    if let Some((r, root_name)) = shared {
         for account in &r.own_only {
             match &account.group {
                 Some(group) => eprintln!(
                     "Added user {} to group {group} in root {}'s own account files, as in this computer's settings.",
-                    account.name, r.root_name
+                    account.name, root_name
                 ),
                 None => eprintln!(
                     "Added {} {} ({}), which this computer's settings have, to root {}'s own account files.",
-                    account.kind, account.name, account.id, r.root_name
+                    account.kind, account.name, account.id, root_name
                 ),
             }
         }
@@ -1042,13 +1041,192 @@ pub(super) fn write_produced_batch(
     old: &Receipt,
     mut batch: Vec<ProducedBatchItem>,
 ) -> Result<(Vec<Written>, Receipt)> {
+    let result = write_joint(cli, site, old, &mut batch, false, &mut false);
+    let freed = discard_batch(cli, batch.iter().map(|item| &item.produced));
+    let (mut written, receipt) = result?;
+    for ((w, item), discarded) in written.iter_mut().zip(&batch).zip(freed) {
+        w.freed += item.produced["freed_bytes"].as_u64().unwrap_or(0) + discarded;
+    }
+    Ok((written, receipt))
+}
+
+/// Delete the producer outputs of each of `produced`; the bytes freed by each.
+fn discard_batch<'a>(cli: &Cli, produced: impl Iterator<Item = &'a serde_json::Value>) -> Vec<u64> {
+    produced
+        .map(|produced| {
+            timed("discard producer output", || discard_outputs(cli, produced)).unwrap_or_else(
+                |error| {
+                    eprintln!("recipe: warning: {error:#}; 'recipe cleanup' deletes it");
+                    0
+                },
+            )
+        })
+        .collect()
+}
+
+/// Write what the recipes of an install, update or release finished, all in
+/// one change. When that cannot be written and nothing of it was, each is
+/// written by itself, in their order, on the result of the one before: a
+/// failure then keeps only itself and what needs it out. An `install` ends at
+/// the first failure. A stop asked meanwhile does not drop what is finished.
+/// `held` is the root's receipt, before and after. Returns each recipe's
+/// outcome.
+pub(super) fn write_finished(
+    cli: &Cli,
+    site: &Site<'_>,
+    held: &mut Receipt,
+    mut batch: Vec<ProducedBatchItem>,
+    install: bool,
+) -> Vec<(String, Result<Written>)> {
+    let named: Vec<String> = batch.iter().map(|item| item.named.clone()).collect();
+    // What the batch's recipes make, for those that found it in the batch.
+    let made: BTreeMap<String, String> = batch
+        .iter()
+        .flat_map(|item| &item.payloads)
+        .map(|p| (p.package.name.clone(), p.package.recipe_digest.clone()))
+        .collect();
+    let mut intact = false;
+    let results: Vec<Result<Written>> =
+        match write_joint(cli, site, held, &mut batch, true, &mut intact) {
+            Ok((written, wrote)) => {
+                *held = wrote;
+                written.into_iter().map(Ok).collect()
+            }
+            Err(error) => {
+                let finished = match mend(cli, site) {
+                    Ok((now, finished)) => {
+                        *held = now;
+                        Some(finished)
+                    }
+                    Err(_) => None,
+                };
+                if finished == Some(true) {
+                    named
+                        .iter()
+                        .map(|named| Ok(Written::finished(named, held.clone())))
+                        .collect()
+                } else if finished.is_some()
+                    && intact
+                    && batch.len() > 1
+                    && !super::recab_lock::refused(&error)
+                {
+                    write_each(cli, site, held, &batch, &made, install)
+                } else {
+                    (0..named.len())
+                        .map(|i| {
+                            Err(if i == 0 {
+                                anyhow::anyhow!("{error:#}")
+                            } else {
+                                anyhow::anyhow!("batched commit failed: {error:#}")
+                            })
+                        })
+                        .collect()
+                }
+            }
+        };
+    let freed = discard_batch(cli, batch.iter().map(|item| &item.produced));
+    named
+        .into_iter()
+        .zip(results)
+        .zip(freed)
+        .zip(&batch)
+        .map(|(((named, result), discarded), item)| {
+            let result = result.map(|mut written| {
+                // A write of its own counted the producer's bytes already.
+                if written.freed == 0 {
+                    written.freed = item.produced["freed_bytes"].as_u64().unwrap_or(0);
+                }
+                written.freed += discarded;
+                written
+            });
+            (named, result)
+        })
+        .collect()
+}
+
+/// [`write_finished`]'s way when the joint write failed with nothing written.
+fn write_each(
+    cli: &Cli,
+    site: &Site<'_>,
+    held: &mut Receipt,
+    batch: &[ProducedBatchItem],
+    made: &BTreeMap<String, String>,
+    install: bool,
+) -> Vec<Result<Written>> {
+    // Why no more of them are written.
+    let mut ended: Option<String> = None;
+    batch
+        .iter()
+        .map(|item| {
+            if let Some(why) = &ended {
+                anyhow::bail!("{why}");
+            }
+            let lacks = item.present.iter().find(|name| {
+                made.get(*name).is_some_and(|digest| {
+                    held.packages
+                        .get(*name)
+                        .is_none_or(|package| package.recipe_digest != *digest)
+                })
+            });
+            let written = match lacks {
+                Some(name) => Err(anyhow::anyhow!("{name}, which it needs, was not written")),
+                None => write_produced(cli, site, held, &item.produced, true),
+            };
+            let written = written.or_else(|error| match mend(cli, site) {
+                Ok((now, finished)) => {
+                    *held = now;
+                    if finished {
+                        eprintln!(
+                            "recipe: warning: {}: {error:#}; it was finished all the same",
+                            item.named
+                        );
+                        Ok(Written::finished(&item.named, held.clone()))
+                    } else {
+                        Err(error)
+                    }
+                }
+                Err(problem) => {
+                    ended = Some(format!("{problem:#}"));
+                    Err(error)
+                }
+            });
+            match &written {
+                Ok(written) => {
+                    if let Some(wrote) = &written.receipt {
+                        *held = wrote.clone();
+                    }
+                }
+                Err(_) if install && ended.is_none() => {
+                    ended = Some(format!(
+                        "not written, because {} failed before it",
+                        item.named
+                    ));
+                }
+                Err(_) => {}
+            }
+            written
+        })
+        .collect()
+}
+
+/// The one change of [`write_produced_batch`]. With `finish_on_stop` a stop
+/// does not keep it from being written. `intact` is set, when it fails, if the
+/// producers' files are all still where they were.
+fn write_joint(
+    cli: &Cli,
+    site: &Site<'_>,
+    old: &Receipt,
+    batch: &mut [ProducedBatchItem],
+    finish_on_stop: bool,
+    intact: &mut bool,
+) -> Result<(Vec<Written>, Receipt)> {
     let root = site.root;
     let mut combined_payloads: Vec<system::Payload> = Vec::new();
     let mut seen_pkg = std::collections::BTreeSet::new();
     let mut all_present: Vec<String> = Vec::new();
     let mut all_recipes = Vec::new();
     let mut item_expects: Vec<BTreeMap<String, String>> = Vec::with_capacity(batch.len());
-    for item in &mut batch {
+    for item in batch.iter_mut() {
         all_present.extend(item.present.iter().cloned());
         all_recipes.extend(
             item.produced["system_producers"]
@@ -1099,7 +1277,9 @@ pub(super) fn write_produced_batch(
             system::plan(root, old, &mut combined_payloads, None)
         })?;
         let bytes: u64 = combined_payloads.iter().map(|p| tree_bytes(&p.root)).sum();
-        check_stop(cli)?;
+        if !finish_on_stop {
+            check_stop(cli)?;
+        }
         super::recab_lock::before_write()?;
         let _unstoppable = unstoppable(
             cli,
@@ -1110,7 +1290,9 @@ pub(super) fn write_produced_batch(
             ),
             10 + bytes / (50 * 1024 * 1024),
         );
-        check_stop(cli)?;
+        if !finish_on_stop {
+            check_stop(cli)?;
+        }
         let records = Records {
             history: history_of(cli, &plan.changes),
             recipes: all_recipes,
@@ -1189,23 +1371,13 @@ pub(super) fn write_produced_batch(
             .collect();
         Ok((written, receipt))
     })();
-    let mut freed_per_item = Vec::with_capacity(batch.len());
-    for item in &batch {
-        let mut freed = item.produced["freed_bytes"].as_u64().unwrap_or(0);
-        freed += timed("discard producer output", || {
-            discard_outputs(cli, &item.produced)
-        })
-        .unwrap_or_else(|error| {
-            eprintln!("recipe: warning: {error:#}; 'recipe cleanup' deletes it");
-            0
+    *intact = result.is_err()
+        && combined_payloads.iter().all(|p| {
+            p.paths
+                .values()
+                .all(|file| std::fs::symlink_metadata(p.root.join(file)).is_ok())
         });
-        freed_per_item.push(freed);
-    }
-    let (mut written, receipt) = result?;
-    for (w, freed) in written.iter_mut().zip(freed_per_item) {
-        w.freed += freed;
-    }
-    Ok((written, receipt))
+    result
 }
 
 pub(super) fn write_into(
@@ -1236,7 +1408,7 @@ pub(super) fn write_into(
         produce(cli, site.root, held, recipe, args, site.context)
     })?;
     keep_recipes(cli, site, &produced, args);
-    let written = write_produced(cli, site, held, &produced);
+    let written = write_produced(cli, site, held, &produced, false);
     // Written or not, nothing takes the producer's outputs any more. Left
     // behind they cost space only, and the next attempt produces them again.
     let discarded = timed("discard producer output", || {
@@ -1354,6 +1526,7 @@ fn write_produced(
     site: &Site<'_>,
     old: &Receipt,
     produced: &serde_json::Value,
+    finish_on_stop: bool,
 ) -> Result<Written> {
     let root = site.root;
     let freed = produced["freed_bytes"].as_u64().unwrap_or(0);
@@ -1404,7 +1577,9 @@ fn write_produced(
         .unwrap()
         .to_owned();
     let bytes: u64 = payloads.iter().map(|p| tree_bytes(&p.root)).sum();
-    check_stop(cli)?;
+    if !finish_on_stop {
+        check_stop(cli)?;
+    }
     super::recab_lock::before_write()?;
     // From here on the recipe is finished: nothing of it is in the root
     // before, and all of it is after.
@@ -1413,7 +1588,9 @@ fn write_produced(
         &format!("Writing {name} into {}", site.place),
         10 + bytes / (50 * 1024 * 1024),
     );
-    check_stop(cli)?;
+    if !finish_on_stop {
+        check_stop(cli)?;
+    }
     let expects: BTreeMap<String, String> = payloads
         .iter()
         .map(|p| (p.package.name.clone(), p.package.recipe_digest.clone()))
@@ -2718,11 +2895,10 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
         }
     }
     if !batch_items.is_empty() {
-        let named_list: Vec<String> = batch_items.iter().map(|i| i.named.clone()).collect();
-        match write_produced_batch(cli, site, &held, batch_items) {
-            Ok((written_list, wrote)) => {
-                held = wrote;
-                for (named, written) in named_list.into_iter().zip(written_list) {
+        let install = action == "install";
+        for (named, written) in write_finished(cli, site, &mut held, batch_items, install) {
+            match written {
+                Ok(written) => {
                     let version = held
                         .packages
                         .get(&written.name)
@@ -2730,36 +2906,12 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
                     outcomes.done(&named, &written.name, !written.expects.is_empty(), version);
                     all.push(written);
                 }
-            }
-            Err(error) => {
-                let (now, finished) = match mend(cli, site) {
-                    Ok(m) => m,
-                    Err(_) => (held.clone(), false),
-                };
-                held = now;
-                if finished {
-                    for named in named_list {
-                        let w = Written::finished(&named, held.clone());
-                        let version = held
-                            .packages
-                            .get(&w.name)
-                            .map(|package| package.version.as_str());
-                        outcomes.done(&named, &w.name, false, version);
-                        all.push(w);
+                Err(error) => {
+                    if cli.machine_events {
+                        failed_step(&named, "install", &error);
+                        recipe_ended(&named, Err(&error));
                     }
-                } else {
-                    for (i, named) in named_list.into_iter().enumerate() {
-                        let err = if i == 0 {
-                            anyhow::anyhow!("{error:#}")
-                        } else {
-                            anyhow::anyhow!("batched commit failed: {error:#}")
-                        };
-                        if cli.machine_events {
-                            failed_step(&named, "install", &err);
-                            recipe_ended(&named, Err(&err));
-                        }
-                        outcomes.failed(&named, err);
-                    }
+                    outcomes.failed(&named, error);
                 }
             }
         }

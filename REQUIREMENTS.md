@@ -146,6 +146,10 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   Known risk: BusyBox reads the old file before it takes `FILE+`, so a BusyBox
   `passwd` that read it just before Recipe's rename writes back its copy
   without Recipe's new line; the next system change adds the account again.
+- A change written into the running root (one root, no recab) adds its
+  accounts to that root's account files the same way: at apply time, under the
+  same locks, only the missing lines, on the files as they are then. Its
+  journal holds no account file's digest.
 - Lock order on that route: `/run/lock/recab.lock` (inherited through
   `RECAB_LOCK_FD`, or taken, waiting for recab), then Recipe's change lock.
   Reports only read and take neither. Writes into the other root are bracketed

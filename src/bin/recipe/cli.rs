@@ -347,7 +347,7 @@ pub(crate) enum Commands {
 
     /// Delete downloads and build material; installed programs stay
     #[command(
-        after_help = "Examples:\n  recipe cleanup kitty\n  recipe cleanup kitty --downloads\n  recipe cleanup kitty --build\n  recipe cleanup\n  recipe cleanup --logs\n\nWith a name: that program's downloads and kept results (and\nthose of the dependency runs made for it); then the recipe's own\ncleanup(\"manual\") runs when it defines one. Without a name: the same for every\nprogram, and the published outputs no running invocation holds (those of system\nchanges that were cut off go with the next system change too). Material kept\nwith --keep is deleted too; the keep option stays on. The installed programs\nstay. --logs deletes the diagnostic logs instead."
+        after_help = "Examples:\n  recipe cleanup kitty\n  recipe cleanup kitty --downloads\n  recipe cleanup kitty --build\n  recipe cleanup\n  recipe cleanup --logs\n\nWith a name: that program's downloads and kept results (and\nthose of the dependency runs made for it) and its published outputs no\ncommand took; then the recipe's own\ncleanup(\"manual\") runs when it defines one. Without a name: the same for every\nprogram, and the published outputs no running invocation holds (those of system\nchanges that were cut off go with the next system change too). Material kept\nwith --keep is deleted too; the keep option stays on. The installed programs\nstay. --logs deletes the diagnostic logs instead."
     )]
     Cleanup {
         /// Recipe path or recipe name; without it, every program. Name lookup follows the same rules as `recipe install`.

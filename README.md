@@ -502,10 +502,15 @@ Writing into any root (the other root, the running root, or `--root`):
   the OS builder creates them (a `u!` line's account fully locked, as
   systemd-sysusers makes it); the receipt records them with the package
   (`accounts`), and removing the package keeps them. Ownership is applied when
-  Recipe runs as root.
+  Recipe runs as root. Into the running root the new accounts are added as lines
+  to the account files as they are when the change is written, under the same
+  locks as on A/B (see **Accounts** above), so what `passwd` or `useradd` changed
+  meanwhile stays.
 - **Edited configuration.** A file under `etc/` changed since it was installed is
   kept and reported: removal leaves it, an update writes the new version beside it
-  as `NAME.recipe-new` (JSON: `kept_config`, `new_config_beside`). Any other
+  as `NAME.recipe-new` (JSON: `kept_config`, `new_config_beside`). A file under
+  `etc/` that no package owns where one brings its own, such as the edited file of
+  a removed program, is kept the same way. Any other
   changed file still refuses the change. A `NAME.recipe-new` still as Recipe wrote
   it goes when its package is removed, or when an update no longer needs it.
 - **Group membership.** Account lines may be `m USER GROUP` (sysusers.d): USER is
@@ -649,7 +654,8 @@ Downloads two programs name are deleted only when neither needs them, and a plac
 file is moved from the unpacked source rather than copied where both are on one
 disk. Nothing is hidden: `recipe storage` lists seven kinds (installed,
 downloaded, built, kept, unfinished, build_image, logs), each with the command
-that removes it (`unfinished` is published outputs no command took).
+that removes it (`unfinished` is published outputs no command took; `cleanup NAME`
+deletes a program's, and `cleanup --build` also those that name no program).
 
 Packages publish regular `bin/COMMAND` and `share/PATH` files, with a name and
 version. The coordinator copies them into an owned profile generation and commits
@@ -663,6 +669,9 @@ the previous profile. The store keeps exactly one generation: an install, update
 remove deletes the generation it replaced once the new one is active (after the
 switch and its directory sync), and the next change deletes any generation an
 interrupted one left behind. There are no earlier versions and no go-back.
+A file of an installed program that was deleted or replaced does not stop a change
+of another program: the record stays, the file is left out of the new generation
+with a warning, and `recipe install NAME` repairs it.
 
 Outside the A/B system route, root's package root is `/var/lib/recipe`; an ordinary user's is
 `$XDG_DATA_HOME/recipe` (normally `~/.local/share/recipe`). `--package-root PATH`

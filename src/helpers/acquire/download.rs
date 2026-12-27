@@ -192,8 +192,7 @@ fn pooled_mirror_agent(https_only: bool) -> Option<ureq::Agent> {
             .max_idle_connections(8)
             .timeout_connect(super::net::CONNECT_TIMEOUT)
             .timeout_read(Duration::from_secs(300))
-            .timeout_write(Duration::from_secs(300))
-            .timeout(Duration::from_secs(300));
+            .timeout_write(Duration::from_secs(300));
         let builder = super::net::mirror_agent(builder)?;
         let agent = builder.build();
         pool.push((https_only, agent.clone()));
@@ -313,6 +312,11 @@ fn download_impl(url: &str, dest: &str, sha256: &str) -> Result<String, Fail> {
 // ============================================================================
 
 fn request(url: &str) -> Result<super::Fetch, Box<EvalAltResult>> {
+    Ok(super::download_request(url, Duration::from_secs(300))?.set("Accept-Encoding", "identity"))
+}
+
+/// [`request`] for metadata, which is small and bounded as a whole too.
+fn metadata_request(url: &str) -> Result<super::Fetch, Box<EvalAltResult>> {
     Ok(super::http_request(url, Duration::from_secs(300))?.set("Accept-Encoding", "identity"))
 }
 
@@ -543,7 +547,7 @@ pub fn fetch_bounded(url: &str, dest: &str, limit: i64) -> Result<String, Box<Ev
     }
     retrying(url, || {
         fetch_response(
-            request(url)?
+            metadata_request(url)?
                 .call()
                 .map_err(|e| call_failure("metadata acquisition failed", e))?,
             dest,
@@ -561,7 +565,8 @@ pub fn fetch_bounded_scoped(
         return Err("metadata acquisition bound must be 1..1048576 bytes".into());
     }
     retrying(url, || {
-        fetch_response(scoped_response(url, prefixes.clone())?, dest, limit)
+        let total = Some(Duration::from_secs(300));
+        fetch_response(scoped_response(url, prefixes.clone(), total)?, dest, limit)
     })
 }
 fn fetch_response(response: ureq::Response, dest: &str, limit: i64) -> Result<String, Fail> {
@@ -643,7 +648,12 @@ pub fn download_exact_scoped(
         return Ok(dest.to_owned());
     }
     retrying(url, || {
-        exact_response(scoped_response(url, prefixes.clone())?, dest, sha256, size)
+        exact_response(
+            scoped_response(url, prefixes.clone(), None)?,
+            dest,
+            sha256,
+            size,
+        )
     })
 }
 fn exact_response(
@@ -682,7 +692,12 @@ fn exact_response(
 
 /// Follow only explicitly granted HTTPS prefixes, validating before each request.
 /// Numeric Ginux grants remain enforced independently; no proxy/DNS bypass.
-fn scoped_response(initial: &str, prefixes: rhai::Array) -> Result<ureq::Response, Fail> {
+/// `total` bounds each whole request; silence is bounded either way.
+fn scoped_response(
+    initial: &str,
+    prefixes: rhai::Array,
+    total: Option<Duration>,
+) -> Result<ureq::Response, Fail> {
     let failure = |message: String| -> Fail { message.into() };
     if prefixes.is_empty() || prefixes.len() > 5 {
         return Err("invalid acquisition prefix count".into());
@@ -708,14 +723,17 @@ fn scoped_response(initial: &str, prefixes: rhai::Array) -> Result<ureq::Respons
         }
         grants.push(u);
     }
-    let (agent, record) = super::net::agent(
-        ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .https_only(true)
-            .redirects(0)
-            .timeout_connect(super::net::CONNECT_TIMEOUT)
-            .timeout(Duration::from_secs(300)),
-    );
+    let mut builder = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .https_only(true)
+        .redirects(0)
+        .timeout_connect(super::net::CONNECT_TIMEOUT)
+        .timeout_read(Duration::from_secs(300))
+        .timeout_write(Duration::from_secs(300));
+    if let Some(total) = total {
+        builder = builder.timeout(total);
+    }
+    let (agent, record) = super::net::agent(builder);
     let agent = agent.build();
     let mut address = url::Url::parse(initial).map_err(|e| failure(e.to_string()))?;
     let mut redirects = 0;

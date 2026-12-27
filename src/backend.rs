@@ -327,7 +327,6 @@ impl Runner<'_> {
                 // The state key does not cover a system root.
                 persist_state: invocation.persist_state
                     && system_root.is_none()
-                    && !(!main && invocation.finish.is_some_and(|f| !f.keep))
                     && !matches!(
                         operation,
                         crate::worker::records::Operation::Latest

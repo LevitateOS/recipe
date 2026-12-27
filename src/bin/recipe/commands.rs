@@ -641,12 +641,18 @@ fn run(cli: Cli) -> Result<()> {
                     let graph =
                         levitate_recipe::needs::declarations(&recipe_path, Some(recipes_path))?;
                     let main = graph.last().context("empty recipe graph")?;
-                    let freed = levitate_recipe::state::cleanup(
+                    let mut freed = levitate_recipe::state::cleanup(
                         engine_options.state_dir,
                         engine.destination(),
                         &graph,
                         what,
                     )?;
+                    if what != Material::Downloads {
+                        freed += levitate_recipe::state::cleanup_unfinished(
+                            engine_options.state_dir,
+                            &main.recipe,
+                        )?;
+                    }
                     // Then the recipe's own cleanup("manual"), after Recipe's
                     // own deletions (docs/recipe-format.md, section 3.7).
                     let mut result = if main.declared.cleanup {
@@ -937,7 +943,14 @@ fn print_storage(storage: &levitate_recipe::state::Storage) {
         };
         println!("\n{label}: {}", size(kind.bytes));
         for program in &kind.programs {
-            println!("  {}: {}", program.name, size(program.bytes));
+            // Staging a crash left behind names no program.
+            let unnamed = kind.kind == "unfinished" && program.name.starts_with(".pending-");
+            let how = if unnamed {
+                " (removed by: recipe cleanup --build)"
+            } else {
+                ""
+            };
+            println!("  {}: {}{how}", program.name, size(program.bytes));
         }
         if let Some(path) = &kind.path {
             println!("  in {}", path.display());
@@ -1835,6 +1848,17 @@ fn update_target(env: &UpdateEnv<'_>, recipe: &Path) -> Result<(InstalledPackage
         if dropped && let Ok(path) = resolve_recipe_path(recipe, env.lookup) {
             return Ok(path);
         }
+        // Its source still lists it: the newer recipe could not be fetched,
+        // which says nothing of whether the program is current.
+        let listed = installed.source.as_ref().is_some_and(|source| {
+            env.sources.get(source).is_ok_and(|source| {
+                matches!(source.kind, sources::Kind::Remote { .. })
+                    && !env.sources.dropped(&source, &installed.name)
+            })
+        });
+        if listed {
+            return Err(error);
+        }
         resolve_recipe_path(&installed.recipe, env.lookup)
     })?;
     if !env.explicit_collection
@@ -1945,25 +1969,40 @@ fn remove_from(env: &RemoveEnv<'_>, recipe: &Path) -> Result<(serde_json::Value,
         .and_then(|removed| removed.size_bytes)
         .unwrap_or(0);
     let mut held = false;
+    // Once the program is gone, a failure of what follows is told and does
+    // not fail the removal (`recipe cleanup` deletes the rest later).
+    let kept_for_now = |error: anyhow::Error| {
+        if removed.is_none() {
+            return Err(error);
+        }
+        eprintln!("recipe: warning: its material is kept for now: {error:#}");
+        Ok(())
+    };
     if let Some(recipe_path) = &recipe_path {
-        let engine = create_engine(recipe_path, env.options)?;
-        let graph = levitate_recipe::needs::declarations(recipe_path, Some(env.recipes_path))?;
-        if env.keep {
-            let on_disk = levitate_recipe::state::on_disk(
-                env.options.state_dir,
-                engine.destination(),
-                &graph,
-            )?;
-            held = on_disk.downloads + on_disk.build > 0;
-        } else {
-            let material = levitate_recipe::state::cleanup(
-                env.options.state_dir,
-                engine.destination(),
-                &graph,
-                levitate_recipe::state::Material::All,
-            )?;
-            held = material > 0;
-            freed += material;
+        let cleaned = (|| -> Result<()> {
+            let engine = create_engine(recipe_path, env.options)?;
+            let graph = levitate_recipe::needs::declarations(recipe_path, Some(env.recipes_path))?;
+            if env.keep {
+                let on_disk = levitate_recipe::state::on_disk(
+                    env.options.state_dir,
+                    engine.destination(),
+                    &graph,
+                )?;
+                held = on_disk.downloads + on_disk.build > 0;
+            } else {
+                let material = levitate_recipe::state::cleanup(
+                    env.options.state_dir,
+                    engine.destination(),
+                    &graph,
+                    levitate_recipe::state::Material::All,
+                )?;
+                held = material > 0;
+                freed += material;
+            }
+            Ok(())
+        })();
+        if let Err(error) = cleaned {
+            kept_for_now(error)?;
         }
     }
     // `recipe remove NAME` forgets the keep option (decision 22).
@@ -1977,8 +2016,10 @@ fn remove_from(env: &RemoveEnv<'_>, recipe: &Path) -> Result<(serde_json::Value,
                     .map(|declaration| declaration.name().to_owned())
             })
         });
-    if let Some(name) = forget {
-        levitate_recipe::state::set_keep(env.options.state_dir, &name, false)?;
+    if let Some(name) = forget
+        && let Err(error) = levitate_recipe::state::set_keep(env.options.state_dir, &name, false)
+    {
+        kept_for_now(error)?;
     }
     anyhow::ensure!(
         removed.is_some() || held,
@@ -2002,8 +2043,15 @@ fn remove_from(env: &RemoveEnv<'_>, recipe: &Path) -> Result<(serde_json::Value,
         });
     let state = match (&recipe_path, env.keep) {
         (Some(recipe_path), true) => {
-            let engine = create_engine(recipe_path, env.options)?;
-            recorded_state(recipe_path, &engine, env.options)?.state
+            let recorded = create_engine(recipe_path, env.options)
+                .and_then(|engine| recorded_state(recipe_path, &engine, env.options));
+            match recorded {
+                Ok(recorded) => recorded.state,
+                Err(error) => {
+                    kept_for_now(error)?;
+                    State::None
+                }
+            }
         }
         _ => State::None,
     };

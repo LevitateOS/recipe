@@ -735,8 +735,9 @@ pub struct Plan {
     /// The root's new account files, when the change creates accounts.
     #[serde(default)]
     pub accounts: Option<accounts::Files>,
-    /// In shared mode ([`share_accounts`]): the accounts written into this
-    /// computer's account files (the running `/etc`) at apply time.
+    /// The accounts added to this computer's account files at apply time:
+    /// the running `/etc` in shared mode ([`share_accounts`]), and the files
+    /// of the running root when the change is written into it.
     #[serde(default)]
     pub running_accounts: Option<RunningAccounts>,
     /// `NAME.recipe-new` files an earlier update wrote that this change no
@@ -768,6 +769,10 @@ impl Plan {
     /// is given the root without the profile.
     pub fn beyond_profile(&self) -> bool {
         self.accounts.is_some()
+            || self
+                .running_accounts
+                .as_ref()
+                .is_some_and(|r| r.root_name.is_none() && !r.lines.is_empty())
             || self
                 .wanted
                 .keys()
@@ -917,8 +922,22 @@ pub fn reconcile(
                             base_dirs.push(path.clone());
                             continue;
                         }
-                        *entry = current.clone();
-                        untouched.insert(path.clone());
+                        // It keeps the owner and mode it has, unless this
+                        // change states others for a folder that no package
+                        // outside it records. A plain parent states none.
+                        let mut same = current.clone();
+                        if !entry.xattrs.contains_key("security.selinux") {
+                            same.xattrs.remove("security.selinux");
+                        }
+                        if plain(entry)
+                            || *entry == same
+                            || old.packages.values().any(|p| {
+                                !names.contains(p.name.as_str()) && p.files.contains_key(path)
+                            })
+                        {
+                            *entry = current.clone();
+                            untouched.insert(path.clone());
+                        }
                     } else {
                         ensure!(
                             old.packages
@@ -931,12 +950,17 @@ pub fn reconcile(
                 }
             } else if let Some(existing) = observed.get(path) {
                 let owned = old.packages.values().any(|p| p.files.contains_key(path));
-                if !owned && package.name == BASE_PACKAGE {
-                    // A file no package owns where the base now carries one:
-                    // one the installation made or copied in (a service link,
-                    // a keyboard file, the installer's recab). Under etc/ the
-                    // machine's version stays and the base's goes beside it;
-                    // elsewhere the release's version replaces it.
+                if !owned
+                    && (package.name == BASE_PACKAGE
+                        || (path.starts_with("etc/") && existing.kind != "dir"))
+                {
+                    // A file no package owns where a package now carries one.
+                    // Under etc/ (an edited file of a removed program, or one
+                    // made by hand or by the installation) the machine's
+                    // version stays and the package's goes beside it.
+                    // Elsewhere only the base comes here (a service link, the
+                    // installer's recab), and the release's version replaces
+                    // it.
                     if path.starts_with("etc/") && existing != entry {
                         kept.insert(path.clone());
                         beside.insert(path.clone());
@@ -1143,18 +1167,21 @@ pub fn shared_accounts_root() -> Option<PathBuf> {
 pub struct Resolved {
     /// The root's own new account files, when they change.
     pub files: Option<accounts::Files>,
-    /// In shared mode, what goes into this computer's account files.
+    /// In shared mode, or when the running root is written into, what goes
+    /// into this computer's account files.
     pub running: Option<RunningAccounts>,
 }
 
 /// The accounts a change adds to this computer's account files (the running
-/// `/etc`) in shared mode, written at apply time ([`apply`]).
+/// `/etc`), written at apply time ([`apply`]): in shared mode, and when the
+/// running root is written into.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RunningAccounts {
     /// The running root.
     pub root: PathBuf,
-    /// The other root's name, for messages.
-    pub root_name: String,
+    /// The other root's name, for messages; none when the change is written
+    /// into the running root.
+    pub root_name: Option<String>,
     /// sysusers.d lines with explicit ids: applied to the files as they are
     /// at apply time, so the ids are the ones the plan gave the owners.
     pub lines: Vec<String>,
@@ -1221,6 +1248,37 @@ fn line_from(files: &accounts::Files, kind: &str, name: &str, id: Option<&str>) 
         sysusers_word(f[5]),
         sysusers_word(f[6])
     ))
+}
+
+/// The sysusers.d lines, with explicit ids, that make the accounts `created`
+/// as `after` has them. Groups first: a user line names its group.
+fn lines_of(after: &accounts::Files, created: &BTreeMap<usize, Vec<Account>>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for account in created.values().flatten() {
+        match account.kind.as_str() {
+            "member" => lines.push(format!(
+                "m {} {}",
+                account.name,
+                account.group.clone().unwrap_or_default()
+            )),
+            kind => lines.extend(line_from(after, kind, &account.name, None)),
+        }
+    }
+    lines.sort_by_key(|l| match l.split(' ').next() {
+        Some("g") => 0,
+        Some("m") => 2,
+        _ => 1,
+    });
+    lines
+}
+
+/// Whether `root` is the root that is running.
+fn is_running_root(root: &Path) -> bool {
+    let running = std::env::var_os("RECIPE_BOOTED_ROOT").map_or_else(|| "/".into(), PathBuf::from);
+    matches!(
+        (fs::canonicalize(root), fs::canonicalize(running)),
+        (Ok(root), Ok(running)) if root == running
+    )
 }
 
 /// The accounts of `lines` in shared mode: created in this computer's
@@ -1398,27 +1456,10 @@ fn shared_accounts(
     let own_new: Vec<Account> = own_created.into_values().flatten().collect();
     let key = |a: &Account| format!("{}:{}", a.kind, a.name);
     let made: BTreeSet<String> = created.values().flatten().map(key).collect();
-    let mut running_lines = Vec::new();
-    for account in created.values().flatten() {
-        match account.kind.as_str() {
-            "member" => running_lines.push(format!(
-                "m {} {}",
-                account.name,
-                account.group.clone().unwrap_or_default()
-            )),
-            kind => running_lines.extend(line_from(&after, kind, &account.name, None)),
-        }
-    }
-    // Groups first: a user line names its group.
-    running_lines.sort_by_key(|l| match l.split(' ').next() {
-        Some("g") => 0,
-        Some("m") => 2,
-        _ => 1,
-    });
     let running = RunningAccounts {
         root: running.to_path_buf(),
-        root_name: root_name.to_owned(),
-        lines: running_lines,
+        root_name: Some(root_name.to_owned()),
+        lines: lines_of(&after, &created),
         both: own_new
             .iter()
             .map(key)
@@ -1577,8 +1618,8 @@ fn write_running_account_file(
     .with_context(|| format!("writing {}", path.display()))
 }
 
-/// Write the accounts of a shared-mode plan into this computer's account
-/// files, on the files as they are now. An id the plan gave a name that
+/// Write the accounts of a plan into this computer's account files, on the
+/// files as they are now. An id the plan gave a name that
 /// another account took since is refused: the change's file owners are that
 /// id.
 ///
@@ -1663,7 +1704,8 @@ fn write_running_accounts(running: &RunningAccounts) -> Result<()> {
 /// new account files when accounts are created; each payload's package
 /// records the accounts it created. In shared mode ([`share_accounts`]) the
 /// ids are this computer's (the running `/etc`), and the accounts go into
-/// both places ([`shared_accounts`]).
+/// both places ([`shared_accounts`]). Accounts of the running root are not
+/// returned as whole new files: apply adds them to the files as they are then.
 pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Resolved> {
     let mut files_lines: Vec<(String, usize, String)> = Vec::new();
     for (index, payload) in payloads.iter().enumerate() {
@@ -1714,6 +1756,7 @@ pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Resolved>
         return Ok(Resolved::default());
     }
     let mode = accounts_mode();
+    let in_running = matches!(mode, AccountsMode::Own) && is_running_root(root);
     let (after, created, own, running) = match &mode {
         AccountsMode::Shared { running, root_name } => {
             let mut wanted = (BTreeSet::new(), BTreeSet::new());
@@ -1728,8 +1771,19 @@ pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Resolved>
         _ => {
             let before = account_files(root)?;
             let (after, created) = accounts::create(before.clone(), &lines)?;
-            let own = (after != before).then(|| after.clone());
-            (after, created, own, None)
+            if in_running {
+                let running = (!created.is_empty()).then(|| RunningAccounts {
+                    root: root.to_path_buf(),
+                    root_name: None,
+                    lines: lines_of(&after, &created),
+                    both: BTreeSet::new(),
+                    own_only: Vec::new(),
+                });
+                (after, created, None, running)
+            } else {
+                let own = (after != before).then(|| after.clone());
+                (after, created, own, None)
+            }
         }
     };
     if let AccountsMode::OwnAtThisBoot { word, root_name } = &mode
@@ -1786,7 +1840,7 @@ pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Resolved>
         }
     }
     Ok(Resolved {
-        files: if running.is_some() {
+        files: if running.is_some() || in_running {
             own
         } else {
             changed.then_some(after)

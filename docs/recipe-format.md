@@ -1022,9 +1022,9 @@ the keep option on holds material too.
 | `recipe install NAME...` | every missing step, then cleanup unless kept. Several names install each on its own |
 | `recipe update NAME...` | installs the version the recipe as fetched names, replacing the installed one; never edits a recipe. Several names update each on its own |
 | `recipe remove NAME...` | removes the installed files by the receipt, then whatever is left of its downloads and build material. Several names remove each on its own |
-| `recipe cleanup NAME` | deletes the program's downloads and build material; the installed program stays |
+| `recipe cleanup NAME` | deletes the program's downloads, build material and unfinished outputs; the installed program stays |
 | `recipe cleanup NAME --downloads` | its downloads only |
-| `recipe cleanup NAME --build` | its build material only (kept results) |
+| `recipe cleanup NAME --build` | its build material only (kept results and unfinished outputs) |
 | `recipe cleanup` | the downloads and build material of every program |
 | `recipe cleanup --logs` | the diagnostic logs |
 | `recipe state NAME` | prints the program's state (section 8.5) |
@@ -1356,7 +1356,7 @@ two kinds), `path` (for `build_image` and `logs`, else `null`).
 | `downloaded` | downloads of programs not installed | `recipe cleanup NAME --downloads` |
 | `built` | build material and results of programs not installed | `recipe cleanup NAME --build` |
 | `kept` | material of installed programs with the keep option | `recipe cleanup NAME` |
-| `unfinished` | published outputs no command took (left by an interrupted run, or a producer's outputs its caller did not take) | `recipe cleanup NAME --build` |
+| `unfinished` | published outputs no command took (left by an interrupted run, or a producer's outputs its caller did not take) | `recipe cleanup NAME --build`; `recipe cleanup --build` for those that name no program |
 | `build_image` | the cached compiler image (about 1.3 GB) | `recipe runtime remove`; `removable` is false for an image installed with the system |
 | `logs` | diagnostic logs | `recipe cleanup --logs` |
 
@@ -2062,7 +2062,7 @@ of the format.
   material, so it says `none` for that producer afterwards.
 - Published outputs no command took (an interrupted run's, or a producer's that
   its caller left in the state root) count under `unfinished` in `recipe
-  storage`; plain `recipe cleanup` deletes them unless a running invocation holds
-  them.
+  storage`; `recipe cleanup` deletes them, and `recipe cleanup NAME` those of one
+  program, unless a running invocation holds them.
 - A recipe whose `RECIPE_API` is any number but 1 is refused: "Recipe accepts
   only RECIPE_API = 1".
