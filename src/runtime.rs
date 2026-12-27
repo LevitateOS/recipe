@@ -874,10 +874,7 @@ fn fetch_image(digest: &str, destination: &Path, variable: &str) -> Result<()> {
 /// with Recipe (full and minimal) when it is the one in use. A layout
 /// selected with `RECIPE_IMAGE_LAYOUT` or `RECIPE_MINIMAL_IMAGE_LAYOUT` is
 /// the caller's file, not Recipe's, and is not counted. The imported images
-/// in Ginux's root-owned cache, with their prepared bases and pristine roots,
-/// are counted apart (`system_bytes`): no public Ginux verb deletes them;
-/// Recipe's guard prunes the trees of images no longer allowed before each
-/// run.
+/// in Ginux's cache are counted apart ([`system_bytes`]).
 pub struct BuildImage {
     /// The download cache (`~/.cache/recipe/images`); with nothing downloaded,
     /// the folder of the image installed with Recipe.
@@ -886,10 +883,6 @@ pub struct BuildImage {
     /// Whether `recipe runtime remove` can delete any of it: false when all
     /// there is is the layout installed with the system.
     pub removable: bool,
-    /// The blobs imported into Ginux's cache under the state root, plus the
-    /// prepared bases (`cache/prepared`) and pristine roots (`cache/roots`)
-    /// built from them, as far as this user can read them.
-    pub system_bytes: u64,
 }
 
 /// The download cache of runtime layouts.
@@ -968,14 +961,6 @@ pub fn build_image() -> Result<BuildImage> {
             shipped.then(|| std::fs::metadata(image.shipped_layout()).map_or(0, |m| m.len()))
         })
         .sum::<u64>();
-    let state_root = state_root().unwrap_or_else(|_| STATE_ROOT.into());
-    let cache = Path::new(&state_root).join("cache");
-    let system_bytes = cached_images(&cache.join("oci/blobs/sha256"))
-        .iter()
-        .map(|(_, bytes)| bytes)
-        .sum::<u64>()
-        + tree_bytes(&cache.join("prepared/sha256"))
-        + tree_bytes(&cache.join("roots/sha256"));
     // With nothing downloaded, what is counted is the image installed with
     // Recipe: say where that one is.
     let path = match Image::Full.shipped_layout().parent() {
@@ -986,8 +971,23 @@ pub fn build_image() -> Result<BuildImage> {
         path,
         bytes: removable_bytes + shipped_bytes,
         removable: removable_bytes > 0 || shipped_bytes == 0,
-        system_bytes,
     })
+}
+
+/// The blobs imported into Ginux's root-owned cache under the state root, plus
+/// the prepared bases (`cache/prepared`) and pristine roots (`cache/roots`)
+/// built from them, as far as this user can read them. No public Ginux verb
+/// deletes them; Recipe's guard prunes the trees of images no longer allowed
+/// before each run.
+pub fn system_bytes() -> u64 {
+    let state_root = state_root().unwrap_or_else(|_| STATE_ROOT.into());
+    let cache = Path::new(&state_root).join("cache");
+    cached_images(&cache.join("oci/blobs/sha256"))
+        .iter()
+        .map(|(_, bytes)| bytes)
+        .sum::<u64>()
+        + tree_bytes(&cache.join("prepared/sha256"))
+        + tree_bytes(&cache.join("roots/sha256"))
 }
 
 /// `recipe runtime remove`: delete the downloaded runtime layouts. A

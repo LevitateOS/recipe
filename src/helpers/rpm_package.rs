@@ -212,13 +212,13 @@ pub fn payload<R: Read + 'static>(header: &Header, reader: R) -> Result<Box<dyn 
     );
     Ok(match header.compressor.as_str() {
         "zstd" => Box::new(zstd::Decoder::new(reader)?),
-        "xz" => Box::new(xz2::read::XzDecoder::new(reader)),
+        "xz" => Box::new(xz2::read::XzDecoder::new_multi_decoder(reader)),
         "lzma" => Box::new(xz2::read::XzDecoder::new_stream(
             reader,
             xz2::stream::Stream::new_lzma_decoder(u64::MAX)?,
         )),
         "gzip" => Box::new(flate2::read::MultiGzDecoder::new(reader)),
-        "bzip2" => Box::new(bzip2::read::BzDecoder::new(reader)),
+        "bzip2" => Box::new(bzip2::read::MultiBzDecoder::new(reader)),
         "" | "identity" => Box::new(reader),
         other => bail!(
             "RPM payload compressor `{other}` is not supported; Recipe reads zstd, xz, lzma, gzip, bzip2 and uncompressed payloads"

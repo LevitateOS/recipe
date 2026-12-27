@@ -1038,7 +1038,8 @@ pub fn reconcile(
         }
     }
     // A `.recipe-new` an earlier update wrote beside an `etc/` file of these
-    // packages goes when this change does not write it again.
+    // packages goes when this change does not write it again, unless the file
+    // is still the edited one and this change brings the same new version.
     let mut stale_new = Vec::new();
     for name in &names {
         if let Some(package) = old.packages.get(*name) {
@@ -1046,6 +1047,7 @@ pub fn reconcile(
                 if path.starts_with("etc/")
                     && prior.kind == "file"
                     && !beside.contains(path)
+                    && !(kept.contains(path) && untouched.contains(path))
                     && let Some(sha) = &prior.sha256
                 {
                     stale_new.push((format!("{path}.recipe-new"), sha.clone()));

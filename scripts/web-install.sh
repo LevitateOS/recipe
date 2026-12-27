@@ -56,7 +56,7 @@
 #                                               (for checking the classification)
 #     RECIPE_SUDOERS_GROUP=<group>|none         the group the sudoers rule names (default:
 #                                               sudo on Debian-family systems, else wheel,
-#                                               whichever exists); none writes no rule
+#                                               whichever exists); none writes no rule and empties a package's
 #     RECIPE_INSTALL_IMPORT=0                   do not import the runtime image now
 #
 # The six release formats (a tarball with install.sh and uninstall.sh, RPM, .deb, APK, AUR
@@ -373,6 +373,14 @@ ginux_files() {
 ginux_sudoers() {
 	if [ -z "$GROUP" ]; then
 		if [ "${RECIPE_SUDOERS_GROUP:-}" = none ]; then
+			# A package brings the rule. Only a comment is left in its file: a
+			# removed one can come back at an upgrade.
+			if [ "$DRY" = 1 ]; then
+				say "+ (when $SUDOERS_FILE is there) replace its content with a comment"
+			elif root_quiet test -f "$SUDOERS_FILE"; then
+				say "# No rule: Recipe was installed with RECIPE_SUDOERS_GROUP=none." >"$tmp/recipe-ginux"
+				install_root_file 0440 "$tmp/recipe-ginux" "$SUDOERS_FILE" || die "could not replace $SUDOERS_FILE."
+			fi
 			say "No sudoers rule (RECIPE_SUDOERS_GROUP=none): Ginux runs need root."
 		else
 			warn "neither a wheel nor a sudo group exists, so no sudoers rule was written: Ginux runs need root."

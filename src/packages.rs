@@ -217,7 +217,9 @@ impl PackageStore {
             return Ok(Vec::new());
         }
         readable_directory(&self.root)?;
-        let active = read_active_checked(&self.root, readable_directory)?;
+        let active = read_unlocked(&self.root, || {
+            read_active_checked(&self.root, readable_directory)
+        })?;
         Ok(active.packages.into_values().collect())
     }
 
@@ -469,10 +471,13 @@ impl PackageStore {
             return Ok(storage);
         }
         readable_directory(&self.root)?;
-        let active = read_active_checked(&self.root, readable_directory)?;
-        if let Some(target) = &active.target {
-            storage.active_bytes = generation_bytes(&self.root.join(target))?;
-        }
+        storage.active_bytes = read_unlocked(&self.root, || {
+            let active = read_active_checked(&self.root, readable_directory)?;
+            match &active.target {
+                Some(target) => generation_bytes(&self.root.join(target)),
+                None => Ok(0),
+            }
+        })?;
         Ok(storage)
     }
 
@@ -731,6 +736,19 @@ fn read_active_checked(root: &Path, directory: fn(&Path) -> Result<()>) -> Resul
         target: Some(target),
         schema: receipt.schema_version,
         packages: receipt.packages,
+    })
+}
+
+/// `read` the store without its lock. A change deletes the generation it
+/// replaced right after it switched the profile: when the profile changed
+/// under a read that failed, read once more.
+fn read_unlocked<T>(root: &Path, read: impl Fn() -> Result<T>) -> Result<T> {
+    let before = profile_target(root).ok();
+    read().or_else(|error| {
+        if profile_target(root).ok() == before {
+            return Err(error);
+        }
+        read()
     })
 }
 

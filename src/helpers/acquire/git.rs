@@ -242,8 +242,9 @@ fn select_commit(dest: &Path, commit: &str, url: &str) -> Result<(), Box<EvalAlt
         return Ok(());
     }
     let object = format!("{commit}^{{commit}}");
-    let present = cmd::capture(git(Some(dest), &["cat-file", "-e", &object]))?;
-    // `cat-file -e` exits 1 for a missing object; anything else is a broken repository.
+    let present = cmd::capture(git(Some(dest), &["cat-file", "-e", commit]))?;
+    // `cat-file -e` exits 1 for a missing object named plainly (with `^{commit}`
+    // it exits 128); anything else is a broken repository.
     match present.exit {
         crate::process::Exit::Code(0) => {}
         crate::process::Exit::Code(1) => {

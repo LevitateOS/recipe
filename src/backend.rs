@@ -137,8 +137,7 @@ impl Runner<'_> {
                     reason: "runs on the host (with the programs of the root it is given)".into(),
                 }
             } else {
-                let eligibility =
-                    crate::execution::eligibility(&node.recipe, invocation.search_path)?;
+                let eligibility = crate::execution::eligibility(node, invocation.search_path)?;
                 crate::execution::Placement::choose(
                     invocation.options.execution.execution,
                     &eligibility,

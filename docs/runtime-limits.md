@@ -124,7 +124,8 @@ What the guard does. It is root-owned and takes the same arguments as the helper
 (`--protocol 1`, the two fixed roots, a verb). It allows only Recipe's verbs
 (`import`, `inject`, `start`, `status`, `stop`, `delete`, `extract`), only on
 instances named `recipe-<uid>-*` where `<uid>` is the uid sudo records for the
-caller (`SUDO_UID`/`SUDO_GID` are the only source of the caller; uid 0 may use
+caller (`SUDO_UID`/`SUDO_GID`, or the account in `DOAS_USER` under doas, are
+the only source of the caller; uid 0 may use
 any uid's names), and clears the environment before it runs the helper. It
 reads the instance config Recipe imports with the caller's identity and
 re-renders it from validated fields (the worker as `init`, no port forwards, no

@@ -881,7 +881,7 @@ These helpers write into a system tree, with the tree as the first argument:
 | `put(tree, path, text, mode)` | writes `text` at `path` in the tree, replacing what is there, with `mode` in the target metadata |
 | `put_link(tree, path, target)` | a symbolic link at `path` to `target` |
 | `tree_text(tree, path)` | the text of a packaged file; fails naming the file when the packages no longer ship it |
-| `enable_service(tree, unit, service)` | on an `rpm` tree the links `systemctl enable` makes for the systemd `unit`, with its `Alias=` names; on an `apk` tree the OpenRC `service` in the default runlevel; an empty name skips that system |
+| `enable_service(tree, unit, service)` | on an `rpm` tree the links `systemctl enable` makes for the systemd `unit`: its `WantedBy=` and `RequiredBy=` targets (`multi-user.target` when it names neither) and its `Alias=` names; on an `apk` tree the OpenRC `service` in the default runlevel; an empty name skips that system |
 
 ## 6. Steps, states and commands
 
@@ -911,9 +911,9 @@ happen, as part of install.
 | `installed` | the receipt lists it (any version) |
 
 Recipe decides the state from its own records: a download by its
-SHA-256 in the store; a result by its identity and the checksums Recipe
-recorded for its files; an installed program by its receipt. No recipe code
-runs to decide it.
+SHA-256 in the store; a result by its identity and the recorded size of its
+archive; an installed program by its receipt. No recipe code runs to decide
+it. A run checks the archive's SHA-256 before it uses the result.
 
 The identity of a build is the recipe's text, its base, its
 modules, its pins file, the checksums of the selected sources and pins, its
@@ -1039,10 +1039,7 @@ runs again each time, so current facts stay current.
 There is no `save`, `saved`, `checkpoint` or `reached`: a recipe cannot keep a
 value across an interruption, and `build` is always called from its top. What
 `--no-persist-state` turns off is the kept downloads and results, not
-managed execution or publication. `--restore-file` is
-an option Recipe uses to seed a run with kept downloads or the target view (the
-members are merged into the tar injected into the instance); it restores no
-checkpoint.
+managed execution or publication.
 
 A build that is long enough to be worth restarting in parts is written as
 several recipes that depend on one another (`deps`, `build_deps`): each finished recipe
@@ -1052,7 +1049,9 @@ this in `distro/builder` (`linux-source`, `linux-compile`, `linux`).
 ## 8. JSON
 
 Every command below prints JSON with `--json`, and when its output is piped.
-`schema_version` is 1 in each.
+`schema_version` is 1 in each. `recipe snapshot` always prints JSON: the answers
+of 8.1 (`list`), 8.2 (`installed`), 8.3 (`updates`) and the history (`history`)
+in one call, and 8.4 (`storage`) with `--include-storage`, when it can be read.
 
 ### 8.1 `recipe list --json`
 
@@ -1126,7 +1125,7 @@ Each package:
 | `hidden` | the system commands its commands come before on `PATH`, as in `list --json` |
 | `keep` | the keep option |
 | `on_disk` | `{"downloads": BYTES, "build": BYTES}`: material it holds beside the installed files |
-| `update` | `null`, or `{"to": VERSION, "reason": "version" or "recipe", "source": NAME}`: the recipe as last fetched names another version or is another file. Nothing is fetched to know it. |
+| `update` | `null`, or `{"to": VERSION, "reason": "version" or "recipe", "source": NAME}`: the recipe as last fetched names another version, or it or a file its source lists with it (its pins, a module) is another file. Nothing is fetched to know it. |
 
 "Newer upstream" is not here: it is
 known only when the user asks (section 8.3).
@@ -1207,7 +1206,8 @@ except `firefox` or one of the system's own programs when a newer signed app upd
 neither is one from an earlier release that the current one no longer carries.
 A package has an update when the newer recipe names another version, when its
 recipe's content digest differs from the installed `recipe_digest`, or when
-the source publishes another recipe file than the one it was installed from.
+the source publishes another recipe file than the one it was installed from, or
+another file listed with it (its pins, a module).
 The recipe is the one `recipe --system update NAME` runs: the release's, else
 that of the source it was installed from while that is there (and no other's, also
 when its list is not on this computer: then the package is in `problems`), else that

@@ -401,10 +401,13 @@ pub fn account_lines(root: &Path, passwd: &str, group: &str) -> Result<Vec<Strin
     Ok(lines)
 }
 
+/// The folder of [`staging`] in a root.
+pub const STAGING: &str = ".recipe-apply-release";
+
 /// A private, empty folder on the filesystem of the root at `root`, where the
 /// base is unpacked so its files can be moved into the root.
 pub fn staging(root: &Path) -> Result<PathBuf> {
-    let dir = root.join(".recipe-apply-release");
+    let dir = root.join(STAGING);
     if fs::symlink_metadata(&dir).is_ok() {
         crate::fsx::make_removable(&dir);
         fs::remove_dir_all(&dir)

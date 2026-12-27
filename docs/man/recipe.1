@@ -457,7 +457,8 @@ recipe, through its UPSTREAM declaration or its latest() function, and tells wha
 it found in a separate list (installed, recipe_version, latest, newer, how,
 error). It only tells: a recipe is never edited and a version the recipe does not
 name is never installed. A package has an update when its recipe names another version or
-its source publishes another recipe file for it. A package whose name the release
+its source publishes another recipe file for it, or another file listed with that
+one (its pins, a module). A package whose name the release
 source carries (see \fBsource\fR) is at the release's version and is never listed.
 Each row says whether what the newer recipe newly asks for is known
 (changes_known): for a package installed before Recipe recorded its NEEDS it is
@@ -518,6 +519,12 @@ Print the program's state (none, downloaded, built or installed) from Recipe's
 own records; no recipe code runs. It exits 0 whatever the state. With --json:
 name, version, state, installed_version, keep, the steps the recipe has and
 on_disk (downloads, build bytes).
+.TP
+.B snapshot [\-\-include\-storage]
+What \fBlist\fR, \fBinstalled\fR, \fBupdates\fR and \fBhistory\fR answer, in one
+call, for a front end. Always JSON: schema_version and those four under their
+names. \fB\-\-include\-storage\fR adds what \fBstorage\fR answers, under
+storage, when it can be read.
 .TP
 .B list
 List declared recipe metadata without evaluating setup/helper code.

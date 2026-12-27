@@ -3,11 +3,11 @@
 //! own records, never from recipe code:
 //!
 //! - downloaded: a kept generation holds the run's downloads (`recipe
-//!   download` left them), and its archive still has the SHA-256 Recipe recorded. The
+//!   download` left them), and its archive still has the length Recipe recorded. The
 //!   sources' and the pins' SHA-256 are part of the recipe text and the pins
 //!   file, which the state key names;
 //! - built: a kept finished result whose state key is the current one and
-//!   whose archive still has the SHA-256 Recipe recorded;
+//!   whose archive still has the length Recipe recorded;
 //! - installed: the receipt (the caller reads it: `crate::packages`, or a
 //!   root's receipt for the system scope).
 //!

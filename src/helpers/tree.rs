@@ -120,8 +120,9 @@ pub fn tree_text(tree: &str, path: &str) -> Result<String, Box<EvalAltResult>> {
 
 /// `enable_service(tree, unit, service)`: start a system service at boot in
 /// this system's init's own form. On an `rpm` tree (systemd) the links
-/// `systemctl enable` makes for `unit`, its `Alias=` names included (D-Bus
-/// activation finds `dbus-org.*` through them); on an `apk` tree (OpenRC)
+/// `systemctl enable` makes for `unit`: its `WantedBy=` and `RequiredBy=`
+/// targets (`multi-user.target` for one that names neither) and its `Alias=`
+/// names (D-Bus activation finds `dbus-org.*` through them); on an `apk` tree (OpenRC)
 /// `service` in the default runlevel. An empty name skips that system.
 pub fn enable_service(tree: &str, unit: &str, service: &str) -> Result<(), Box<EvalAltResult>> {
     match FORMAT.with(Cell::get) {
@@ -132,17 +133,27 @@ pub fn enable_service(tree: &str, unit: &str, service: &str) -> Result<(), Box<E
             let file = format!("usr/lib/systemd/system/{unit}");
             let text = tree_text(tree, &file)?;
             let target = format!("/{file}");
-            put_link(
-                tree,
-                &format!("etc/systemd/system/multi-user.target.wants/{unit}"),
-                &target,
-            )?;
+            let mut wanted = false;
             for line in text.lines() {
                 if let Some(aliases) = line.strip_prefix("Alias=") {
                     for alias in aliases.split_whitespace() {
                         put_link(tree, &format!("etc/systemd/system/{alias}"), &target)?;
                     }
                 }
+                for (key, folder) in [("WantedBy=", "wants"), ("RequiredBy=", "requires")] {
+                    let Some(names) = line.strip_prefix(key) else {
+                        continue;
+                    };
+                    for name in names.split_whitespace() {
+                        let link = format!("etc/systemd/system/{name}.{folder}/{unit}");
+                        put_link(tree, &link, &target)?;
+                        wanted = true;
+                    }
+                }
+            }
+            if !wanted {
+                let link = format!("etc/systemd/system/multi-user.target.wants/{unit}");
+                put_link(tree, &link, &target)?;
             }
             Ok(())
         }

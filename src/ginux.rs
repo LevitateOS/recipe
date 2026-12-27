@@ -627,10 +627,12 @@ impl Ginux {
     fn command_via(&self, helper: &Path) -> Command {
         let mut command = Command::new(&self.cli);
         // A CLI that is root runs the helper directly, so the ids of an outer
-        // `sudo` would name its caller to the helper. sudo sets its own.
+        // `sudo` or `doas` would name its caller to the helper. Each sets its
+        // own.
         command
             .env_remove("SUDO_UID")
             .env_remove("SUDO_GID")
+            .env_remove("DOAS_USER")
             .env(crate::runtime::HELPER_ENV, helper)
             .arg("--state-root")
             .arg(&self.state_root)

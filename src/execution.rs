@@ -133,19 +133,8 @@ impl Placement {
     }
 }
 
-/// Examine `recipe`, its `extends` base and its imported modules.
-pub fn eligibility(recipe: &Path, search_path: Option<&Path>) -> Result<Eligibility> {
-    let recipe = recipe
-        .canonicalize()
-        .with_context(|| format!("cannot resolve recipe {}", recipe.display()))?;
-    eligibility_of(
-        &crate::needs::declaration(&recipe, search_path)?,
-        search_path,
-    )
-}
-
-/// [`eligibility`] of a recipe whose declaration was already read.
-fn eligibility_of(
+/// Examine a recipe already read, its `extends` base and its imported modules.
+pub fn eligibility(
     declaration: &crate::needs::Declaration,
     search_path: Option<&Path>,
 ) -> Result<Eligibility> {
@@ -217,10 +206,10 @@ fn eligibility_of(
 /// Where `--execution auto` runs `recipe` itself, `host` or `ginux`, for a
 /// front end; None when it cannot be read.
 pub fn runs_in(
-    recipe: &crate::needs::Declaration,
+    declaration: &crate::needs::Declaration,
     search_path: Option<&Path>,
 ) -> Option<&'static str> {
-    let eligibility = eligibility_of(recipe, search_path).ok()?;
+    let eligibility = eligibility(declaration, search_path).ok()?;
     Some(if eligibility.host() { "host" } else { "ginux" })
 }
 

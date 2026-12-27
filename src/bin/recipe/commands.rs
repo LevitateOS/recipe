@@ -92,11 +92,9 @@ fn changed_package(command: &Commands) -> Option<Option<String>> {
 /// A recipe named on the command line, as a front end shows it: without its
 /// source and without `.rhai`.
 fn change_name(recipe: &Path) -> String {
-    let text = recipe
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    // Only `.rhai` is an ending: a name may hold a dot (python3.12).
+    let file = recipe.file_name().unwrap_or_default().to_string_lossy();
+    let text = file.strip_suffix(".rhai").unwrap_or(&file).to_owned();
     match text.split_once(':') {
         Some((source, name)) if levitate_recipe::catalog::is_source_name(source) => name.to_owned(),
         _ => text,
@@ -509,8 +507,8 @@ fn run(cli: Cli) -> Result<()> {
 
         Commands::Snapshot { include_storage } => {
             let list = list_recipes_value(&lookup, &package_store, &engine_options)?;
-            let installed = installed_json(&package_store, &lookup, &engine_options)?;
             let updates = updates(&package_store, &lookup)?;
+            let installed = installed_json(&package_store, &engine_options, &updates)?;
             let history = serde_json::json!({
                 "schema_version": 1,
                 "history": package_store.history()?,
@@ -532,7 +530,8 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Installed => {
-            let result = installed_json(&package_store, &lookup, &engine_options)?;
+            let updates = updates(&package_store, &lookup)?;
+            let result = installed_json(&package_store, &engine_options, &updates)?;
             emit_result(&result, json_output.as_deref(), json, "Installed packages")?;
         }
 
@@ -1123,22 +1122,21 @@ fn installed_already(
 /// offline "Update" mark.
 fn installed_json(
     store: &PackageStore,
-    lookup: &Lookup,
     options: &EngineOptions<'_>,
+    updates: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let marks: std::collections::BTreeMap<String, serde_json::Value> =
-        updates(store, lookup)?["updates"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|update| {
-                Some((
-                    update["name"].as_str()?.to_owned(),
-                    serde_json::json!({"to": update["to"], "reason": update["reason"],
-                    "source": update["source"]}),
-                ))
-            })
-            .collect();
+    let marks: std::collections::BTreeMap<String, serde_json::Value> = updates["updates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|update| {
+            Some((
+                update["name"].as_str()?.to_owned(),
+                serde_json::json!({"to": update["to"], "reason": update["reason"],
+                "source": update["source"]}),
+            ))
+        })
+        .collect();
     let mut packages = Vec::new();
     for package in store.list()? {
         let on_disk = held_beside(&package.recipe, options).unwrap_or_default();
@@ -1955,7 +1953,10 @@ fn update_from(
 ) -> Result<(serde_json::Value, bool)> {
     // The keep option, as for install.
     let keep = remember_keep(env.options.state_dir, &installed.name, env.keep)?;
-    if installed.source.is_some() && recipe_path == installed.recipe {
+    // The receipt's path has its links resolved.
+    if installed.source.is_some()
+        && std::fs::canonicalize(recipe_path).is_ok_and(|path| path == installed.recipe)
+    {
         let freed = if keep {
             0
         } else {
@@ -2022,13 +2023,7 @@ fn remove_from(env: &RemoveEnv<'_>, recipe: &Path) -> Result<(serde_json::Value,
         .transpose()?
         .flatten()
     {
-        Some(installed) => {
-            let removed = env.store.remove(&installed.name)?;
-            if let Some(source) = &removed.source {
-                env.sources.forget(source, &removed.name, None);
-            }
-            Some(removed)
-        }
+        Some(installed) => Some(env.store.remove(&installed.name)?),
         None => None,
     };
     // The recipe the program was installed from names its material;
@@ -2133,6 +2128,12 @@ fn remove_from(env: &RemoveEnv<'_>, recipe: &Path) -> Result<(serde_json::Value,
         "version": version, "steps": [], "outputs": {}, "dependencies": [],
         "profile": env.store.profile_path()});
     finish_run(&mut result, state, freed, env.keep);
+    // Last: the fetched recipe is read above, and names the kept material.
+    if let Some(removed) = &removed
+        && let Some(source) = &removed.source
+    {
+        env.sources.forget(source, &removed.name, None);
+    }
     Ok((result, removed.is_some()))
 }
 
@@ -2473,7 +2474,8 @@ fn updates(store: &PackageStore, lookup: &Lookup) -> Result<serde_json::Value> {
         let to = entry["version"].as_str().unwrap_or_default();
         // A source publishes the checksum of each recipe file; a folder does not.
         let published = entry["files"][0]["sha256"].as_str();
-        let other_file = published.is_some() && published != installed.sha256.as_deref();
+        let other_file = published.is_some() && published != installed.sha256.as_deref()
+            || sources::other_beside(&entry, &installed.recipe, None);
         let reason = if !to.is_empty() && to != installed.version {
             "version"
         } else if other_file {
@@ -3117,7 +3119,7 @@ fn show_info(recipe_path: &Path, recipes_path: &Path, json: bool) -> Result<()> 
     let declaration = levitate_recipe::needs::declaration(recipe_path, search_path)?;
     // Only a recipe that starts programs runs them in Ginux, where the
     // network grant is by port.
-    let network_note = levitate_recipe::execution::eligibility(recipe_path, search_path)
+    let network_note = levitate_recipe::execution::eligibility(&declaration, search_path)
         .ok()
         .filter(|eligibility| eligibility.blocker.is_some())
         .and_then(|_| levitate_recipe::catalog::network_note(&declaration.needs.network));
@@ -3305,7 +3307,7 @@ fn show_info(recipe_path: &Path, recipes_path: &Path, json: bool) -> Result<()> 
         }
     }
     // Where `--execution auto` runs it, from its source alone.
-    if let Ok(eligibility) = levitate_recipe::execution::eligibility(recipe_path, search_path) {
+    if let Ok(eligibility) = levitate_recipe::execution::eligibility(&declaration, search_path) {
         let minimal = levitate_recipe::needs::declarations(recipe_path, search_path)
             .ok()
             .and_then(|graph| graph.last().map(|d| d.needs.runtime))

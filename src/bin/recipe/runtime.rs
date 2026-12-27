@@ -30,9 +30,10 @@ pub(crate) fn execute(command: &RuntimeCommands, cli: &Cli) -> Result<()> {
             let downloaded = runtime::images_directory()?;
             let freed = runtime::remove_build_image()?;
             let image = runtime::build_image()?;
+            let system_bytes = runtime::system_bytes();
             let result = serde_json::json!({"schema_version": 1, "freed_bytes": freed,
                 "path": downloaded, "remaining_bytes": image.bytes,
-                "system_bytes": image.system_bytes});
+                "system_bytes": system_bytes});
             let json = cli.json || !std::io::stdout().is_terminal();
             if let Some(path) = &cli.json_output {
                 std::fs::write(path, serde_json::to_string(&result)?)
@@ -50,10 +51,10 @@ pub(crate) fn execute(command: &RuntimeCommands, cli: &Cli) -> Result<()> {
                         " An image is downloaded again when a recipe needs one that Ginux has not imported."
                     }
                 );
-                if image.system_bytes > 0 {
+                if system_bytes > 0 {
                     println!(
                         "The {} bytes of images imported into Ginux's cache under {} stay: Ginux has no command that deletes an imported image. The prepared trees of images Recipe no longer allows are removed before the next run.",
-                        image.system_bytes,
+                        system_bytes,
                         runtime::state_root().unwrap_or_else(|_| runtime::STATE_ROOT.into())
                     );
                 }

@@ -6,9 +6,9 @@
 //! finished run's `work` and `out` with its record: the archive's SHA-256
 //! and length, how far the run got ([`Reached`]: the downloads, or a
 //! finished result with its outputs) and the state key
-//! ([`crate::state::key`]). A generation counts only while its archive still
-//! has the recorded SHA-256 and length. An interrupted run keeps nothing: its
-//! step starts again.
+//! ([`crate::state::key`]). A run uses a generation only while its archive
+//! still has the recorded SHA-256 and length; a listing compares the length
+//! alone. An interrupted run keeps nothing: its step starts again.
 use crate::inputs::PreparedInvocation;
 use crate::worker::records::InvocationOptions;
 use anyhow::{Context, Result, bail, ensure};
@@ -148,6 +148,21 @@ impl Record {
             bail!("saved state outputs or key mismatch");
         }
         Ok(())
+    }
+
+    /// The record of an identity with nothing saved.
+    fn none(identity: String, key: &str) -> Record {
+        Record {
+            version: RECORD_VERSION,
+            identity,
+            generation: 0,
+            archive: String::new(),
+            sha256: String::new(),
+            bytes: 0,
+            reached: Reached::Downloaded,
+            outputs: BTreeMap::new(),
+            key: key.to_owned(),
+        }
     }
 
     /// The generation directory name; valid after [`Self::validate`].
@@ -372,31 +387,25 @@ impl Retained {
                 if record.bytes > options.execution.archive_bound() {
                     bail!("saved state identity or format mismatch");
                 }
-                let folder = record.folder();
-                if fs::symlink_metadata(directory.join(folder))?
-                    .file_type()
-                    .is_symlink()
-                {
-                    bail!("saved generation directory is a symlink");
+                match fs::symlink_metadata(directory.join(record.folder())) {
+                    Ok(folder) if folder.file_type().is_symlink() => {
+                        bail!("saved generation directory is a symlink")
+                    }
+                    Ok(_) => record,
+                    // A clean-up was cut off after it deleted the folder:
+                    // nothing is saved.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Record::none(identity, key)
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                record
             }
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
-                Record {
-                    version: RECORD_VERSION,
-                    identity,
-                    generation: 0,
-                    archive: String::new(),
-                    sha256: String::new(),
-                    bytes: 0,
-                    reached: Reached::Downloaded,
-                    outputs: BTreeMap::new(),
-                    key: key.to_owned(),
-                }
+                Record::none(identity, key)
             }
             Err(error) => return Err(error),
         };
@@ -848,7 +857,10 @@ struct ScopeAbout {
 
 fn write_scope_about(scope: &Path, recipe: &Path, destination: &Path) -> Result<()> {
     let path = scope.join(SCOPE_ABOUT);
-    if crate::fsx::open_regular(&path).is_ok() {
+    // One a power loss left empty is written again.
+    if crate::fsx::open_regular(&path)
+        .is_ok_and(|file| serde_json::from_reader::<_, ScopeAbout>(file).is_ok())
+    {
         return Ok(());
     }
     let mut file = tempfile::NamedTempFile::new_in(scope)?;
@@ -856,6 +868,7 @@ fn write_scope_about(scope: &Path, recipe: &Path, destination: &Path) -> Result<
         recipe: recipe.to_owned(),
         destination: destination.to_owned(),
     })?)?;
+    file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
 }
@@ -966,7 +979,7 @@ impl Scope {
 
     /// How far the current generation of an identity whose state key is
     /// `key` got, counting only one whose archive still has the recorded
-    /// SHA-256 and length (each archive is read once to check it).
+    /// length. No archive is read: a run checks the SHA-256 of the one it uses.
     pub fn reached(&self, key: &str) -> Result<Option<Reached>> {
         let mut best = None;
         for generation in self.generations()? {
@@ -1101,13 +1114,11 @@ impl Generation {
         self.record.bytes
     }
 
-    /// Its archive still has the SHA-256 and length its record names.
+    /// Its archive still has the length its record names.
     fn intact(&self) -> bool {
-        let Ok(mut file) = crate::fsx::open_regular(&self.archive) else {
-            return false;
-        };
-        crate::fsx::copy_hashed(&mut file, &mut std::io::sink(), u64::MAX)
-            .is_ok_and(|(bytes, digest)| bytes == self.record.bytes && digest == self.record.sha256)
+        crate::fsx::open_regular(&self.archive)
+            .and_then(|file| Ok(file.metadata()?))
+            .is_ok_and(|metadata| metadata.len() == self.record.bytes)
     }
 }
 

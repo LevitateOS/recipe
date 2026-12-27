@@ -38,7 +38,7 @@ sudo recipe --system installed         # the booted root's software, and the oth
 sudo recipe --system state firewall
 sudo recab boot-other                  # start the other root at the next boot, once
 sudo reboot
-sudo firewall-cmd --state
+sudo recfirewall state
 ```
 
 An app for yourself does not take this route. `recipe install ripgrep`, without
@@ -500,7 +500,8 @@ Writing into any root (the other root, the running root, or `--root`):
   `etc/` that no package owns where one brings its own, such as the edited file of
   a removed program, is kept the same way. Any other
   changed file still refuses the change. A `NAME.recipe-new` still as Recipe wrote
-  it goes when its package is removed, or when an update no longer needs it.
+  it goes when its package is removed, or when an update no longer needs it; one
+  for a file that is still the edited one stays while the new version is the same.
 - **Group membership.** Account lines may be `m USER GROUP` (sysusers.d): USER is
   added to GROUP's member list in `group` and `gshadow` (creating a missing user or
   group as `u USER -` / `g GROUP -`); already a member, nothing changes. The receipt
@@ -904,7 +905,7 @@ What runs the guard:
   guard, never the helper. The guard allows only Recipe's verbs (`import`,
   `inject`, `start`, `status`, `stop`, `delete`, `extract`) on instances named
   `recipe-<uid>-*` (the caller's own uid; uid 0 may use any uid's), takes the
-  caller only from `SUDO_UID`/`SUDO_GID`, clears the environment, and re-renders
+  caller only from `SUDO_UID`/`SUDO_GID` (`DOAS_USER` under doas), clears the environment, and re-renders
   the instance config Recipe imports from validated fields (the worker as init,
   no forwards, no hooks, no unknown keys, an image named by `@sha256:`, the
   unprivileged `[access]` identity). For a caller other than root the image's

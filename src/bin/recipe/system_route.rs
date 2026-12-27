@@ -1093,12 +1093,16 @@ pub(super) fn write_finished(
                 written.into_iter().map(Ok).collect()
             }
             Err(error) => {
+                let mut unmended = String::new();
                 let finished = match mend(cli, site) {
                     Ok((now, finished)) => {
                         *held = now;
                         Some(finished)
                     }
-                    Err(_) => None,
+                    Err(problem) => {
+                        unmended = format!("; {problem:#}");
+                        None
+                    }
                 };
                 if finished == Some(true) {
                     named
@@ -1114,11 +1118,14 @@ pub(super) fn write_finished(
                 } else {
                     (0..named.len())
                         .map(|i| {
-                            Err(if i == 0 {
-                                anyhow::anyhow!("{error:#}")
-                            } else {
-                                anyhow::anyhow!("batched commit failed: {error:#}")
-                            })
+                            // recab's refusal stays one: it is the exit code.
+                            Err(super::recab_lock::refusal_of(&error).unwrap_or_else(|| {
+                                if i == 0 {
+                                    anyhow::anyhow!("{error:#}{unmended}")
+                                } else {
+                                    anyhow::anyhow!("batched commit failed: {error:#}{unmended}")
+                                }
+                            }))
                         })
                         .collect()
                 }
@@ -1186,6 +1193,7 @@ fn write_each(
                     }
                 }
                 Err(problem) => {
+                    eprintln!("recipe: warning: {problem:#}");
                     ended = Some(format!("{problem:#}"));
                     Err(error)
                 }
@@ -2111,6 +2119,8 @@ fn updates_command(cli: &Cli) -> Result<()> {
                 continue;
             }
             "recipe"
+        } else if sources::other_beside(entry, &package.recipe, release.as_ref()) {
+            "recipe"
         } else {
             match (published, &taken) {
                 (Some(published), Some(taken)) if published != taken => "recipe",
@@ -2551,11 +2561,9 @@ fn change_running(cli: &Cli) -> Option<bool> {
 const KEEP_REFUSAL: &str = "a system change keeps no downloads or build material: its producer run deletes them once the change is produced; --keep applies to a person's own installs (recipe install NAME --keep)";
 
 fn stem(recipe: &Path) -> String {
-    let text = recipe
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    // Only `.rhai` is an ending: a name may hold a dot (python3.12).
+    let file = recipe.file_name().unwrap_or_default().to_string_lossy();
+    let text = file.strip_suffix(".rhai").unwrap_or(&file).to_owned();
     match text.split_once(':') {
         Some((source, name)) if levitate_recipe::catalog::is_source_name(source) => name.to_owned(),
         _ => text,
@@ -2772,6 +2780,11 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
                     if action == "install" && ended.is_none() {
                         ended = Some(format!("not begun, because {named} failed before it"));
                     }
+                    if cli.machine_events {
+                        failed_step(&named, "install", &error);
+                        recipe_ended(&named, Err(&error));
+                    }
+                    eprintln!("{named} was not {}: {error:#}", past(action));
                     outcomes.failed(&named, error);
                 }
                 Prepared::Run(path) => {
@@ -2838,6 +2851,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
                 Err(error)
             }
             Err(problem) => {
+                eprintln!("recipe: warning: {problem:#}");
                 ended = Some(format!("{problem:#}"));
                 Err(error)
             }
@@ -3007,7 +3021,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
         }
     };
     let services = if roots.is_none() && cli.root.is_none() {
-        updated_services(&written, &after)
+        updated_services(site.root, &written, &after)
     } else {
         Vec::new()
     };
@@ -3049,18 +3063,20 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
 /// The packages of `written` that came with a signed app update and have a
 /// service. Recipe restarts none: a login screen or a firewall that stops at
 /// the wrong moment costs more than an old one that runs until the restart.
-fn updated_services(written: &[String], held: &Receipt) -> Vec<String> {
+/// A system tool's OpenRC script is the base's, not its update's.
+fn updated_services(root: &Path, written: &[String], held: &Receipt) -> Vec<String> {
     written
         .iter()
         .filter(|name| {
             held.packages.get(*name).is_some_and(|package| {
                 sources::app_update_serial(&package.recipe).is_some()
-                    && package.files.iter().any(|(path, entry)| {
+                    && (package.files.iter().any(|(path, entry)| {
                         entry.kind == "file"
                             && ["usr/lib/systemd/system/", "etc/init.d/"]
                                 .iter()
                                 .any(|folder| path.starts_with(folder))
-                    })
+                    }) || sources::tool(name).is_some()
+                        && root.join("etc/init.d").join(name).is_file())
             })
         })
         .cloned()
@@ -3138,10 +3154,10 @@ fn resolve_for(
     root: &Path,
 ) -> Result<PathBuf> {
     let paths = folders(cli)?;
-    let root = root.to_path_buf();
+    let of = root.to_path_buf();
     let given = cli.root.is_some();
     let sources = Sources::new(&store(cli)?)
-        .with_release(move || release_of(given, &root))
+        .with_release(move || release_of(given, &of))
         .for_system_change();
     let explicit = explicit(cli);
     let lookup = Lookup {
@@ -3150,7 +3166,7 @@ fn resolve_for(
         purpose: sources::Purpose::Install,
         system: true,
     };
-    if action == "update"
+    let path = if action == "update"
         && !explicit
         && !recipe.is_file()
         && !recipe.to_string_lossy().contains(['/', ':'])
@@ -3158,10 +3174,35 @@ fn resolve_for(
             .find(recipe)
             .or_else(|_| installed.find(Path::new(&stem(recipe))))
     {
-        return update_path(package, &lookup, &sources, place);
+        update_path(package, &lookup, &sources, place)?
+    } else {
+        std::fs::canonicalize(resolve_recipe_path(recipe, &lookup)?)?
+    };
+    let search = cli
+        .recipes_path
+        .clone()
+        .or_else(|| search_folder(&path, root));
+    // A graph that cannot be read is the producer's to report.
+    let nodes = levitate_recipe::needs::declarations(&path, search.as_deref()).unwrap_or_default();
+    // A file that lies as an app update does is one only where the release
+    // source holds it: there it was checked ([`sources::Release::with_updates`]).
+    // That goes for the recipe and for every one it needs.
+    for file in std::iter::once(&path).chain(nodes.iter().map(|node| &node.recipe)) {
+        if sources::app_update_serial(file).is_none() {
+            continue;
+        }
+        let held = file
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| sources.release()?.update(name))
+            .and_then(|(held, _)| std::fs::canonicalize(held).ok());
+        anyhow::ensure!(
+            held.is_some() && held == std::fs::canonicalize(file).ok(),
+            "{} is not a signed app update this system holds for its release; name the program instead (`recipe --system update NAME`)",
+            file.display()
+        );
     }
-    let path = resolve_recipe_path(recipe, &lookup)?;
-    Ok(std::fs::canonicalize(path)?)
+    Ok(path)
 }
 
 /// The recipe that updates the installed `package` by name: the release's

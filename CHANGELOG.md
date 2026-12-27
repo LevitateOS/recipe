@@ -5,13 +5,6 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-
-- A file whose connection is cut while it downloads is continued from the bytes that arrived, within the same run, instead of starting again from zero and then failing on the network byte limit. The attempts are counted anew when new bytes had arrived. The SHA-256 of the complete file still decides.
-- `recipe list`, `snapshot` and `source list` no longer compile a recipe again for every program that needs it. The answers are the same.
-
 ## [0.5.0] - 2026-12-27
 
 ### Added
@@ -20,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Signed updates between two releases for the groups that are the system's own programs: `firewall` (recfirewall), `login-screen` (reclogin), `rec-apps` (Recipe and Recdirstat) and `web-console` (recweb). Such an update replaces the group's package, only where it is installed, and the next release's recipe replaces it again.
 - A signed update of one of the system's tools can bring the tool's own files under `/usr` that changed, such as a service file or an app's menu entry, besides its programs.
 - After such an update of a package with a service, on a system with one root, the answer says that what runs keeps the version it was started with (`restart_needed`). Recipe restarts nothing.
+
+### Changed
+
+- A file whose connection is cut while it downloads is continued from the bytes that arrived, within the same run, instead of starting again from zero and then failing on the network byte limit. The attempts are counted anew when new bytes had arrived. The SHA-256 of the complete file still decides.
+- `recipe list`, `snapshot` and `source list` no longer compile a recipe again for every program that needs it. The answers are the same.
 
 ### Fixed
 
@@ -48,6 +46,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When an install fails after a needed program was built, the next try uses what that program's run kept instead of downloading and building it again.
 - A system change gives a new account neither id 0 nor an id another account has, and says when an account joins `wheel`.
 - A system change holds a fetched recipe to the release's rule for system groups also when its catalog entry leaves out the kind.
+- A file in a folder that only looks like a signed app update is refused by `recipe --system`; only the update the release source holds counts as one, also for a program another recipe needs.
+- A recipe that a remote source lists among a recipe's files is taken from the release, when the release carries it, also where the entry does not name it as needed.
+- The installer run with `RECIPE_SUDOERS_GROUP=none` empties the sudoers rule a package brought, instead of leaving it while saying there is none.
+- Under doas, Ginux's guard takes the caller from `DOAS_USER`, not as root.
+- When a system change cannot be written and what it began cannot be repaired either, the failure says so.
+- recab's refusal of a change of several programs ends with exit code 21 again.
+- With several names, `--system` sends the failure events for a name that cannot be found.
+- A name with a dot, such as `python3.12`, is no longer cut at the dot.
+- An update keeps the `NAME.recipe-new` beside an edited file while the new version it holds is still the one shipped.
+- A clean-up that was cut off no longer makes later runs of the recipe fail.
+- `apply-release` removes the staging folder an interrupted run left.
+- `recipe updates`, also with `--system`, lists a program whose source changed only its pins or another file beside its recipe.
+- With a home or data folder reached through a link, `recipe update` no longer installs an unchanged program again.
+- Two runs that fetch the same source at once no longer disturb each other's files.
+- `recipe list` and `recipe storage` read again when an install or removal replaced the store under them.
+- A description of kept files that a power loss left empty is written again.
+- Removing a program from a remote source deletes its kept downloads and build material too.
+- A git commit that no branch or tag holds is fetched from the server.
+- Archives made of several compressed pieces, as pbzip2 makes them, are read whole.
+- A tar archive that lists a read-only folder before its files unpacks.
+- `enable_service` links a systemd unit where its `WantedBy=` and `RequiredBy=` say.
+- After an update of recagent on AcornOS with one root, the answer says that a restart is needed.
+- Listing programs no longer reads their kept downloads and build results completely, which took long for large ones.
 
 ## [0.4.2] - 2026-12-26
 

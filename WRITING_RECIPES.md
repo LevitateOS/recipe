@@ -438,7 +438,7 @@ declare.
 | `put(tree, path, text, mode)` | writes `text` at `path` in the tree, replacing what is there, with `mode` in the target metadata |
 | `put_link(tree, path, target)` | a symbolic link at `path` to `target` |
 | `tree_text(tree, path)` | the text of a packaged file; fails naming the file when the packages no longer ship it |
-| `enable_service(tree, unit, service)` | on an `rpm` tree the links `systemctl enable` makes for the systemd `unit`, with its `Alias=` names; on an `apk` tree the OpenRC `service` in the default runlevel; an empty name skips that system |
+| `enable_service(tree, unit, service)` | on an `rpm` tree the links `systemctl enable` makes for the systemd `unit`: its `WantedBy=` and `RequiredBy=` targets (`multi-user.target` when it names neither) and its `Alias=` names; on an `apk` tree the OpenRC `service` in the default runlevel; an empty name skips that system |
 
 ## verify(out)
 

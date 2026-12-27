@@ -410,6 +410,26 @@ pub fn recorded(recipe: &Path, release: Option<&Release>) -> PathBuf {
     recipe.to_owned()
 }
 
+/// Whether a file the published `entry` lists after its recipe is not as it
+/// lies beside `recipe`, a copy fetched from the same source, for itself or for
+/// a recipe that needs it: a source can correct the pins alone. A name the release source holds is not compared: its
+/// file can have taken the place of the source's.
+pub fn other_beside(entry: &serde_json::Value, recipe: &Path, release: Option<&Release>) -> bool {
+    recipe.is_file()
+        && folder_origin(recipe).is_some_and(|origin| entry["source"] == origin.source.as_str())
+        && entry["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .skip(1)
+            .filter_map(|file| Some((file["path"].as_str()?, &file["sha256"])))
+            .filter(|(path, _)| !release.is_some_and(|release| release.path.join(path).is_file()))
+            .any(|(path, sha256)| {
+                !std::fs::read(recipe.with_file_name(path))
+                    .is_ok_and(|bytes| *sha256 == hex::encode(Sha256::digest(bytes)).as_str())
+            })
+}
+
 /// The serial of the release the recipe file `recipe` is an app update of,
 /// when it lies where recupdate keeps those.
 pub fn app_update_serial(recipe: &Path) -> Option<u64> {
@@ -787,6 +807,13 @@ fn pattern(address: &str) -> Result<String> {
     Ok(files)
 }
 
+/// A name beside `path` that only this process writes.
+fn temporary(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.new", std::process::id()));
+    name.into()
+}
+
 /// At most `limit` bytes of what is at an address, and one more when there
 /// is more, so the caller can tell.
 fn fetch(address: &str, limit: u64) -> Result<Vec<u8>> {
@@ -1044,13 +1071,19 @@ impl Sources {
         Ok(std::fs::write(path, bytes)?)
     }
 
+    /// Writes `path` whole, through a file of this process's own beside it, so
+    /// two runs at once do not take each other's.
+    fn replace_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let fresh = temporary(path);
+        self.write_file(&fresh, bytes)?;
+        Ok(std::fs::rename(fresh, path)?)
+    }
+
     fn keep(&self, source: &Source, text: &str) -> Result<()> {
         let folder = self.writes_to(source)?;
         let write = || -> Result<()> {
             self.make_folder(&folder)?;
-            let fresh = folder.join("index.json.new");
-            self.write_file(&fresh, text.as_bytes())?;
-            std::fs::rename(fresh, folder.join(catalog::INDEX_FILE))?;
+            self.replace_file(&folder.join(catalog::INDEX_FILE), text.as_bytes())?;
             match std::fs::remove_file(folder.join("problem")) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
                 _ => Ok(()),
@@ -1103,7 +1136,7 @@ impl Sources {
             if let (Ok(fetched), Ok(text)) = (age(&theirs), std::fs::read(&theirs))
                 && age(&mine).map_or(true, |mine| mine < fetched)
             {
-                let fresh = folder.join("index.json.new");
+                let fresh = temporary(&mine);
                 self.write_file(&fresh, &text)?;
                 std::fs::File::options()
                     .write(true)
@@ -1424,6 +1457,20 @@ impl Sources {
             }
         }
 
+        // Also a recipe the source lists among its files without naming it as
+        // needed. A module of the same name alone does not count.
+        from_release |= release.is_some_and(|release| {
+            wanted
+                .keys()
+                .filter_map(|path| path.strip_suffix(".rhai"))
+                .any(|name| {
+                    name != recipe
+                        && release
+                            .own(name)
+                            .is_some_and(|file| !catalog::is_module(&file))
+                })
+        });
+
         // The release's files, when a needed recipe is the release's; they
         // take the place of a fetched file of the same name.
         let mut local = BTreeMap::<String, Vec<u8>>::new();
@@ -1511,9 +1558,7 @@ impl Sources {
                 source.name,
                 source.name
             );
-            let fresh = folder.join(format!("{path}.new"));
-            self.write_file(&fresh, &bytes)
-                .and_then(|()| Ok(std::fs::rename(&fresh, &target)?))
+            self.replace_file(&target, &bytes)
                 .with_context(|| format!("cannot write {}", target.display()))?;
         }
         for (path, bytes) in &local {
@@ -1521,12 +1566,10 @@ impl Sources {
             if std::fs::read(&target).is_ok_and(|kept| kept == *bytes) {
                 continue;
             }
-            let fresh = folder.join(format!("{path}.new"));
-            self.write_file(&fresh, bytes)
-                .and_then(|()| Ok(std::fs::rename(&fresh, &target)?))
+            self.replace_file(&target, bytes)
                 .with_context(|| format!("cannot write {}", target.display()))?;
         }
-        self.write_file(
+        self.replace_file(
             &folder.join(ORIGIN_FILE),
             serde_json::to_string(&origin)?.as_bytes(),
         )
@@ -1945,7 +1988,13 @@ pub fn not_older(name: &str, have: &str, source: &str, version: &str) -> Result<
 /// Where a recipe file was fetched from, when it is a kept copy of a remote
 /// source's recipe.
 pub fn origin(recipe: &Path) -> Option<Origin> {
-    let text = std::fs::read_to_string(recipe.parent()?.join(ORIGIN_FILE)).ok()?;
-    let origin: Origin = serde_json::from_str(&text).ok()?;
+    let origin = folder_origin(recipe)?;
     (recipe.file_stem()? == origin.recipe.as_str()).then_some(origin)
+}
+
+/// What the folder of `recipe` was fetched for, which can be a recipe that
+/// needs this one.
+fn folder_origin(recipe: &Path) -> Option<Origin> {
+    let text = std::fs::read_to_string(recipe.parent()?.join(ORIGIN_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
 }

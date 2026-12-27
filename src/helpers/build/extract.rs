@@ -165,6 +165,7 @@ fn chain(error: &std::io::Error) -> String {
 fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>> {
     let mut archive = tar::Archive::new(reader);
     let mut verified_dirs = std::collections::HashSet::new();
+    let mut folders = Vec::new();
 
     // Unpack with security checks
     for entry in archive
@@ -237,6 +238,15 @@ fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>
             }
         }
 
+        // A folder gets its permissions after the last entry, as tar does it:
+        // one that is read-only would refuse the files listed after it.
+        if entry_type == tar::EntryType::Directory {
+            std::fs::create_dir_all(&full_path)
+                .map_err(|e| format!("cannot create directory {}: {}", full_path.display(), e))?;
+            folders.push((full_path, entry));
+            continue;
+        }
+
         // `full_path`'s ancestors were checked above.
         if let Some(parent) = full_path.parent() {
             std::fs::create_dir_all(parent)
@@ -257,6 +267,14 @@ fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>
                 .unpack(&full_path)
                 .map_err(|e| format!("unpack error for {}: {}", path.display(), chain(&e)))?;
         }
+    }
+
+    // The deepest first: a folder that may not be searched closes its own.
+    folders.sort_by(|a, b| b.0.cmp(&a.0));
+    for (path, mut folder) in folders {
+        folder
+            .unpack(&path)
+            .map_err(|e| format!("unpack error for {}: {}", path.display(), chain(&e)))?;
     }
 
     Ok(())
@@ -284,9 +302,11 @@ fn extract_tar_file(
         .map_err(|e| format!("cannot open {}: {}", archive_path.display(), e))?;
     let reader = BufReader::with_capacity(512 * 1024, file);
     match format {
-        "tar.gz" => extract_tar(flate2::read::GzDecoder::new(reader), dest),
-        "tar.xz" => extract_tar(xz2::read::XzDecoder::new(reader), dest),
-        "tar.bz2" => extract_tar(bzip2::read::BzDecoder::new(reader), dest),
+        // The readers of several members: pbzip2 and the like write an
+        // archive in pieces.
+        "tar.gz" => extract_tar(flate2::read::MultiGzDecoder::new(reader), dest),
+        "tar.xz" => extract_tar(xz2::read::XzDecoder::new_multi_decoder(reader), dest),
+        "tar.bz2" => extract_tar(bzip2::read::MultiBzDecoder::new(reader), dest),
         "tar.zst" => extract_tar(
             zstd::stream::read::Decoder::new(reader)
                 .map_err(|e| format!("zstd init error: {}", e))?,
@@ -465,8 +485,8 @@ fn extract_deb(archive_path: &Path, dest: &Path) -> Result<(), Box<EvalAltResult
         .map_err(|e| format!("deb read error for {}: {}", archive_path.display(), e))?;
     let member = BufReader::with_capacity(512 * 1024, file.take(size));
     match kind.as_str() {
-        "gz" => extract_tar(flate2::read::GzDecoder::new(member), dest),
-        "xz" => extract_tar(xz2::read::XzDecoder::new(member), dest),
+        "gz" => extract_tar(flate2::read::MultiGzDecoder::new(member), dest),
+        "xz" => extract_tar(xz2::read::XzDecoder::new_multi_decoder(member), dest),
         "zst" => extract_tar(
             zstd::stream::read::Decoder::new(member)
                 .map_err(|e| format!("zstd init error: {}", e))?,

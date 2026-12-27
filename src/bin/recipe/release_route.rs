@@ -446,6 +446,13 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     // is undone or finished at file level before anything else, and before
     // the step record is looked at.
     recover_first(cli, &target.site())?;
+    // An apply that was cut off can leave its unpacked base behind, also when
+    // the base is written and is not unpacked again.
+    let staging = root.join(release::STAGING);
+    if std::fs::symlink_metadata(&staging).is_ok() {
+        super::recab_lock::before_write()?;
+        release::discard(&staging);
+    }
     let host = levitate_recipe::clibrary::detect_root(&root);
     anyhow::ensure!(
         host.os_id.as_deref() == Some(m.os.as_str()),

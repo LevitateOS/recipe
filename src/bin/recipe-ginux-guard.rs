@@ -317,9 +317,10 @@ fn require_root() -> Checked<()> {
     Ok(())
 }
 
-/// The calling user, from `SUDO_UID`/`SUDO_GID` only; root itself (no
-/// `SUDO_UID`) is uid 0. Trusted only once [`require_root`] holds: sudo
-/// sets both and a root caller's environment is root's.
+/// The calling user, from `SUDO_UID`/`SUDO_GID`, or without those from
+/// `DOAS_USER`; root itself (none of them) is uid 0. Trusted only once
+/// [`require_root`] holds: sudo and doas set them and a root caller's
+/// environment is root's.
 fn caller() -> Checked<Caller> {
     let id = |name: &str| -> Checked<Option<u32>> {
         let Some(value) = std::env::var_os(name) else {
@@ -343,12 +344,37 @@ fn caller() -> Checked<Caller> {
     };
     match (id("SUDO_UID")?, id("SUDO_GID")?) {
         (Some(uid), Some(gid)) => Ok(Caller { uid, gid }),
-        (None, None) => Ok(Caller { uid: 0, gid: 0 }),
+        (None, None) => match std::env::var_os("DOAS_USER") {
+            Some(name) => account(&name),
+            None => Ok(Caller { uid: 0, gid: 0 }),
+        },
         _ => Err(fail(
             NOPERM,
             format!("{ME}: SUDO_UID and SUDO_GID must both be set by sudo"),
         )),
     }
+}
+
+/// The ids of the account `DOAS_USER` names.
+fn account(name: &std::ffi::OsStr) -> Checked<Caller> {
+    let entry = CString::new(name.as_encoded_bytes())
+        .ok()
+        // SAFETY: a C string; the guard has one thread here, so nothing else
+        // overwrites the returned entry before it is read below.
+        .map(|name| unsafe { libc::getpwnam(name.as_ptr()) })
+        .filter(|entry| !entry.is_null())
+        .ok_or_else(|| {
+            fail(
+                NOPERM,
+                format!(
+                    "{ME}: DOAS_USER names no account: {}",
+                    shown(&name.to_string_lossy())
+                ),
+            )
+        })?;
+    // SAFETY: not null, and valid until the next getpwnam.
+    let (uid, gid) = unsafe { ((*entry).pw_uid, (*entry).pw_gid) };
+    Ok(Caller { uid, gid })
 }
 
 /// A decimal number without leading zeros ("0" itself is one).
