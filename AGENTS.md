@@ -1,11 +1,11 @@
-# Development Guidelines
+# Working on Recipe
 
-These rules apply to this repository, every nested directory, and nested submodules. Inside a LevitateOS checkout, the workspace root `AGENTS.md` also applies across Git boundaries. Local guides may add domain details but must preserve these rules.
+These rules cover the whole repository. Inside a LevitateOS checkout, the `AGENTS.md` of that repository applies too.
 
-- Unit testing is prohibited. Do not add, retain, run, or require unit tests, including assertion-based unit doctests and renamed or mock-only equivalents. Remove them instead of ignoring them.
-- Keep development direct. Do authorized work without mandatory paperwork, decision matrices, repeated approvals, coverage targets, or process-only blockers.
-- Choose compilation, typechecking, or focused integration/CLI/boot/runtime checks when useful. No mandatory build, lint, test, or policy-audit pipeline on local commits.
-- No branches: commit and push straight to `master`/`main`, as the workspace root `AGENTS.md` says. Exact superproject pins are required only for release reproduction or preparation.
-- Never leave a dirty tree: commit and push every completed change before finishing a turn; do not stop with uncommitted edits waiting for permission to commit.
-- Fix behavior in its existing owner, preserve unrelated edits, and report failures honestly.
-- Keep runtime checks that prevent invalid artifacts or destructive operations. Do not suppress failures or fabricate success.
+- Read `CLAUDE.md` first: the design rules, the source map, and which document answers which question.
+- Fix a fault in the code that owns the behavior, with the smallest direct change, and keep edits that are not yours.
+- No unit tests, also not as doctests, under another name or against mocks. Remove one you find.
+- Check a change with `cargo check` and `cargo clippy`, and with the end-to-end case it touches when that helps (`tests/e2e.rs`; its header says what it needs). There is no required set of checks for a commit.
+- Keep the runtime checks that prevent invalid results or destructive actions. Never hide a failure or report a success that did not happen; say what was not checked.
+- When behavior changes, change the documents and `CHANGELOG.md` with it.
+- Work goes straight to `master`, without branches. Commit and push each finished change and leave no uncommitted edits.
