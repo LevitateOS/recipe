@@ -807,4 +807,35 @@ fn build(src, out) {
     );
     // The root holds what its receipt says.
     fixture.run(&["install", "menu"]);
+
+    // An AI agent's program moves beside its command, which is a script.
+    write_recipe(
+        &fixture.recipes,
+        "agent",
+        r##"const RECIPE_API = 1;
+const NEEDS = #{ outputs: #{ "package": "directory" } };
+const ABOUT = #{ agents: ["agent"] };
+const PACKAGE = #{ version: "1.0", description: "An agent" };
+fn build(src, out) {
+    mkdir(join_path(out, "bin"));
+    write_file(join_path(out, "bin/agent"), "#!/bin/sh\n");
+    chmod(join_path(out, "bin/agent"), 0o755);
+}
+"##,
+    );
+    give(&fixture.recipes);
+    fixture.run(&["install", "agent"]);
+    let profile = fixture.other.join("usr/lib/recipe/profile");
+    assert!(
+        std::fs::read_to_string(profile.join("bin/agent"))
+            .unwrap()
+            .contains("exec /usr/bin/recagent open '/usr/lib/recipe/profile/libexec/agent'")
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.join("libexec/agent")).unwrap(),
+        "#!/bin/sh\n"
+    );
+    fixture.run(&["remove", "agent"]);
+    assert!(!profile.join("bin/agent").exists());
+    assert!(!profile.join("libexec/agent").exists());
 }

@@ -414,6 +414,9 @@ impl Runner<'_> {
                 if output["system_present"] == true {
                     continue;
                 }
+                if let Some(agents) = node.declared.about.as_ref().and_then(|a| a.get("agents")) {
+                    output["agents"] = agents.clone();
+                }
                 output["producer"] = serde_json::json!({"version":1,"recipe":node.recipe,"recipe_digest":digest,"architecture":invocation.options.execution.target_arch,
                     "file_sha256": node.source_digests.get(&node.recipe),
                     "needs": node.needs,

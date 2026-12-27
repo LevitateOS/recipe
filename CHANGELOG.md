@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A recipe can say which of its commands are AI agents (`ABOUT.agents`). Typing such a command, or using its menu entry, starts it through `recagent open` where `/usr/bin/recagent` has `open` (recagent 0.6.0), and directly where it does not. `recipe info` shows them.
 - Signed updates between two releases for the groups that are the system's own programs: `firewall` (recfirewall), `login-screen` (reclogin), `rec-apps` (Recipe and Recdirstat) and `web-console` (recweb). Such an update replaces the group's package, only where it is installed, and the next release's recipe replaces it again.
 - A signed update of one of the system's tools can bring the tool's own files under `/usr` that changed, such as a service file or an app's menu entry, besides its programs.
 - After such an update of a package with a service, on a system with one root, the answer says that what runs keeps the version it was started with (`restart_needed`). Recipe restarts nothing.

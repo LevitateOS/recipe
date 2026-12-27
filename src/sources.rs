@@ -149,6 +149,7 @@ const TOOLS: [Tool; 8] = [
             "usr/lib/systemd/system/recagent-watch.path",
             "usr/lib/systemd/system/recagent-watch.service",
             "usr/lib/tmpfiles.d/recagent.conf",
+            "usr/share/polkit-1/actions/org.levitateos.recagent.policy",
         ],
         placed: &[],
     },

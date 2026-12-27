@@ -1400,15 +1400,19 @@ fn activate_published(
     }
     // What the recipe may use is kept with the package, so that a later
     // recipe can be compared with it ('recipe updates').
-    let needs = levitate_recipe::needs::declaration(recipe, Some(search))
-        .ok()
-        .map(|declaration| declaration.needs);
+    let declaration = levitate_recipe::needs::declaration(recipe, Some(search))?;
+    let agents = match &declaration.declared.about {
+        Some(about) => levitate_recipe::packages::declared_agents(about)?,
+        None => Vec::new(),
+    };
+    let needs = Some(declaration.needs);
     let installed = store.install(
         name,
         version,
         recipe,
         needs.as_ref(),
         Some(key),
+        &agents,
         Path::new(&output),
         updating.is_some(),
     )?;
@@ -3282,6 +3286,12 @@ fn show_info(recipe_path: &Path, recipes_path: &Path, json: bool) -> Result<()> 
                 host.os_id.as_deref().unwrap_or("unknown"),
                 host.os_found
             );
+        }
+    }
+    if let Some(about) = &declared.about {
+        let agents = levitate_recipe::packages::declared_agents(about)?;
+        if !agents.is_empty() {
+            row("AI agents:", &agents.join(", "));
         }
     }
     // Where `--execution auto` runs it, from its source alone.

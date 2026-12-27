@@ -627,6 +627,7 @@ fn check_about(about: &serde_json::Value) -> Result<()> {
         }
     }
     crate::clibrary::declared(about)?;
+    crate::packages::declared_agents(about)?;
     Ok(())
 }
 

@@ -207,7 +207,11 @@ The number of parallel jobs is not a define: it is the engine's constant `JOBS`
 
 What a front end shows, the author's claim, checked only for form (`kind`,
 `category`, `libc`, `libc_carried`, `systems`, `details`, `homepage`,
-`license`, `adds`, `steps`, `keeps`).
+`license`, `adds`, `agents`, `steps`, `keeps`).
+
+`agents` is a list of command names, without slashes: the commands of the
+package in `bin/` that are AI agents (section "AI agents"). A name the finished
+package has no command for fails the install.
 
 The keys of `ABOUT.steps` are the step
 names of section 6: `download`, `build` and `install`. Why: these are the steps
@@ -679,6 +683,31 @@ named. A placed link is made again in each new generation (never
 hard-linked), and the receipt records it as `{"path": "bin/node", "link":
 "../lib/node/bin/node"}`. A profile link to a package's link resolves through
 it.
+
+#### AI agents
+
+For a command named in `ABOUT.agents`, the profile's `bin/NAME` is not a link but
+a script:
+
+```sh
+#!/bin/sh
+# made by Recipe: NAME is an AI agent, and starts as the person's AI
+if /usr/bin/recagent open --help >/dev/null 2>&1; then exec /usr/bin/recagent open 'COMMAND' "$@"; fi
+exec 'COMMAND' "$@"
+```
+
+Without a recagent that has `open` (none, or an older one), the program starts
+directly.
+
+`COMMAND` is the full path of the command in its installed package, so a start
+script that finds its package with `readlink -f "$0"` still does. A menu entry
+that starts an agent shows `Exec=env RECAGENT_WINDOW=1 ...`, so that recagent
+asks in a window. D-Bus services are as for any command. Recipe keeps the names
+in the package's `lib/recipe-agents`, so do not ship a file of that name.
+
+In a root's own profile (`--system`) the package's files are not kept apart, so
+the program moves to `libexec/NAME` of the profile and the script takes
+`bin/NAME`. A `system` output is left as the recipe made it.
 
 #### What the desktop finds
 

@@ -10,6 +10,8 @@
 //!   that opens the browser, which then opens a link in it), and D-Bus starts
 //!   before the login profile is read. The profile holds a copy of such an
 //!   entry with the command's full path; the package keeps what it shipped.
+//!   A menu entry that starts an AI agent also sets `RECAGENT_WINDOW=1`, so
+//!   that recagent asks in a window.
 //! - **The databases** programs look file types and settings up in. Each is
 //!   of a whole folder, so it is the generation's, made new with each one,
 //!   and never one that a package shipped.
@@ -68,6 +70,8 @@ pub(super) struct Commands<'a> {
     pub bin: &'a Path,
     pub own: &'a BTreeSet<&'a str>,
     pub all: &'a BTreeSet<&'a str>,
+    /// The commands of the profile that are AI agents.
+    pub agents: &'a BTreeSet<String>,
 }
 
 impl Commands<'_> {
@@ -141,15 +145,22 @@ fn with_full_paths(text: &str, kind: Kind, commands: &Commands) -> Option<String
 fn command_line(value: &str, kind: Kind, commands: &Commands) -> Option<String> {
     let mut words = words(value).into_iter();
     let (mut range, mut word) = words.next()?;
+    let mut env = None;
     if matches!(word, "env" | "/usr/bin/env" | "/bin/env") {
+        env = Some(range.end);
         (range, word) = words.find(|(_, word)| !word.contains('='))?;
     }
-    let path = quoted(commands.resolve(word)?.to_str()?, kind)?;
-    Some(format!(
-        "{}{path}{}",
-        &value[..range.start],
-        &value[range.end..]
-    ))
+    let path = commands.resolve(word)?;
+    let agent = kind == Kind::Menu && commands.agents.contains(path.file_name()?.to_str()?);
+    let path = quoted(path.to_str()?, kind)?;
+    let mut before = value[..range.start].to_owned();
+    if agent {
+        match env {
+            Some(end) => before.insert_str(end, " RECAGENT_WINDOW=1"),
+            None => before.push_str("env RECAGENT_WINDOW=1 "),
+        }
+    }
+    Some(format!("{before}{path}{}", &value[range.end..]))
 }
 
 /// The words of a command line, each with its place. A word in double quotes
@@ -215,7 +226,7 @@ fn quoted(path: &str, kind: Kind) -> Option<String> {
 /// Give the entries of a package output for a root's own profile, which
 /// `bin` is the command folder of, their full paths. The output is Recipe's
 /// copy, taken into the root next.
-pub fn full_paths_in_output(output: &Path, bin: &Path) -> Result<()> {
+pub fn full_paths_in_output(output: &Path, bin: &Path, agents: &[String]) -> Result<()> {
     let names: Vec<String> = match fs::read_dir(output.join("bin")) {
         Ok(entries) => entries
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
@@ -223,10 +234,12 @@ pub fn full_paths_in_output(output: &Path, bin: &Path) -> Result<()> {
         Err(_) => return Ok(()),
     };
     let own: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let agents: BTreeSet<String> = agents.iter().cloned().collect();
     let commands = Commands {
         bin,
         own: &own,
         all: &own,
+        agents: &agents,
     };
     for folder in [APPLICATIONS, SERVICES] {
         for found in walkdir::WalkDir::new(output.join(folder))
