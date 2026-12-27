@@ -1,5 +1,5 @@
 //! One worker run in a Ginux instance, through the public lifecycle of the
-//! `ginux` CLI (`docs/ginux-cutover-design.md`, section 1).
+//! `ginux` CLI.
 //!
 //! [`run`] is this module's one entry point and the only thing the rest of
 //! Recipe calls (`super::run_domain`). It takes the prepared invocation, the

@@ -47,7 +47,7 @@ fn write_bytes(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Write content to a file
 pub fn write_file(path: &str, content: &str) -> Result<(), Box<EvalAltResult>> {
-    write_bytes(path, content.as_bytes()).map_err(|e| format!("write failed: {}", e).into())
+    write_bytes(path, content.as_bytes()).map_err(|e| format!("write failed: {path}: {e}").into())
 }
 
 /// Append content to a file

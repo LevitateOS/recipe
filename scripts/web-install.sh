@@ -16,8 +16,8 @@
 #     on Debian and Ubuntu) run the guard (never the helper) on Recipe's own state root
 #     without a password. The guard allows only Recipe's instance verbs (import, inject, start,
 #     status, stop, delete, extract) on instances named recipe-<uid>-* and no import-image: a
-#     passwordless sandbox for Recipe-shaped instances from trusted images, which is not
-#     unconditionally harmless (docs/runtime-limits.md, "What a shared host still exposes").
+#     passwordless sandbox for Recipe-shaped instances from trusted images. The group should
+#     hold only people who may be trusted with root (docs/runtime-limits.md, "Privileges").
 #     Other users cannot run Ginux (recipes that start no program still run for them);
 #   - writes /usr/libexec/recipe/runtime-images (root-owned, 0644), the runtime images the guard
 #     lets group members build instances from: the references the package installed under
@@ -391,9 +391,9 @@ ginux_sudoers() {
 		say "# instances named recipe-<uid>-* of the caller's uid, with images from the root-owned allowlist,"
 		say "# after it has re-rendered the instance config and cleared the environment; every other helper"
 		say "# verb (also import-image) and instance name is refused."
-		say "# That is a passwordless sandbox for Recipe-shaped instances from trusted images; it is not"
-		say "# unconditionally harmless: the code that unpacks a trusted image runs as root and follows"
-		say "# symlinks in it, and every user's workload runs as one host uid (docs/runtime-limits.md)."
+		say "# That is a passwordless sandbox for Recipe-shaped instances from trusted images. The"
+		say "# workloads of all users run under one host account and there are no limits per user: give"
+		say "# this rule only to people you would also trust with root (docs/runtime-limits.md)."
 		say "# Written by Recipe's installer (levitateos.org/recipe/install.sh)."
 		say "$rule"
 	} >"$tmp/recipe-ginux"

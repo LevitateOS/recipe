@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -435,9 +435,9 @@ impl PackageStore {
         Ok(removed)
     }
 
-    /// What the store holds on disk. Reading changes nothing. A generation an
-    /// interrupted change left behind is not counted; the next install, update
-    /// or remove deletes it.
+    /// What the store holds on disk. Reading changes nothing. A generation
+    /// other than the active one is not counted; a later install, update or
+    /// remove deletes it.
     pub fn storage(&self) -> Result<Storage> {
         let mut storage = Storage::default();
         if !self.root.try_exists()? {
@@ -773,9 +773,9 @@ fn generation_bytes(generation: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-/// Delete what an interrupted change left behind: every generation directory
-/// but the active one (one being made, a finished one never activated, or
-/// the one an activation replaced and had not deleted yet) and a profile
+/// Delete what earlier changes left behind: every generation directory
+/// but the active one that no running process uses (one being made, a finished
+/// one never activated, or a replaced one not deleted yet) and a profile
 /// symlink staged but never renamed into place. The caller holds the store's
 /// lock and has read `active` under it, so no other change is in progress.
 /// Leftovers are not installed software: failing to delete one is reported
@@ -815,12 +815,48 @@ fn sweep(root: &Path, active: &Active) {
     }
 }
 
+/// Whether a running process has its program, a mapped file, an open file (a
+/// script being read) or its folder below `generation`. /proc shows this
+/// process's user its own processes, and root all of them.
+fn in_use(generation: &Path) -> bool {
+    let inside = |link: PathBuf| fs::read_link(link).is_ok_and(|at| at.starts_with(generation));
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        if !process
+            .file_name()
+            .as_bytes()
+            .iter()
+            .all(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        let process = process.path();
+        inside(process.join("exe"))
+            || inside(process.join("cwd"))
+            || fs::read_dir(process.join("fd"))
+                .is_ok_and(|open| open.flatten().any(|file| inside(file.path())))
+            || fs::read(process.join("maps")).is_ok_and(|maps| {
+                maps.split(|byte| *byte == b'\n').any(|line| {
+                    line.iter()
+                        .position(|byte| *byte == b'/')
+                        .is_some_and(|at| {
+                            Path::new(OsStr::from_bytes(&line[at..])).starts_with(generation)
+                        })
+                })
+            })
+    })
+}
+
 /// Delete one generation directory (or a stray staged profile symlink) that
-/// is not the active one, and make the deletion durable.
+/// is not the active one, and make the deletion durable. A generation a
+/// running process still uses stays, for a later change to delete.
 fn delete_generation(root: &Path, path: &Path) {
     // `remove_dir_all` removes a symlink itself, never what it points to.
     // Package files are read-only; their directories are not.
     let removed = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && in_use(path) => return,
         Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1386,7 +1422,8 @@ fn finish_generation(
         .context("profile activated, but syncing its directory failed")?;
     // Only now, with the new generation durably active, is the replaced one
     // deleted: a crash before this point leaves it whole, and a crash during
-    // it leaves an inactive remnant that the next change's `sweep` deletes.
+    // it leaves an inactive remnant that the next change's `sweep` deletes,
+    // as it does one a running process still uses.
     if let Some(previous) = previous {
         delete_generation(root, &root.join(previous));
     }

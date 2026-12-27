@@ -4,7 +4,7 @@ A practical guide to the recipe format, API 1. The full contract, with every
 rule and the reasons for it, is [docs/recipe-format.md](docs/recipe-format.md);
 this guide shows how to write recipes and points there for the details. The
 reference pages are `recipe-recipe(5)` (the format) and `recipe-helpers(7)` (the
-helpers); [HELPERS_AUDIT.md](HELPERS_AUDIT.md) lists every registered helper.
+helpers); [docs/helpers.md](docs/helpers.md) lists every registered helper.
 
 A recipe is a Rhai file. It states facts in literal declarations and writes
 code only for what is unusual. Recipe downloads, checks, unpacks, places files,
@@ -154,7 +154,7 @@ Two limits do not exist inside a Ginux run, and a recipe must not assume them:
 
 A recipe that runs in Ginux also needs the host to allow it: root, or an
 administrator's sudoers rule (`recipe runtime stage --sudoers GROUP`); see
-README, "Privileges".
+docs/manual.md, "Privileges".
 
 ### Defines
 
@@ -220,7 +220,7 @@ The download goes into Recipe's download store, named by its SHA-256, and is
 done when the file is there and matches. The offline cache (`RECIPE_CACHE_DIR`,
 `/usr/share/recipe/cache`) is used first, then the URL, then the mirror
 (`RECIPE_MIRRORS`, by default the LevitateOS mirror) when the URL no longer
-serves the pinned file (README, "Mirror"). An archive is unpacked into its own
+serves the pinned file (docs/manual.md, "Mirror"). An archive is unpacked into its own
 folder (the endings `.tgz`, `.txz`, `.tbz2` and `.tzst` count; `.tar` and `.apk`
 stay single files), an `rpm` source natively without scripts, a `deb` source
 natively without scripts (its `data.tar.gz`, `data.tar.xz` or `data.tar.zst`
@@ -421,7 +421,8 @@ accounts a tree needs that its packages' own `usr/lib/sysusers.d` does not make
 a `system` output. Accounts are made as the OS builder makes them: `g` lines,
 then `u` lines (`u!`: the account is fully locked, as systemd-sysusers makes it), an existing account kept, `-` the highest free id below 1000,
 `u NAME -` takes the group NAME when it exists, `m USER GROUP` adds USER to
-GROUP once. An owner no account resolves fails the change naming the line to
+GROUP once, and a line says so when an account joins `wheel`. A new account
+takes neither id 0 nor an id another account of its kind has. An owner no account resolves fails the change naming the line to
 declare.
 
 ### Tree helpers
@@ -470,7 +471,10 @@ files are moved into place, not copied, where both places are on one disk.
 An interrupted step (download, build, install, cleanup) starts again from its
 beginning: nothing of it is kept, and top-level code runs again. A step that
 finished keeps its result, so `install` after an interruption skips the steps
-already done. Recipe has no `save`, `saved`, `checkpoint` or `reached`. To make
+already done. One exception: an `install` without `--keep` that builds on the
+host keeps no finished result of its own recipe, so when it is stopped, or
+putting the program in place fails, the next `install` builds again. Recipe has
+no `save`, `saved`, `checkpoint` or `reached`. To make
 a very long build restartable in parts, split it into recipes that depend on one
 another (`deps`): each finished recipe keeps its result. `--no-persist-state`
 turns the kept downloads and results off.
@@ -578,8 +582,10 @@ let deps = ["desktop-libs"];
 let build_deps = ["desktop-runtime"];
 ```
 
-`deps` are installed before the recipe and stay (runtime); `build_deps` are
-there only while it builds. Each dependency runs separately under its own
+`deps` and `build_deps` are both built before the recipe, and neither is
+installed: their outputs are there while it builds, and a program that needs
+files when it runs carries them in its own `package`. `deps` are the ones it
+needs at run time as far as the C library check goes. Each dependency runs separately under its own
 `NEEDS`; no parent grant is lent. A dependency's outputs reach the consumer
 through `DEPS`; a `tools` output is also put on the consumer's `PATH`. Bind a
 dependency's input with `--input DEP::NAME=PATH`.
@@ -627,7 +633,7 @@ for and never "built". It runs on the host as a user that owns nothing, and its
 their path under `INPUTS.root`; run them through the root's own dynamic loader, so
 that they load that root's libraries.
 A failure is reported and does not undo the change; `--no-effects` puts the run off
-(README, "Root effects").
+(docs/manual.md, "Root effects").
 
 ## UPSTREAM and latest()
 
@@ -679,7 +685,7 @@ failure message that gives the facts and the way forward. Cleanup errors after a
 success fail the command. Source inputs and earlier publications stay immutable;
 failed work is not published.
 
-See the [README recovery section](README.md#state-diagnostics-and-recovery) for
+See the [recovery section of the manual](docs/manual.md#state-diagnostics-and-recovery) for
 log paths, retention, cancellation and timeouts.
 
 ## Events
@@ -701,6 +707,3 @@ to a folder `to` without a mode; a `file` output takes exactly one `[from, ""]`
 entry; a pins file beside a recipe without `PACKAGES` is refused; a source host
 missing from `NEEDS.network` is an error. A successful compile is source
 evidence; a managed run proves only its observed image, recipe and workload.
-
-Kernel producers default to the LevitateOS pin; builders select Acorn with
-`KERNEL_TARGET=acorn`. Kernel rebuilds are excluded from release acceptance.

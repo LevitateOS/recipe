@@ -8,7 +8,7 @@
 //! run's outputs ([`finish_outputs`]), the end of an install ([`complete`])
 //! and the invocation log ([`recorded`]).
 //!
-//! The module split (`docs/ginux-public-lifecycle-migration.md`, section 4):
+//! The module split:
 //!
 //! - [`lifecycle`]: one run in a Ginux instance through the public
 //!   lifecycle of the `ginux` CLI (create, inject, start and wait, outcome,
@@ -276,16 +276,11 @@ fn run_domain_inner(
             }
             None => crate::needs::report::network_usage(&prepared.network.host_endpoints),
         };
-        let mut save_retained = if run.finish.is_some_and(|f| !f.keep) {
-            None
-        } else {
-            retained.take()
-        };
         summary = Some(finish_outputs(
             &outcome.result,
             &export_path,
             None,
-            &mut save_retained,
+            &mut retained,
             prepared,
             &invocation,
             run,

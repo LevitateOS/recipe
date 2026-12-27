@@ -7,7 +7,8 @@
 //! the OS image builder makes them (`fedora-rpm-package-effects.rhai`, `sysusers`),
 //! which is how systemd-sysusers makes them: `g` lines first, then `u` lines; an
 //! account already there is kept; an id of `-` is the highest free system id
-//! below 1000. A `u!` line is a `u` line whose account is fully locked, as
+//! below 1000. A new account takes neither id 0, which is `root`'s, nor an id
+//! another account of its kind has. A `u!` line is a `u` line whose account is fully locked, as
 //! systemd-sysusers makes it (shadow expiry day 1; there is no `g!`). Other
 //! line kinds are ignored, as the builder ignores them.
 use anyhow::{Context, Result, bail, ensure};
@@ -123,14 +124,32 @@ fn parse_id(text: &str, line: &str) -> Result<u32> {
         .with_context(|| format!("sysusers.d line {line:?}: {text:?} is not a numeric id"))
 }
 
-fn free(used: &BTreeMap<String, u32>) -> Result<u32> {
+/// The highest system id that is not in `used` and that no line `declared`.
+fn free(used: &BTreeMap<String, u32>, declared: &BTreeSet<u32>) -> Result<u32> {
     let mut id: u32 = 999;
-    while used.values().any(|v| *v == id) {
+    while declared.contains(&id) || used.values().any(|v| *v == id) {
         id = id
             .checked_sub(1)
             .context("no free system id is left below 1000")?;
     }
     Ok(id)
+}
+
+/// A new account takes neither id 0, which is `root`'s, nor the id another
+/// account of its kind has in `have`.
+fn check_new_id(have: &BTreeMap<String, u32>, name: &str, id: u32, line: &str) -> Result<()> {
+    ensure!(
+        id != 0 || name == "root",
+        "sysusers.d line {line:?}: id 0 is root's; no new account takes it"
+    );
+    // A name with ':' is no account: it stands for an id to avoid.
+    let other = have
+        .iter()
+        .find(|(other, have)| **have == id && !other.contains(':'));
+    if let Some((other, _)) = other {
+        bail!("sysusers.d line {line:?}: {other} has the id {id} already");
+    }
+    Ok(())
 }
 
 /// A shadow line; a `locked` account expired on day 1, as systemd-sysusers
@@ -200,6 +219,22 @@ pub fn create_avoiding(
     }
     let mut users = ids(&files.passwd);
     let mut groups = ids(&files.group);
+    // The ids the lines give new accounts: an id `-` leaves them free.
+    let declared: BTreeSet<u32> = lines
+        .iter()
+        .filter_map(|(_, line)| {
+            let w = words(line.trim());
+            let have = match kind(w.first()?) {
+                "g" => &groups,
+                "u" => &users,
+                _ => return None,
+            };
+            if have.contains_key(w.get(1)?) {
+                return None;
+            }
+            w.get(2)?.split(':').next()?.parse().ok()
+        })
+        .collect();
     // Ids to avoid count as taken, under names no account can have.
     for id in avoid {
         users.insert(format!(":avoid:{id}"), *id);
@@ -220,9 +255,11 @@ pub fn create_avoiding(
                     continue;
                 }
                 let gid = if id == "-" {
-                    free(&groups)?
+                    free(&groups, &declared)?
                 } else {
-                    parse_id(id, line)?
+                    let gid = parse_id(id, line)?;
+                    check_new_id(&groups, name, gid, line)?;
+                    gid
                 };
                 groups.insert(name.clone(), gid);
                 files.group += &format!("{name}:x:{gid}:\n");
@@ -241,28 +278,28 @@ pub fn create_avoiding(
             let (uid, gid);
             if let Some((u, g)) = id.split_once(':') {
                 uid = parse_id(u, line)?;
+                check_new_id(&users, name, uid, line)?;
                 gid = match groups.get(g) {
                     Some(gid) => *gid,
                     None => parse_id(g, line)?,
                 };
             } else {
                 uid = if id == "-" {
-                    // Every user id and every group id is taken. (The builder's
-                    // `users + groups` lets a group's id hide a same-named
-                    // user's, which can hand out a user id twice; ids differ
-                    // from the builder's only where it would do that.)
+                    // Every user id and every group id is taken.
                     let mut used: BTreeMap<String, u32> =
                         users.iter().map(|(k, v)| (format!("u:{k}"), *v)).collect();
                     used.extend(groups.iter().map(|(k, v)| (format!("g:{k}"), *v)));
-                    free(&used)?
+                    free(&used, &declared)?
                 } else {
-                    parse_id(id, line)?
+                    let uid = parse_id(id, line)?;
+                    check_new_id(&users, name, uid, line)?;
+                    uid
                 };
                 if let Some(g) = groups.get(name) {
                     gid = *g;
                 } else {
                     gid = if groups.values().any(|v| *v == uid) {
-                        free(&groups)?
+                        free(&groups, &declared)?
                     } else {
                         uid
                     };

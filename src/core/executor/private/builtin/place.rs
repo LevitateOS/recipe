@@ -1,8 +1,7 @@
-//! `FILES` (docs/recipe-format.md, section 2.5, decisions 6 and 7): each
+//! `FILES` (docs/recipe-format.md, section 2.5): each
 //! named file or folder of the sources into the one output, before `build`.
 //!
-//! Files are moved, not copied, from an unpacked archive (plan section 2,
-//! requirement 3); a rename within one filesystem, a copy and a removal only
+//! Files are moved, not copied, from an unpacked archive: a rename within one filesystem, a copy and a removal only
 //! across two. What is moved is gone from `src.NAME`: `build` and `configure`
 //! see what `FILES` left there. A file `FILES` names again later is taken
 //! from where the earlier entry put it, and copied (section 2.5: "a source

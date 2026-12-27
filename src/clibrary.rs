@@ -507,7 +507,7 @@ fn visit(
         return Ok(());
     }
     seen.push(recipe.to_owned());
-    // The name is the file name (docs/recipe-format.md, decision 3).
+    // The name is the file name (docs/recipe-format.md, section 2.3).
     let name = recipe
         .file_stem()
         .and_then(|stem| stem.to_str())

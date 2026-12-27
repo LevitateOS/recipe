@@ -366,7 +366,7 @@ pub fn account_lines(root: &Path, passwd: &str, group: &str) -> Result<Vec<Strin
             continue;
         }
         let id = match f[2].parse::<u32>() {
-            Ok(id) if !group_ids.contains(&id) => id.to_string(),
+            Ok(id) if group_ids.insert(id) => id.to_string(),
             _ => "-".into(),
         };
         lines.push(format!("g {} {id}", f[0]));
@@ -382,7 +382,7 @@ pub fn account_lines(root: &Path, passwd: &str, group: &str) -> Result<Vec<Strin
         if f.len() < 7 || f[0].is_empty() || f[0].starts_with('#') || users.contains_key(f[0]) {
             continue;
         }
-        let uid = f[2].parse::<u32>().ok().filter(|id| !user_ids.contains(id));
+        let uid = f[2].parse::<u32>().ok().filter(|id| user_ids.insert(*id));
         let gid = f[3]
             .parse::<u32>()
             .ok()

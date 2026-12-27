@@ -155,7 +155,11 @@ const TOOLS: [Tool; 8] = [
     Tool {
         name: "recboot",
         programs: &["usr/bin/recboot"],
-        own: &["usr/lib/systemd/system/recboot-refresh.service"],
+        // rec-power is in AcornOS's base alone.
+        own: &[
+            "usr/bin/rec-power",
+            "usr/lib/systemd/system/recboot-refresh.service",
+        ],
         placed: &[],
     },
     Tool {

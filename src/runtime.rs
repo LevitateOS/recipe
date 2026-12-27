@@ -1,8 +1,7 @@
 //! Installed Ginux defaults, shared by the engine and OS runtime packaging:
 //! where the `ginux` CLI, its root-owned helper tools and the runtime image
 //! layouts are, which state root Recipe's instances live in, and which
-//! environment variables select others (docs/ginux-cutover-design.md,
-//! section 4). Explicit environment selections take precedence.
+//! environment variables select others. Explicit environment selections take precedence.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -880,7 +879,8 @@ fn fetch_image(digest: &str, destination: &Path, variable: &str) -> Result<()> {
 /// Recipe's guard prunes the trees of images no longer allowed before each
 /// run.
 pub struct BuildImage {
-    /// The download cache (`~/.cache/recipe/images`).
+    /// The download cache (`~/.cache/recipe/images`); with nothing downloaded,
+    /// the folder of the image installed with Recipe.
     pub path: PathBuf,
     pub bytes: u64,
     /// Whether `recipe runtime remove` can delete any of it: false when all
@@ -893,7 +893,7 @@ pub struct BuildImage {
 }
 
 /// The download cache of runtime layouts.
-fn images_directory() -> Result<PathBuf> {
+pub fn images_directory() -> Result<PathBuf> {
     Ok(dirs::cache_dir()
         .context("cannot locate the image cache; set RECIPE_IMAGE_LAYOUT to an image layout")?
         .join("recipe/images"))
@@ -976,6 +976,12 @@ pub fn build_image() -> Result<BuildImage> {
         .sum::<u64>()
         + tree_bytes(&cache.join("prepared/sha256"))
         + tree_bytes(&cache.join("roots/sha256"));
+    // With nothing downloaded, what is counted is the image installed with
+    // Recipe: say where that one is.
+    let path = match Image::Full.shipped_layout().parent() {
+        Some(shipped) if removable_bytes == 0 && shipped_bytes > 0 => shipped.to_path_buf(),
+        _ => path,
+    };
     Ok(BuildImage {
         path,
         bytes: removable_bytes + shipped_bytes,

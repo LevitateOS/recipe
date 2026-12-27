@@ -86,16 +86,8 @@ in local output for investigation.
 
 ## Publishing
 
-CI never publishes. A release is made on the owner's machine with
-
-```sh
-cargo xtask release recipe --publish
-```
-
-in the LevitateOS superproject (`xtask/src/tasks/recipe_release.rs`), after the
-e2e and gate checks pass for the same Recipe commit. The command builds every
-release format and creates the GitHub release in LevitateOS/recipe. `--publish`
-refuses a build that is not official (dirty sources or a non-static input), a
-commit that is not on the recipe repository's `master` branch, and a version that
-already has a release. Pushing, hosted dispatches and publishing still require
-the applicable user authorization.
+CI never publishes. Releases are built and published from a
+[LevitateOS](https://github.com/LevitateOS/LevitateOS) checkout with
+`cargo xtask release recipe --publish`. The command builds every package format
+and refuses uncommitted sources, a commit that is not on `master`, and a version
+that already has a release.

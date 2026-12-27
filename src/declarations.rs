@@ -6,7 +6,7 @@
 //! read by [`crate::needs`], which calls [`read`].
 //!
 //! A base (`//! extends:`) and its child combine whole: each declaration comes
-//! from the child when the child has it, else from the base (decision 11).
+//! from the child when the child has it, else from the base.
 //! Old forms (`ctx`, `RUNTIME`, the hooks) are refused with the line to change.
 
 use anyhow::{Context, Result, bail, ensure};
@@ -85,7 +85,7 @@ pub const PACKAGES_SOURCE: &str = "packages";
 /// `PACKAGE`: the program's name, version and description.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Package {
-    /// The file name without `.rhai` (decision 3).
+    /// The file name without `.rhai`.
     pub name: String,
     /// `PACKAGE.version`, or the pins file's `version` line for a group.
     pub version: Option<String>,

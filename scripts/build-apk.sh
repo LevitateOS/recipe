@@ -36,6 +36,7 @@ podman run --rm \
     mkdir -p \"\$pkgroot\" \"\$outdir\"
     install -Dm755 /tmp/recipe-target/release/recipe \"\$pkgroot/usr/bin/recipe\"
     install -Dm644 README.md \"\$pkgroot/usr/share/doc/levitate-recipe/README.md\"
+    install -Dm644 docs/manual.md \"\$pkgroot/usr/share/doc/levitate-recipe/docs/manual.md\"
     install -Dm644 docs/man/recipe.1 \"\$pkgroot/usr/share/man/man1/recipe.1\"
     install -Dm644 docs/man/recipe-recipe.5 \"\$pkgroot/usr/share/man/man5/recipe-recipe.5\"
     install -Dm644 docs/man/recipe-helpers.7 \"\$pkgroot/usr/share/man/man7/recipe-helpers.7\"

@@ -80,7 +80,7 @@ fn build(src, out) { exec(INPUTS.root + \"/usr/bin/true\"); }";
     std::fs::write(own.join("effects.rhai"), source).unwrap();
     write_recipe(&recipes, "check", source);
     let output = host_command(&recipes)
-        .args(["install", "check", "--effects-root"])
+        .args(["install", "check", "--no-activate", "--effects-root"])
         .arg(&root)
         .arg("--recipes-path")
         .arg(&recipes)

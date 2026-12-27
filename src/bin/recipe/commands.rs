@@ -17,6 +17,37 @@ use super::{
     runtime,
 };
 
+// The text of list, info and hash has its colour only where a person sees it:
+// not in a pipe or a file, and not with NO_COLOR set.
+macro_rules! println {
+    () => {
+        std::println!()
+    };
+    ($($line:tt)*) => {
+        print_line(format!($($line)*))
+    };
+}
+
+fn print_line(line: String) {
+    let colour = std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+    if colour || !line.contains('\x1b') {
+        std::println!("{line}");
+    } else {
+        std::println!("{}", uncoloured(&line));
+    }
+}
+
+/// `line` without its colour sequences (`ESC [ ... m`).
+fn uncoloured(line: &str) -> String {
+    let mut parts = line.split("\x1b[");
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        plain.push_str(part.split_once('m').map_or(part, |(_, rest)| rest));
+    }
+    plain
+}
+
 /// Where a recipe named on the command line is looked for.
 pub(super) struct Lookup<'a> {
     pub(super) folders: &'a [PathBuf],
@@ -452,7 +483,7 @@ fn run(cli: Cli) -> Result<()> {
                 .flatten();
             // The keep option, as for install. --no-keep deletes the kept
             // material of an installed program at once, before this build
-            // keeps its new result (decision 22).
+            // keeps its new result.
             let name = levitate_recipe::needs::declaration(&recipe_path, Some(recipes_path))?
                 .name()
                 .to_owned();
@@ -613,7 +644,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             let steps = serde_json::json!([{"step": "cleanup", "status": "done"}]);
             let result = match recipe {
-                // The diagnostic logs (decision 26).
+                // The diagnostic logs.
                 None if logs => {
                     let freed = levitate_recipe::state::cleanup_logs(engine_options.state_dir)?;
                     let mut result = serde_json::json!({"operation": "cleanup", "name": null,
@@ -797,14 +828,17 @@ fn run(cli: Cli) -> Result<()> {
             // Of the release's programs, what a system change would take.
             let release = lookup.sources.and_then(Sources::release);
             let name = recipe_path.file_stem().and_then(|name| name.to_str());
-            match release.zip(name) {
-                Some((release, name))
-                    if release.own(name).as_ref() == Some(&recipe_path)
-                        && let Some((newer, _)) = release.update(name) =>
-                {
-                    show_info(&newer, &release.path, list_json)?
+            // The release's newer recipe, when the one found is the release's own.
+            let newer = release.zip(name).and_then(|(release, name)| {
+                if release.own(name).as_ref() != Some(&recipe_path) {
+                    return None;
                 }
-                _ => show_info(&recipe_path, recipes_path, list_json)?,
+                let (newer, _) = release.update(name)?;
+                Some((newer, &release.path))
+            });
+            match newer {
+                Some((newer, folder)) => show_info(&newer, folder, list_json)?,
+                None => show_info(&recipe_path, recipes_path, list_json)?,
             }
         }
 
@@ -1001,7 +1035,7 @@ fn recorded_state(
 /// file at this version, with its files intact: every step is `already`,
 /// nothing runs. Like every install it ends with the cleanup step unless the
 /// program keeps its material: what a `recipe download`, a `recipe build` or
-/// an earlier `--keep` left is deleted (with `--no-keep`, decision 22). None
+/// an earlier `--keep` left is deleted (with `--no-keep`). None
 /// when something is missing (another recipe file or version, a damaged
 /// package), and the install goes ahead.
 fn installed_already(
@@ -1085,7 +1119,7 @@ fn installed_already(
 /// `recipe installed --json` (docs/recipe-format.md, section 8.2): each
 /// receipt with its state, the keep option, what it holds beside its files
 /// (`on_disk`, from Recipe's records at its recipe's destination) and the
-/// offline "Update" mark (decision 25).
+/// offline "Update" mark.
 fn installed_json(
     store: &PackageStore,
     lookup: &Lookup,
@@ -1758,9 +1792,20 @@ fn install_from(
     let io_start = levitate_recipe::system::process_io();
     check_libc(recipe_path, env.recipes_path, "install", requested, env.any)?;
     // The keep option, remembered per program (section 6.4).
-    let name = levitate_recipe::needs::declaration(recipe_path, Some(env.recipes_path))?
-        .name()
-        .to_owned();
+    let declaration = levitate_recipe::needs::declaration(recipe_path, Some(env.recipes_path))?;
+    let name = declaration.name().to_owned();
+    // Only a `package` output is put in place for one account.
+    let outputs = &declaration.needs.outputs;
+    if env.activate {
+        anyhow::ensure!(
+            !(outputs.len() == 1 && outputs.contains_key("system")),
+            "{name} is made for the whole system and puts no program in place for this account. Install it with `sudo recipe --system install {name}`; `--no-activate` only builds its outputs. Nothing was started."
+        );
+        anyhow::ensure!(
+            !(outputs.len() == 1 && outputs.contains_key("tools")),
+            "{name} is a tool other recipes build with and puts no program in place for this account; `--no-activate` only builds it. Nothing was started."
+        );
+    }
     let keep = remember_keep(env.options.state_dir, &name, env.keep)?;
     if env.activate
         && let Some(result) = installed_already(
@@ -1795,11 +1840,34 @@ fn install_from(
             .then_some(&activate as &levitate_recipe::Activate<'_>),
     )?;
     result["producer_io"] = levitate_recipe::system::io_delta(&io_start);
-    // Installed: the package is active, or a producer's outputs are published
-    // (decision 23).
+    // Installed: the package is active, or a producer's outputs are published.
     let freed = result["freed_bytes"].as_u64().unwrap_or(0);
     finish_run(&mut result, State::Installed, freed, keep);
+    if env.activate {
+        connect_agents();
+    }
     Ok((result, true))
+}
+
+/// Without systemd (AcornOS) nothing watches for a new AI program: have recmcp,
+/// where the system has it, connect this account's now, so that it is connected
+/// in the same terminal. recmcp works on one account and not as root. It goes
+/// on by itself, because it tries a failed command again for some minutes; the
+/// install neither waits for it nor depends on it.
+fn connect_agents() {
+    let recmcp = Path::new("/usr/bin/recmcp");
+    if unsafe { libc::geteuid() } == 0
+        || Path::new("/run/systemd/system").is_dir()
+        || !recmcp.exists()
+    {
+        return;
+    }
+    let _ = std::process::Command::new(recmcp)
+        .args(["connect", "--quiet"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// The store, the catalog and this command's options, for one update of one
@@ -1922,6 +1990,7 @@ fn update_from(
     }
     let freed = result["freed_bytes"].as_u64().unwrap_or(0);
     finish_run(&mut result, State::Installed, freed, keep);
+    connect_agents();
     Ok((result, true))
 }
 
@@ -2005,7 +2074,7 @@ fn remove_from(env: &RemoveEnv<'_>, recipe: &Path) -> Result<(serde_json::Value,
             kept_for_now(error)?;
         }
     }
-    // `recipe remove NAME` forgets the keep option (decision 22).
+    // `recipe remove NAME` forgets the keep option.
     let forget = removed
         .as_ref()
         .map(|removed| removed.name.clone())
@@ -2134,7 +2203,7 @@ fn create_engine(recipe: &Path, options: &EngineOptions<'_>) -> Result<RecipeEng
 
 /// `PREFIX` for a recipe whose package output will be activated in `store`:
 /// the folder the package will live in, named by the recipe's file name
-/// (docs/recipe-format.md, decision 3).
+/// (docs/recipe-format.md, section 2.3).
 fn package_prefix(
     store: Option<&PackageStore>,
     recipe: &Path,
@@ -2193,7 +2262,7 @@ pub(super) fn resolve_recipe_path(recipe: &Path, lookup: &Lookup) -> Result<Path
                         if let Some(path) = release_instead(all, &from, name, lookup)? {
                             return Ok(path);
                         }
-                        return all.fetch(&from, name, lookup.purpose);
+                        return fetch_recipe(all, &from, name, lookup);
                     }
                 }
             }
@@ -2257,7 +2326,7 @@ pub(super) fn resolve_recipe_path(recipe: &Path, lookup: &Lookup) -> Result<Path
                     if let Some(path) = release_instead(all, &from, name, lookup)? {
                         return Ok(path);
                     }
-                    all.fetch(&from, name, lookup.purpose)
+                    fetch_recipe(all, &from, name, lookup)
                 }
             };
         }
@@ -2303,6 +2372,25 @@ fn release_instead(
         anyhow::bail!("{reason} Nothing was installed from {}.", from.name);
     }
     Ok(None)
+}
+
+/// Fetch a remote source's recipe. For a system change on a root with a
+/// release source, the fetched recipe file is held to
+/// [`sources::release_refusal`] too: an index entry may say less than it does.
+fn fetch_recipe(
+    all: &Sources,
+    from: &sources::Source,
+    name: &str,
+    lookup: &Lookup,
+) -> Result<PathBuf> {
+    let path = all.fetch(from, name, lookup.purpose)?;
+    if let Some(release) = all.release().filter(|_| lookup.system) {
+        let entry = levitate_recipe::catalog::entry(&path, path.parent())?;
+        if let Some(reason) = sources::release_refusal(&entry, release) {
+            anyhow::bail!("{reason} Nothing was installed from {}.", from.name);
+        }
+    }
+    Ok(path)
 }
 
 /// The catalog entry `recipe update NAME` would run for an installed package,
@@ -2846,7 +2934,7 @@ fn list_recipes_inner(
             .filter_map(|found| found["hidden"].as_str().map(str::to_owned))
             .collect();
         println!(
-            "  {} {}{}{}",
+            "  {} {}{}{}{}",
             recipe["name"].as_str().unwrap_or("?").bold(),
             recipe["version"].as_str().unwrap_or("?").cyan(),
             if source == sources::LOCAL {
@@ -2858,7 +2946,11 @@ fn list_recipes_inner(
                 String::new()
             } else {
                 format!("  hides {}", hides.join(", ")).yellow().to_string()
-            }
+            },
+            recipe["description"]
+                .as_str()
+                .map(|text| format!("  - {text}"))
+                .unwrap_or_default()
         );
     }
     for problem in &problems {

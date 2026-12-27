@@ -4,8 +4,7 @@
 //! Recipe owns their shape; Ginux never reads them. Nothing travels from the
 //! coordinator to the worker once it has started (its standard input is
 //! `/dev/null`), so the exchange is three plain forms, none of them framed
-//! or binary (owner decision D6, 2026-11-22,
-//! `docs/ginux-public-lifecycle-migration.md`, section 3.1):
+//! or binary:
 //!
 //! - **Request in, a file.** The coordinator writes one [`WorkerRequest`] as
 //!   the reserved input [`crate::domain::REQUEST_NAME`], staged with the
@@ -148,7 +147,7 @@ pub struct WorkerRequest {
     /// Each dependency of the recipe (`deps`, `build_deps`) by its name, with
     /// the output names it declares. The worker builds `DEPS` from it: a
     /// dependency with one output is that output's staged path, one with
-    /// several a map by output name (docs/recipe-format.md, decision 16). An
+    /// several a map by output name (docs/recipe-format.md, section 4). An
     /// output the coordinator did not stage (it did not run the dependency,
     /// or a runtime dependency's `system` output in a system change) is `()`.
     pub dependencies: std::collections::BTreeMap<String, Vec<String>>,

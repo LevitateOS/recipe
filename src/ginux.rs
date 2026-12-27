@@ -1,5 +1,4 @@
-//! The one module that runs the `ginux` CLI: the public instance lifecycle
-//! (`docs/ginux-cutover-design.md`, sections 1.1-1.6).
+//! The one module that runs the `ginux` CLI: the public instance lifecycle.
 //!
 //! [`Ginux`] names the CLI (`RECIPE_GINUX`), the state root
 //! (`RECIPE_GINUX_STATE_ROOT`) and the run root (`RECIPE_GINUX_RUN_ROOT`).

@@ -17,6 +17,17 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
+// std's eprintln! panics when nothing reads the line any more (a closed pipe,
+// say of the recupdate that runs apply-release), which would stop a change half
+// way. This writes and goes on. Before the modules, so that it holds in all of
+// them.
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+
 #[path = "recipe/cli.rs"]
 mod cli;
 #[path = "recipe/commands.rs"]

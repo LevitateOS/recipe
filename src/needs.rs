@@ -68,8 +68,8 @@ pub struct Needs {
     pub work_max_bytes: Option<u64>,
     /// For a recipe with `PACKAGES`: each pins section's key (`glibc`,
     /// `musl`, `any`, or `OS_ID glibc` for an OS-specific section) to the
-    /// bytes and number of its packages (docs/recipe-format.md, section 2.7,
-    /// decision 9). Read from the pins file, never declared.
+    /// bytes and number of its packages (docs/recipe-format.md, section
+    /// 2.7). Read from the pins file, never declared.
     #[serde(skip)]
     pub pins: BTreeMap<String, Payload>,
     /// The number of `SOURCES` entries fetched on each C library: `any` for
@@ -99,10 +99,9 @@ const ALLOWANCE_PER_FILE: u64 = 64 * 1024;
 const RETRY_SHARE_DIVISOR: u64 = 4;
 
 /// The network byte cap of a run that downloads `payload`. One rule for both
-/// kinds of run: Ginux counts every byte sent and received on the run's
-/// connections against `[network] max_bytes`; a host run counts response
-/// bodies (`helpers/acquire/net.rs`). The cap stays bounded by the payload:
-/// a run cannot pull unrelated gigabytes.
+/// kinds of run: the worker counts the response bodies of Recipe's own
+/// downloads against it (`helpers/acquire/net.rs`). The cap stays bounded by
+/// the payload.
 pub fn download_cap(payload: Payload) -> u64 {
     // The files themselves.
     let files = payload.bytes;
@@ -661,7 +660,7 @@ pub(crate) fn declaration_named(
     let mut needs = needs.context("recipe must declare literal const NEEDS = #{...}")?;
     let declared = crate::declarations::read(&compiled, name, &needs)?;
     // A group declares only the budget of its other sources (0 when it has
-    // none); Recipe adds the bytes of the pins in use (decision 9).
+    // none); Recipe adds the bytes of the pins in use.
     if let Some(pins) = &declared.pins {
         if !budget_declared {
             needs.network_max_bytes = 0;
@@ -829,7 +828,7 @@ pub fn declarations(recipe: &Path, search_path: Option<&Path>) -> Result<Vec<Dec
 /// The defines a caller gives (`--define NAME=VALUE`) against a graph: each
 /// reaches every recipe that declares it in `NEEDS.defines`; one no recipe
 /// declares is refused, and a required define (default `()`) of any recipe
-/// must be given (decision 1).
+/// must be given.
 pub fn check_defines(graph: &[Declaration], given: &[(String, String)]) -> Result<()> {
     check_declared_defines(graph, given)?;
     for node in graph {

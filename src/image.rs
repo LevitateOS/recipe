@@ -1,8 +1,7 @@
 //! The root image contract shared by the image producer (`recipe-image`) and
 //! the OS builder's own roots: the rules every layer member passes
 //! ([`Validator`]) and the one-layer OCI image layout Ginux imports
-//! ([`write_layout`]; `ginux import-image`, docs/ginux-interim-lifecycle-design.md
-//! section 2.5).
+//! ([`write_layout`]; `ginux import-image`).
 //!
 //! Every member of a layer runs through the same [`Validator`], so no
 //! producer can publish an image a Ginux run then refuses.

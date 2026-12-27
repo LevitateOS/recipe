@@ -223,7 +223,7 @@ pub(crate) enum Commands {
     Inspect { recipe: PathBuf },
     /// Explain why an operation is allowed or denied for a recipe or past run
     #[command(
-        after_help = "Examples:\n  recipe explain kitty filesystem.path.read\n  recipe explain /path/to/retained-invocation network.tcp.connect\n\nA recipe explains declared rules; a retained invocation explains recorded\ndecisions. Missing observations do not imply that an operation succeeded."
+        after_help = "Examples:\n  recipe explain kitty filesystem.path.read\n  recipe explain /path/to/retained-invocation network.inet.tcp.connect\n\nA recipe explains declared rules; a retained invocation explains recorded\ndecisions. Missing observations do not imply that an operation succeeded."
     )]
     Explain { subject: PathBuf, operation: String },
     /// Compare the permissions and resource limits of two recipes

@@ -275,7 +275,7 @@ pub(crate) fn unpack_sources(fetched: &Fetched) -> Result<Unpacked> {
 }
 
 /// Unpack `archive` (of `format`) into `dir`, replacing what is there; a
-/// single top folder is left out when `strip` (decision 4).
+/// single top folder is left out when `strip`.
 fn unpack(archive: &Path, dir: &Path, format: &str, strip: bool, name: &str) -> Result<()> {
     let root = crate::domain::local(crate::domain::SOURCES);
     confine::mkdir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
@@ -332,7 +332,7 @@ fn single_folder(dir: &Path) -> Result<Option<PathBuf>> {
 
 /// `src` for `build(src, out)` and `configure`: each source name to its
 /// path, and with `PACKAGES` and `build` the list `src.packages`, in pin
-/// order, of `#{ name, path, sha256, bytes, keep_var, licence }` (decision 8).
+/// order, of `#{ name, path, sha256, bytes, keep_var, licence }`.
 pub(crate) fn src_map(declared: &Declared, fetched: &Fetched, unpacked: &Unpacked) -> Result<Map> {
     let mut src = Map::new();
     for (name, (path, _)) in &unpacked.sources {

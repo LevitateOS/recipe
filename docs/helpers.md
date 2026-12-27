@@ -1,20 +1,19 @@
-# Recipe helper reference
+# Recipe helper functions
 
-The executable contract is `const RECIPE_API = 1;` ([docs/recipe-format.md](docs/recipe-format.md)). This catalog follows
+The executable contract is `const RECIPE_API = 1;` ([recipe-format.md](recipe-format.md)). This catalog follows
 `src/helpers/mod.rs::register_all`. A recipe that can reach a helper that starts
 a program (`PROGRAM_HELPERS` in the same file) runs in Ginux, under its
 configured filesystem, task, memory and network assignments. Any other recipe
 runs on the host, where the program helpers are not registered at all and
 every file helper is confined to the run's own directories. See "Execution
-modes" in the [README](README.md).
+modes" in the [manual](manual.md).
 
 Registration is an interface inventory, not successful execution of every
 package/tool variant. Use the actual compiler/acquisition image and preserve
-the consumer's locks and metadata checks. [Runtime limits](docs/runtime-limits.md)
+the consumer's locks and metadata checks. [Runtime limits](runtime-limits.md)
 defines the supported clock, poll, resource, network and timestamp boundaries.
 
-There are no readiness checks, no `ctx` and no `RUNTIME`: `ready` and
-`needs_work` are gone. A native helper error fails the run unless the recipe
+There are no readiness checks. A native helper error fails the run unless the recipe
 handles it. A recipe reads the engine's constants (`PREFIX`, `JOBS`,
 `HOST_LIBC`, `PACKAGE_FORMAT`, `INPUTS`, `DEFINES`, `DEPS`, `WORK`) for paths and
 facts. An interrupted step starts again from its beginning; there is no `save`,
@@ -44,15 +43,17 @@ facts. An interrupted step starts again from its beginning; there is no `save`,
 | `copy_first_existing` | ``helpers/install/filesystem.rs`` | `copy_first_existing(sources:Array, dst) -> String` | copies first existing source |
 | `copy_into_dir` | ``helpers/install/filesystem.rs`` | `copy_into_dir(pattern, dest_dir) -> ()` | copies matching files into directory |
 | `copy_tree_contents` | `helpers/install/filesystem.rs` | `copy_tree_contents(src, dest) -> ()` | Copies contents, preserving hardlink identity, symlink bytes and modes. |
-| `debug` | `Rhai built-in; callback in `helpers/mod.rs`` | `debug(value) -> ()` | stderr, with source position |
+| `debug` | Rhai built-in; callback in `helpers/mod.rs` | `debug(value) -> ()` | stderr, with source position |
 | `dirname` | ``helpers/util/paths.rs`` | `dirname(path) -> String` |  |
 | `dnf_add_repo` | ``helpers/util/process.rs`` | `dnf_add_repo(url) -> ()` | Runs the matching package command inside the domain; requires its binary, assigned stores and explicit network grants where used. |
 | `dnf_download` | ``helpers/util/process.rs`` | `dnf_download(packages:Array, dest_dir, arches:Array[, resolve]) -> Array` | Runs the matching package command inside the domain; requires its binary, assigned stores and explicit network grants where used. |
 | `dnf_install` | ``helpers/util/process.rs`` | `dnf_install(packages:Array) -> ()` | Runs the matching package command inside the domain; requires its binary, assigned stores and explicit network grants where used. |
 | `dnf_install_allow_erasing` | ``helpers/util/process.rs`` | `dnf_install_allow_erasing(packages:Array) -> ()` | Runs the matching package command inside the domain; requires its binary, assigned stores and explicit network grants where used. |
 | `dnf_package_available` | ``helpers/util/process.rs`` | `dnf_package_available(name) -> bool` | Runs the matching package command inside the domain; requires its binary, assigned stores and explicit network grants where used. |
+| `download_exact` | `helpers/acquire/download.rs` | `download_exact(url, dest, sha256, size[, prefixes:Array]) -> String` | `download` that also requires the exact length. With 1 to 5 HTTPS `prefixes`, the URL and its redirects must stay under them, and no mirror is tried. |
 | `download` | `helpers/acquire/download.rs` | `download(url, dest, sha256[, resume:bool]) -> String` | Required SHA256; staged verified replacement; failure preserves valid destination. A payload the offline cache holds (`CACHE/sha256/HEX`) is copied from there with no network. |
 | `enable_service` | `helpers/tree.rs` | `enable_service(tree, unit, service) -> ()` | On an `rpm` tree the links `systemctl enable` makes for the systemd `unit`, with its `Alias=` names; on an `apk` tree the OpenRC `service` in the default runlevel; an empty name skips that system. |
+| `enable_dbus_alias` | `helpers/tree.rs` | `enable_dbus_alias(tree, unit) -> ()` | On an `rpm` tree the `Alias=` links of the systemd `unit`, so it starts on demand and not at boot; nothing on an `apk` tree. |
 | `ends_with` | ``helpers/util/string.rs`` | `ends_with(s, suffix) -> bool` |  |
 | `env` | `helpers/util/env.rs` | `env(name) -> String` | Read the explicit worker environment; empty when absent. |
 | `exec` | ``helpers/util/process.rs`` | `exec(cmd, args:Array [, options:Map]) -> int` | explicit exit status; child-only cwd/env/uid/gid |
@@ -61,6 +62,7 @@ facts. An interrupted step starts again from its beginning; there is no `save`,
 | `exists` | ``helpers/install/filesystem.rs`` | `exists(path) -> bool` |  |
 | `extract` | `helpers/build/extract.rs` | `extract(archive, dest) -> ()` | Detect archive format; validate paths and reject invalid extraction. |
 | `extract_with_format` | `helpers/build/extract.rs` | `extract_with_format(archive, dest, format) -> ()` | Explicit format; same checked extraction boundary. |
+| `fetch_bounded` | `helpers/acquire/download.rs` | `fetch_bounded(url, dest, limit[, prefixes:Array]) -> String` | Fetch a small binary file of at most `limit` bytes (1 to 1048576) without checking a digest; the caller verifies it. With 1 to 5 HTTPS `prefixes`, the URL and its redirects must stay under them. |
 | `fetch_sha256` | ``helpers/acquire/verify.rs`` | `fetch_sha256(url, filename) -> String` | parse checksum file |
 | `git_checkout` | `helpers/acquire/git.rs` | `git_checkout(url, exact_dest, full_commit) -> String` | Exact destination and full 40/64-hex commit; validates origin and checkout. |
 | `github_download_release` | `helpers/acquire/http/api.rs` | `github_download_release(repo, pattern, dest_dir, sha256) -> String` | Selects matching release asset into dest_dir/asset_name; required digest and staged verified download. |
@@ -78,7 +80,7 @@ facts. An interrupted step starts again from its beginning; there is no `save`,
 | `mkdir` | ``helpers/install/filesystem.rs`` | `mkdir(path) -> ()` | side-effecting |
 | `mv` | ``helpers/install/filesystem.rs`` | `mv(src, dst) -> ()` | rename |
 | `parse_version` | ``helpers/acquire/http.rs`` | `parse_version(s) -> String` | strips v/release-/version- |
-| `print` | `Rhai built-in; callback in `helpers/mod.rs`` | `print(value) -> ()` | a diagnostic line (stderr of `recipe`); keeps the final JSON on stdout intact |
+| `print` | Rhai built-in; callback in `helpers/mod.rs` | `print(value) -> ()` | a diagnostic line (stderr of `recipe`); keeps the final JSON on stdout intact |
 | `progress` | ``helpers/util/log.rs`` | `progress(done, total[, what]) -> ()` | reports to the coordinator's `--progress-file`; `total` 0 is unknown |
 | `put` | `helpers/tree.rs` | `put(tree, path, text, mode) -> ()` | Write `text` at `path` (relative, inside `tree`), replacing what is there, with `mode` in the target metadata. |
 | `put_link` | `helpers/tree.rs` | `put_link(tree, path, target) -> ()` | A symbolic link at `path` in `tree` to `target`. |
@@ -108,6 +110,7 @@ facts. An interrupted step starts again from its beginning; there is no `save`,
 | `target_finalize` | `helpers/target.rs` | `target_finalize(root, #{ owners: "apply", accounts: [lines], seed: "var" }) -> ()` | What Recipe does itself to every `system` output (a recipe does not call it on one). For such a tree: keep owner names for the root the system change writes, keep `var/` as state seeds (created there only where missing, never owned), and declare sysusers.d `u`/`g`/`m` lines to create there with the tree's own `usr/lib/sysusers.d` accounts. |
 | `target_mode` | `helpers/target.rs` | `target_mode(root, relative_path, mode:int) -> ()` | Set intended target permissions independently of writable staging grants. |
 | `target_owner` | `helpers/target.rs` | `target_owner(root, relative_path, user:String, group:String) -> ()` | Set intended target owner and group names (empty leaves one as it is); resolved against the target's account files at finalization or apply. |
+| `target_remove` | `helpers/target.rs` | `target_remove(root, relative_path) -> ()` | Remove a member of the tree and record the path as intentionally absent (`docs/target-metadata.md`). |
 | `target_move` | `helpers/target.rs` | `target_move(root, from, to) -> ()` | Move a file of the tree to a free path, with its recorded metadata. |
 | `tree_text` | `helpers/tree.rs` | `tree_text(tree, path) -> String` | The text of a packaged file in `tree`; fails naming the file when the packages no longer ship it. |
 | `trim` | ``helpers/util/string.rs`` | `trim(s) -> String` |  |
@@ -151,4 +154,4 @@ outputs are `DEPS`; `build(src, out)` receives the output (`out`) and
 `configure(tree)` the system tree. On a host run every file helper refuses a
 path outside those. Published generations and imported inputs are immutable.
 Recipe validates the output before publishing it. See
-[WRITING_RECIPES.md](WRITING_RECIPES.md) for the format and examples.
+[WRITING_RECIPES.md](../WRITING_RECIPES.md) for the format and examples.

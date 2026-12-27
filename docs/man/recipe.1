@@ -138,15 +138,15 @@ runtime fetch" and the installer). import-image and every other helper verb are
 refused: images are imported as root by "sudo recipe runtime fetch", and a run by
 anyone else without an imported image stops and says to run it. Every member of the
 group can run Recipe-shaped sandbox instances from trusted images without a
-password; that is not a guarantee of harmlessness to the host: the code that
-unpacks a trusted image runs as root and follows symlinks in it, every user's
-workload runs as the same host uid, and there are no per-user caps
-(docs/runtime-limits.md, "What a shared host still exposes"). A user who is neither gets a message that says to
+password, the workloads of all users run as the same host uid, and there are no
+per-user caps: give the rule only to people you would also trust with root
+(docs/runtime-limits.md, "Privileges"). A user who is neither gets a message that says to
 run as root or to have an administrator install the rule; a recipe that starts no
 program still runs on the host. The Ginux files must be root-owned and not
-writable by anyone else. Supported: Rocky 10, Fedora 44, Ubuntu 24.04,
-LevitateOS and AcornOS (the last needs sudo, util-linux and GNU coreutils in its
-image). Build the image explicitly with recipe-image; ordinary execution
+writable by anyone else. Recipe is made for LevitateOS, EmberOS and AcornOS
+(AcornOS needs sudo, util-linux and GNU coreutils in its image); its packages also
+install on other x86_64 distributions, where recipes that start programs are not
+verified yet. Build the image explicitly with recipe-image; ordinary execution
 consumes it. See bootstrap/README.md for the pinned manifest producer and
 docs/runtime-limits.md for what the public lifecycle does not provide.
 .SH EXECUTION MODES
@@ -956,4 +956,4 @@ CPU selection exposes real eligible IDs, not virtual topology. Memory limits
 bound per-process address space rather than aggregate process-tree RAM. Archive
 timestamps have whole-second precision. See docs/runtime-limits.md for supported variants and errors.
 .SH SEE ALSO
-recipe-recipe(5), recipe-helpers(7), README.md, WRITING_RECIPES.md
+recipe-recipe(5), recipe-helpers(7), README.md, docs/manual.md, WRITING_RECIPES.md

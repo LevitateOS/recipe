@@ -1,10 +1,8 @@
 # Recipe interface and scope requirements
 
 This is the current implemented interface contract. The [author guide](WRITING_RECIPES.md)
-provides executable examples, the [README](README.md) provides operation/recovery,
-and the [helper reference](HELPERS_AUDIT.md) owns registered signatures. The
-superproject's `docs/ginux-recipe-interfaces.md` records the coordinator/launcher
-boundary; its implementation checkpoint records exact tested revisions and gaps.
+provides executable examples, the [manual](docs/manual.md) provides operation/recovery,
+and the [helper reference](docs/helpers.md) owns registered signatures.
 
 ## Execution ownership
 
@@ -20,7 +18,7 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   processes. Everything else, and anything the analysis cannot read, runs in
   the configured Ginux domain. `--execution auto|ginux|host` selects the rule;
   `recipe info` and the run say which way each recipe went and why. See
-  "Execution modes" in the [README](README.md).
+  "Execution modes" in the [manual](docs/manual.md#execution-modes).
 - The coordinator selects/verifies the environment image and worker (needed
   only for runs in Ginux), imports explicit inputs, owns destination locking
   and durable records, and publishes named products. Unavailable runtime
@@ -46,7 +44,7 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
 - Errors and malformed values fail execution. A required step that did not
   produce its result fails clearly.
 - Optional `cleanup(reason)` runs at the end of a run and on `recipe cleanup`;
-  see [`cleanup(reason)`](docs/recipe-format.md#37-cleanupreason-answer-12).
+  see [`cleanup(reason)`](docs/recipe-format.md#37-cleanupreason).
   Cleanup failures are reported without hiding an existing primary failure.
 - Literal modules, dependency declarations and base inheritance are resolved by
   the loader. Dynamic declarations and cycles fail before anything runs.
@@ -86,7 +84,8 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
   root: root's `/var/lib/recipe`, a user's `~/.local/share/recipe`, or
   `--package-root`. `remove` works from the receipt, without the recipe or a
   runtime. The store keeps only the active generation: the one a change
-  replaces is deleted once the new one is active. `storage` and `history` are
+  replaces is deleted once the new one is active, or by a later change when a
+  running program still uses it. `storage` and `history` are
   Recipe's own concept.
 - `recipe list --json` carries, for a front end, each recipe's `ABOUT`, `NEEDS`,
   `sha256`, `runs_here`, `not_runnable_reason`, `runs_in` and `account_reason`, and at the top
@@ -302,5 +301,4 @@ boundary; its implementation checkpoint records exact tested revisions and gaps.
 Focused real CLI, managed producer/consumer and runtime checks establish the
 observed behavior for their actual revisions, image and inputs. Compilation,
 fixture downloads and prepared-kernel checks do not establish kernel production,
-full distro/VM readiness or arbitrary Linux compatibility. The authoritative
-implementation checkpoint keeps outstanding production/runtime work explicit.
+full distro/VM readiness or arbitrary Linux compatibility.

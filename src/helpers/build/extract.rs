@@ -149,6 +149,18 @@ fn ensure_link_target_within_dest(
     Ok(())
 }
 
+/// An error with the ones below it: the tar error keeps the system's reason
+/// (a full disk) in its source.
+fn chain(error: &std::io::Error) -> String {
+    let mut text = error.to_string();
+    let mut below = std::error::Error::source(error);
+    while let Some(source) = below {
+        text.push_str(&format!(": {source}"));
+        below = source.source();
+    }
+    text
+}
+
 /// Extract a tar archive with optional decompression
 fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>> {
     let mut archive = tar::Archive::new(reader);
@@ -236,14 +248,14 @@ fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Box<EvalAltResult>
         if entry_type == tar::EntryType::Link {
             let unpacked = entry
                 .unpack_in(dest)
-                .map_err(|e| format!("unpack error for {}: {}", path.display(), e))?;
+                .map_err(|e| format!("unpack error for {}: {}", path.display(), chain(&e)))?;
             if !unpacked {
                 return Err(format!("tar contains unsafe path: {}", path.display()).into());
             }
         } else {
             entry
                 .unpack(&full_path)
-                .map_err(|e| format!("unpack error for {}: {}", path.display(), e))?;
+                .map_err(|e| format!("unpack error for {}: {}", path.display(), chain(&e)))?;
         }
     }
 

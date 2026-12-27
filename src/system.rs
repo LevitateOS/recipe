@@ -1814,6 +1814,22 @@ pub fn resolve_owners(root: &Path, payloads: &mut [Payload]) -> Result<Resolved>
     for (index, payload) in payloads.iter_mut().enumerate() {
         let package = &mut payload.package;
         package.accounts = created.get(&index).cloned().unwrap_or_default();
+        let wheel = groups.get("wheel");
+        for account in &package.accounts {
+            let joins = match account.kind.as_str() {
+                "member" => account.group.as_deref() == Some("wheel"),
+                "user" => account_line(&after.passwd, &account.name)
+                    .and_then(|f| f.get(3)?.parse::<u32>().ok())
+                    .is_some_and(|gid| wheel == Some(&gid)),
+                _ => false,
+            };
+            if joins {
+                eprintln!(
+                    "recipe: {} adds the account {} to the group wheel, the administrators.",
+                    package.name, account.name
+                );
+            }
+        }
         for (path, entry) in package.files.iter_mut().chain(payload.seeds.iter_mut()) {
             if let Some(user) = entry.user.take() {
                 entry.uid = *users.get(&user).with_context(|| {

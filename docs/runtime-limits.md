@@ -1,10 +1,7 @@
 # Supported execution boundaries
 
-Status: written 2026-11-23 for the public-lifecycle cutover
-([migration plan](ginux-public-lifecycle-migration.md), section 6; design
-[ginux-cutover-design.md](ginux-cutover-design.md)). Nothing here has been run
-yet: the statements about what Ginux enforces are read from its documentation
-and code, and the verification pass will confirm or correct them.
+What Recipe's sandbox does and does not hold back. Read this before you rely on
+it for code you do not trust.
 
 Recipe runs a recipe that starts programs as an instance of upstream-shaped
 Ginux, through its public lifecycle (`create`, `inject`, `start --wait`,
@@ -13,17 +10,13 @@ catalog 2. The target is Linux x86-64; macOS and other targets are outside this
 release. A catalog permission is a ceiling: it does not implement every Linux
 syscall variant, flag or backend. The selected Ginux source's
 `docs/configurable-contract.md` owns the precise supported flags, errors and
-edge behaviour; this page lists what Recipe depends on and what it gave up.
+edge behaviour; this page lists what Recipe depends on and what the sandbox does
+not limit.
 
-## What was given up (accepted regressions)
-
-The retired downstream `ginux launch` had owned storage and a mediated network.
-The public lifecycle has neither. These are the owner's accepted trade for
-running on Ginux's public workflow, and they are real:
+## What the sandbox does not limit
 
 - **Storage inside a run is capped by the fork's helper, not by upstream
-  Ginux.** Fixed in the fork's working tree (design 09, REC-20 and REC-14),
-  not yet run on a host. The helper gives each instance an overlay root: the
+  Ginux.** The helper gives each instance an overlay root: the
   image's prepared base, shared and read-only, under a writable layer on the
   instance's own sparse ext4 image (`work.img`), loop-mounted `nosuid`. Its
   size is `NEEDS.work_max_bytes`, or `--work-max-bytes`, default 16 GiB
@@ -43,10 +36,8 @@ running on Ginux's public workflow, and they are real:
   one-line notice. **Fallback:** on a host without overlay or loop-device
   support the helper prints `storage is not capped on this host: overlay
   mounts are not available (REASON)`, Recipe passes that line on once, and
-  the run's root is a full expanded copy with no storage limit, as before:
-  the bounds below are then all there is. The cap's default of 16 GiB waits
-  for the D2 measurement (the largest work tree of the catalog's builds).
-  What else holds: the archive taken out of the instance
+  the run's root is a full expanded copy with no storage limit: the bounds
+  below are then all there is. What else holds: the archive taken out of the instance
   (`ginux extract --max-bytes/--max-members`) is bounded by the recipe's
   `NEEDS.storage_max_bytes` and `storage_max_objects`, and an output over them
   fails the run with the storage message **after the fact**; and Recipe's own
@@ -66,12 +57,11 @@ running on Ginux's public workflow, and they are real:
   at the pinned addresses, follows redirects only to declared endpoints, and
   counts every body against `NEEDS.network_max_bytes`; and `network_usage` in a
   result is what the worker counted, so a program's connections are
-  `unobserved`, never labeled unused. The refused-connection report
-  (`refused` in `--machine-events`) is gone: the native audit lines do not
-  name the address. There is no UDP, listener or proxy.
+  `unobserved`, never labeled unused. Refused connections are not
+  reported: Ginux's audit lines do not name the address. There is no UDP, listener or proxy.
 - **No read-only bind.** A directory input is copied into a Ginux run. A root's
   effects recipe, which needs the whole root, therefore runs on the host with
-  that root's own programs (README, "Root effects").
+  that root's own programs ([manual](manual.md), "Root effects").
 - **The offline cache reaches a run only by declared pin.** Recipe injects the
   cache payloads of the `download` pins the recipe declares; a download whose
   digest the recipe computes at run time does not find the cache (relevant to
@@ -87,12 +77,10 @@ running on Ginux's public workflow, and they are real:
   image and mounts it, then copies inputs in and outputs out
   (`RECIPE_TIMING=1` prints how long `ginux import` and `ginux delete` took).
   In the fallback, on a file system without reflinks every run expands the
-  whole image (about 1.3 GB) and re-owns it. Whether this is acceptable for OS
-  builds is to be measured in verification.
-- **Seven operations of the old catalog are not in catalog 2:** `lstat`,
-  `readv`, `pipe`, `nanosleep`, `sendfile`, `link` and `rt_sigpending` were added
-  by the downstream catalog 1002. Whether the native path refuses them for
-  programs that need them is unverified (risk R2 of the design).
+  whole image (about 1.3 GB) and re-owns it.
+- **Seven operations are not in catalog 2:** `lstat`, `readv`, `pipe`,
+  `nanosleep`, `sendfile`, `link` and `rt_sigpending`. A program that needs one
+  of them may fail.
 
 ## Boundaries that Recipe states
 
@@ -110,9 +98,8 @@ actual tool and its libraries. A helper's registration or a tool's
 `--help`/`--version` does not establish that the full consumer works. Recipe
 activates user-package publications in an owned profile; recab owns OS image
 and A/B activation. Package helpers do not add a general package solver or
-global ownership database. The installer UI's PTYs run on the libvirt guest's
-Linux kernel; their acceptance does not establish general PTY support inside
-Ginux recipe workloads.
+global ownership database. This page
+does not promise general terminal (PTY) support inside Ginux recipe workloads.
 
 ## Privileges
 
@@ -120,9 +107,7 @@ Every privileged verb of the public lifecycle is the Ginux helper run as root,
 and the only program `sudo` runs is Recipe's guard:
 `sudo /usr/libexec/recipe/recipe-ginux-guard --protocol 1 --state-root S --run-root R VERB`.
 The guard runs `/usr/libexec/ginux/ginux-helper`; `import-image` is not among
-the verbs it allows (see below). There is no ordinary-user path: the user-namespace launch, the
-`kernel.apparmor_restrict_unprivileged_userns` workaround and the AppArmor
-profile `recipe runtime stage --apparmor` wrote are gone.
+the verbs it allows (see below). There is no ordinary-user path.
 
 | Who | What they need |
 | --- | --- |
@@ -132,8 +117,7 @@ profile `recipe runtime stage --apparmor` wrote are gone.
 
 The guard, helper, runtime, image tool and allocator must be root-owned files
 that nobody else can write (`/usr/libexec/recipe/`, `/usr/libexec/ginux/`,
-`/usr/lib64/ginux/`): a user-writable copy reached through the passwordless rule
-would be a root escalation. The state root is shared by all users and created as
+`/usr/lib64/ginux/`), since the rule runs them as root. The state root is shared by all users and created as
 root by the helper on first use; the compiler image is imported once per host.
 
 What the guard does. It is root-owned and takes the same arguments as the helper
@@ -161,82 +145,28 @@ the helper streams the console to the caller with `start --wait
 --stream-console --full-audit`, and after every run, whatever its outcome, it
 appends the audit log (its last 16 MiB) to standard error, which Recipe keeps
 as the invocation's supervisor log within the same 16 MiB bound. A user cannot read another user's instance files
-through the host file system (instance directories are root-private); the
-workloads are another matter, see the third item below.
+through the host file system (instance directories are root-private).
 
-### What a shared host still exposes
+### On a shared computer
 
-This is the remaining exposure; it is stated here, not hidden. The guard is not
-a guarantee that the passwordless path is harmless to the host.
+**Give the sudoers rule only to people you would also trust with root.**
 
-- **Image unpacking as root (R13, R14): fixed in the fork's working tree, not
-  yet run.** R13 (the whiteout symlink traversal in `ginux-oci`
-  `apply_whiteout` and `remove_path`, where a symlink `h -> /` plus a whiteout
-  for `h/...` deleted `/`) and R14 (the helper's shell `prepare_root`, which
-  followed symlinks inside the image) are fixed in the fork: a whiteout refuses
-  a symbolic link in any parent component (`safe_whiteout_dir`) and removes a
-  link without following it, and the root preparation is
-  now `ginux-image prepare-root`, a descriptor walk that refuses a link where a
-  directory is needed (exit 65) and never follows one. The scripts
-  `tools/ginux/scripts/test-prepare-root-symlinks.sh` and
-  `test-overlay-root.sh` check it as root; neither has been run yet. Upstream
-  still has both bugs; the prepare-root change is to be offered upstream. The
-  guard's allowlist still keeps untrusted images away from the passwordless
-  path.
-- **Every user's workload is the same host uid (R15). Deferred.** Workloads
-  run as host uid 65534 whoever started them; a uid per instance needs Ginux
-  to allocate host uids, which is an upstream question, not a Recipe change. Workloads of different users can signal each
-  other's `inject-tree`/`export-tree` processes (which stalls the instance
-  lock), and a workload that defeats Ginux's mediation could reach other users'
-  running workloads.
-- **No per-user caps. Deferred.** There are no per-uid instance or cache
-  caps. Each run's disk use is capped by its work image (above), and the guard
-  re-renders `work_max_bytes` within 256 MiB to 1 TiB, so a member who calls
-  the guard directly is held to that per run; but a member can start many
-  runs, each with `--work-overcommit`, and so still fill the shared disk.
-  The extract bounds are Recipe's, on the client side.
-- **A passwordless sandbox for every group member.** Any member of the rule's
-  group can create, start and delete Recipe-shaped instances from trusted
-  images as root-launched, uid-65534 workloads without a password, including
-  the network grants Recipe's contract allows (any address on a granted port;
-  see "Network" above; per-host grants are deferred to Ginux, and
-  `recipe info` and the install confirmation say which ports a recipe's
-  programs can reach). A recipe the member writes can run any program in the
-  image.
-- **Kernel and runtime attack surface.** The workload runs under Ginux's native
-  runtime, not in a virtual machine. A flaw in the runtime, the helper or the
-  kernel it uses is reachable by every member of the group.
-- **Shared state root.** The image cache, prepared bases and pristine roots
-  under `/var/lib/recipe/ginux` are shared by all users and no public verb
-  deletes an imported image. The guard runs the helper's `prune --keep` before
-  each import, which removes the prepared trees of images no longer in the
-  allowlist when no instance uses them.
-- **Leftover instances are swept.** The guard records each instance's owner
-  (the Recipe process, by pid and start time); the helper deletes an instance
-  whose owner is gone before its next verb, so a killed Recipe does not leave
-  a mounted work image behind. After a reboot nothing is mounted; such an
-  instance is refused by `start` and removed by `delete`.
-- **Names and timing are visible.** Instance names carry the uid and the pid of
-  the recipe process and the state root lists them; an instance's existence,
-  not its files or console output, is visible to other users.
-- **The guard and the helper are trusted code.** Their correctness is what the
-  boundary rests on; the guard is small and has no unit tests, only the e2e
-  cases in `tests/e2e/guard.rs`. It had independent review rounds on
-  2026-11-23 (see the migration plan, section 6), none by anyone outside this
-  project. Not yet run on a shared host.
-- **The administrators' group is trusted anyway.** On a computer where the
-  group (`wheel`, `sudo`) may become root, the rule adds a smaller capability to
-  people who already have a larger one; the exposure matters where the group is
-  wider than the people trusted with root.
+- Any member of the rule's group can run sandboxes from trusted images without a
+  password, with the network grants a recipe asks for (see "Network" above;
+  `recipe info` and the install confirmation say which ports a recipe's programs
+  can reach).
+- The workloads of all users run under one host account (uid 65534), and the
+  state root with its images is shared.
+- There are no limits per user on the number of runs or on disk use.
+- A sandbox is not a virtual machine: it relies on Ginux and the host's kernel.
+- Instance names carry the uid and process id of who runs them and are visible
+  to other users; their files and console output are not.
+- The helper deletes an instance whose owner process is gone before its next
+  run, so a stopped Recipe leaves no work image mounted.
 
-Supported hosts: Rocky/RHEL 10 (Ginux's own RPM), Fedora 44 and Ubuntu 24.04
-(Recipe's standalone release, which installs the five Ginux files and the rule
-as root), LevitateOS (the rule is part of the image) and AcornOS (the helper
-needs GNU coreutils, util-linux `script`/`flock`, gawk, procps and `sudo` in the
-image, which sits badly with "small and strict": open, risk R4). SELinux
-enforcement on Fedora (the helper runs as `unconfined_t` through sudo) and
-`sudo`'s `use_pty` with binary stdin/stdout for `inject` and `extract` (and
-root's `import-image`) are untested. Not yet run on Fedora 44 or Ubuntu 24.04 at all.
+Recipe is made for LevitateOS, EmberOS and AcornOS, and its packages also install
+on other x86_64 distributions. Recipes that start programs are not verified there
+yet; recipes that start no program do not depend on the sandbox.
 
 ## Hostname budget
 
@@ -268,7 +198,7 @@ it runs, the work folder is the instance's own and bounded by its work image
 to an uncapped root. The
 imported compiler image and base roots live in the root-owned state root and are
 not freed by `recipe runtime remove` or `recipe remove`: no public Ginux verb
-deletes an image (risk R10 of the design), so `recipe runtime status` reports
+deletes an image, so `recipe runtime status` reports
 them, with the prepared bases (`cache/prepared`) and pristine roots
 (`cache/roots`) as far as the caller can read them, as `system_bytes`. The
 prepared trees of images no longer allowed are pruned before each run; an

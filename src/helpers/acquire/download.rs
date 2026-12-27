@@ -156,13 +156,24 @@ fn all_failed(dest: &str, sha256: &str, tried: &[(String, String)]) -> String {
     // A declared host that did not resolve when the run started was never
     // asked: its upstream could not be reached, which says nothing about
     // whether it still serves the file.
-    let upstream = if tried
-        .first()
-        .is_some_and(|(_, reason)| reason.contains(super::net::UNRESOLVED))
-    {
+    let first = tried.first().map_or("", |(_, reason)| reason.as_str());
+    // What the upstream answered, when it answered that the file is not there
+    // or gave other bytes than the pinned ones.
+    let replaced = [
+        " answered 404",
+        " answered 410",
+        "SHA256 integrity check failed",
+        "differs from signed size",
+        "exceeds declared length",
+    ];
+    let upstream = if first.contains(super::net::UNRESOLVED) {
         "was not fetched: the upstream host could not be reached"
-    } else {
+    } else if first.contains("is not declared in NEEDS.network") {
+        "was not fetched: its upstream redirects to a host the recipe does not declare"
+    } else if replaced.iter().any(|sign| first.contains(sign)) {
         "is no longer served by its upstream as pinned"
+    } else {
+        "could not be fetched from its upstream"
     };
     text.push_str(&format!(
         "The file with SHA-256 {hex} {upstream}, {mirrors}. \

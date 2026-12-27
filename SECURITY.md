@@ -1,8 +1,8 @@
 # Security policy
 
-Recipe is the package manager of LevitateOS and AcornOS, and it is distributed on
-its own as the `recipe-pm` package for other Linux distributions. Its source and
-its security reports are in https://github.com/LevitateOS/recipe.
+Recipe is the package manager of LevitateOS, EmberOS and AcornOS, and it is distributed on
+its own as the `recipe-pm` package for other Linux distributions. Its source is
+in https://github.com/LevitateOS/recipe.
 
 ## Supported versions
 
@@ -16,15 +16,11 @@ program's maintainers; report it to them.
 
 ## Reporting a vulnerability
 
-Report it privately, in one of two ways:
-
-- GitHub's private vulnerability reporting for LevitateOS/recipe: open the
-  **Security** tab of https://github.com/LevitateOS/recipe and choose
-  **Report a vulnerability**
-  (https://github.com/LevitateOS/recipe/security/advisories/new). This needs a
-  GitHub account. If the tab has no **Report a vulnerability** button, use the
-  e-mail address below.
-- E-mail to security@levitateos.org. No account is needed.
+Report it privately through GitHub's private vulnerability reporting for
+LevitateOS/LevitateOS: open the **Security** tab of
+https://github.com/LevitateOS/LevitateOS and choose **Report a vulnerability**
+(https://github.com/LevitateOS/LevitateOS/security/advisories/new). This needs a
+GitHub account. Say that the report is about Recipe.
 
 Please do not open a public issue or start a public discussion for a security
 problem; report it privately first.

@@ -24,8 +24,19 @@
 //! Nothing is kept for an interrupted run: the interrupted step starts again
 //! from its beginning; finished steps keep their results.
 //!
-//! See README.md, WRITING_RECIPES.md and HELPERS_AUDIT.md for the current CLI,
+//! See docs/manual.md, WRITING_RECIPES.md and docs/helpers.md for the current CLI,
 //! helper signatures, input/output contracts, resource limits and recovery.
+
+// std's eprintln! panics when nothing reads the line any more (a closed pipe,
+// say of the recupdate that runs apply-release), which would stop a change half
+// way. This writes and goes on. Before the modules, so that it holds in all of
+// them.
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
 
 /// What a front end may show about a recipe, read without running it.
 pub mod accounts;
@@ -273,7 +284,7 @@ impl RecipeEngine {
 
     /// Give the effects recipe of the system root `path` that root as its
     /// read-only input `root`, where it is, and let it start the root's own
-    /// programs (README, "Root effects"). Any other recipe is refused.
+    /// programs (docs/manual.md, "Root effects"). Any other recipe is refused.
     pub fn add_system_root(&mut self, path: PathBuf) {
         self.inputs.push(inputs::ExtraInput {
             name: inputs::SYSTEM_ROOT_INPUT.into(),
@@ -286,7 +297,7 @@ impl RecipeEngine {
     /// dependencies, then every step still missing by Recipe's records, and
     /// publish the outputs. A kept result with the current identity is
     /// published without running anything. Publishing the outputs is the
-    /// install of a producer (decision 23); then, unless kept
+    /// install of a producer; then, unless kept
     /// ([`Self::with_keep`]), the cleanup step deletes the downloads, the
     /// build material and the saved state of the recipe and of the
     /// dependency runs made for it.

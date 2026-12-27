@@ -732,7 +732,7 @@ pub(super) fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
 /// they would otherwise keep a second copy of everything installed. Only
 /// publications in the producer's own `<state>/exports` are deleted. Its
 /// downloads, build material and saved state the producer run deleted itself
-/// once it published (decision 23: a producer's install is its published
+/// once it published (a producer's install is its published
 /// outputs; a system change passes no `--keep`); a failed run keeps its saved
 /// state, so the next attempt continues. Returns the bytes deleted.
 pub(super) fn discard_outputs(cli: &Cli, produced: &serde_json::Value) -> Result<u64> {
@@ -864,7 +864,7 @@ pub(super) struct Written {
     /// not produced or written again.
     pub(super) present: Vec<String>,
     /// Bytes the producer run deleted: its downloads and build material once
-    /// its outputs were published (decision 23), and the published outputs
+    /// its outputs were published, and the published outputs
     /// once they were written into the root.
     pub(super) freed: u64,
     /// The root's receipt as this change wrote it; None when it wrote none.
@@ -2547,7 +2547,7 @@ fn change_running(cli: &Cli) -> Option<bool> {
 }
 
 /// A system change keeps no material: its producer's downloads and build
-/// material go once its outputs are published (decision 23).
+/// material go once its outputs are published.
 const KEEP_REFUSAL: &str = "a system change keeps no downloads or build material: its producer run deletes them once the change is produced; --keep applies to a person's own installs (recipe install NAME --keep)";
 
 fn stem(recipe: &Path) -> String {
@@ -3277,6 +3277,9 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
             let name = stem(&recipe);
             let mut text = match &found {
                 Some(v) => format!("{name} {v} is installed in {place}."),
+                None if sources::base_tools(&receipt).any(|tool| tool == name) => {
+                    format!("{name} is part of the base of {place}.")
+                }
                 None => format!("{name} is not installed in {place}."),
             };
             let mut value = state_json(cli, &recipe, found.as_deref(), &receipt, &place, &root);
@@ -3493,7 +3496,7 @@ fn effects_recipe(cli: &Cli, root: &Path, place: &str, held: &Receipt) -> (Run, 
             unstoppable(cli, &part, 60)
         });
         let mut args = producer_args(cli)?;
-        // Read where it is, with its own programs (README, "Root effects").
+        // Read where it is, with its own programs (docs/manual.md, "Root effects").
         args.push("--effects-root".into());
         args.push(root.display().to_string());
         let produced = produce_with(cli, root, None, &recipe, &args, "effects")?;
@@ -3602,6 +3605,9 @@ fn program_state(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> R
             "{name} {v} is in the other root ({}) only; it becomes active when root {} is booted. It is not in the running root ({}).",
             roots.other_name, roots.other_name, roots.booted_name
         ),
+        (None, None) if sources::base_tools(booted).any(|tool| tool == name) => {
+            format!("{name} is part of the base of the running root.")
+        }
         (None, None) => format!("{name} is not in the running root or the other root."),
     };
     let installed = in_other.as_deref().or(in_booted.as_deref());

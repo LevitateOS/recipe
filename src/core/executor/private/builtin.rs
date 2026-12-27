@@ -25,7 +25,7 @@ use std::path::Path;
 pub(crate) type Outputs = Vec<(String, crate::needs::PathKind, std::path::PathBuf)>;
 
 /// The sources `configure(tree, src)` receives: the recipe's other `SOURCES`,
-/// without the packages (section 2.6, answer 5).
+/// without the packages (section 2.6).
 pub(crate) fn configure_sources(src: &Map) -> Map {
     let mut other = src.clone();
     other.remove(crate::declarations::PACKAGES_SOURCE);

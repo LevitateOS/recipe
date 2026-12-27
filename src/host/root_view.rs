@@ -1,4 +1,4 @@
-//! A system root as the run of its effects recipe sees it (README, "Root
+//! A system root as the run of its effects recipe sees it (docs/manual.md, "Root
 //! effects").
 //!
 //! That run starts the root's own programs on the root where it is, nothing

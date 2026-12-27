@@ -29,7 +29,7 @@ pub(crate) struct Loaded<'e> {
     pub path: PathBuf,
     pub base_path: Option<PathBuf>,
     /// The recipe's name, its file name without `.rhai` (equal to
-    /// `PACKAGE.name`, docs/recipe-format.md, decision 3).
+    /// `PACKAGE.name`, docs/recipe-format.md, section 2.3).
     pub name: String,
     pub runtime: Runtime<'e>,
     pub declaration: crate::needs::Declaration,

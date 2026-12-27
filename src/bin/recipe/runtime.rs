@@ -1,6 +1,6 @@
 //! `recipe runtime`: show, fetch and stage the runtime Recipe runs recipes in
 //! (Ginux: its CLI, the root-owned helper tools, Recipe's root-owned guard,
-//! and the runtime images as OCI image layouts; docs/ginux-cutover-design.md, sections 3 and 4).
+//! and the runtime images as OCI image layouts).
 //!
 //! `stage` uses plain `std::fs` only, so the static binary can run it inside a
 //! Ginux instance.
@@ -24,13 +24,14 @@ pub(crate) fn execute(command: &RuntimeCommands, cli: &Cli) -> Result<()> {
         RuntimeCommands::Status => status(cli),
         RuntimeCommands::Fetch => fetch(cli),
         RuntimeCommands::Remove => {
-            // The downloaded layouts (decision 26). One installed with the
+            // The downloaded layouts. One installed with the
             // system, one chosen with RECIPE_IMAGE_LAYOUT and the images
             // imported into Ginux's cache stay.
+            let downloaded = runtime::images_directory()?;
             let freed = runtime::remove_build_image()?;
             let image = runtime::build_image()?;
             let result = serde_json::json!({"schema_version": 1, "freed_bytes": freed,
-                "path": image.path, "remaining_bytes": image.bytes,
+                "path": downloaded, "remaining_bytes": image.bytes,
                 "system_bytes": image.system_bytes});
             let json = cli.json || !std::io::stdout().is_terminal();
             if let Some(path) = &cli.json_output {
@@ -42,7 +43,7 @@ pub(crate) fn execute(command: &RuntimeCommands, cli: &Cli) -> Result<()> {
             } else if !json {
                 println!(
                     "Deleted {freed} bytes of downloaded runtime images from {}.{}",
-                    image.path.display(),
+                    downloaded.display(),
                     if image.bytes > 0 {
                         " The image installed with the system stays."
                     } else {
