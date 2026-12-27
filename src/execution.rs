@@ -135,13 +135,24 @@ impl Placement {
 
 /// Examine `recipe`, its `extends` base and its imported modules.
 pub fn eligibility(recipe: &Path, search_path: Option<&Path>) -> Result<Eligibility> {
-    let engine = crate::core::invocation::compile_engine();
     let recipe = recipe
         .canonicalize()
         .with_context(|| format!("cannot resolve recipe {}", recipe.display()))?;
+    eligibility_of(
+        &crate::needs::declaration(&recipe, search_path)?,
+        search_path,
+    )
+}
+
+/// [`eligibility`] of a recipe whose declaration was already read.
+fn eligibility_of(
+    declaration: &crate::needs::Declaration,
+    search_path: Option<&Path>,
+) -> Result<Eligibility> {
+    let engine = crate::core::invocation::compile_engine();
+    let recipe = declaration.recipe.clone();
     // Recipe checks a `git` source out with the git program
     // (docs/recipe-format.md, section 2.4), which a host worker cannot start.
-    let declaration = crate::needs::declaration(&recipe, search_path)?;
     if let Some((name, _)) = declaration
         .declared
         .sources
@@ -205,8 +216,11 @@ pub fn eligibility(recipe: &Path, search_path: Option<&Path>) -> Result<Eligibil
 
 /// Where `--execution auto` runs `recipe` itself, `host` or `ginux`, for a
 /// front end; None when it cannot be read.
-pub fn runs_in(recipe: &Path, search_path: Option<&Path>) -> Option<&'static str> {
-    let eligibility = eligibility(recipe, search_path).ok()?;
+pub fn runs_in(
+    recipe: &crate::needs::Declaration,
+    search_path: Option<&Path>,
+) -> Option<&'static str> {
+    let eligibility = eligibility_of(recipe, search_path).ok()?;
     Some(if eligibility.host() { "host" } else { "ginux" })
 }
 

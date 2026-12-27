@@ -35,8 +35,10 @@ pub(crate) fn engine(programs: bool) -> Engine {
 
 /// An engine that only compiles recipe source (declarations, metadata,
 /// references), with the same parsing limits as `engine()` and no optimizer.
+/// It has no functions: Rhai asks for them only when it optimizes or runs, and
+/// setting up its standard ones takes longer than compiling a recipe.
 pub(crate) fn compile_engine() -> Engine {
-    let mut engine = Engine::new();
+    let mut engine = Engine::new_raw();
     engine.set_optimization_level(rhai::OptimizationLevel::None);
     set_expr_depths(&mut engine);
     engine

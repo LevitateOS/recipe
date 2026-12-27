@@ -7,6 +7,7 @@
 //! section 8.1). No recipe code is evaluated and no Ginux launcher is needed,
 //! so a whole collection can be listed by an ordinary user.
 
+use crate::needs::ReadOnce;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -53,25 +54,33 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: &(impl Fn(&T) -> R + Sync)) -> Vec<
 }
 
 /// Read catalog entries for `paths` in parallel, preserving input order.
+/// `read` is the answer's.
 pub fn read_entries(
     paths: &[PathBuf],
     search_path: Option<&Path>,
+    read: &ReadOnce,
 ) -> Vec<Result<serde_json::Value>> {
-    par_map(paths, &|path| entry(path, search_path))
+    par_map(paths, &|path| {
+        Ok(entry_of_file(
+            &*read.declaration(path, search_path)?,
+            search_path,
+        ))
+    })
 }
 
 /// Like [`read_entries`], skipping module files (`None`) in parallel.
 pub fn read_non_module_entries(
     paths: &[PathBuf],
     search_path: Option<&Path>,
+    read: &ReadOnce,
 ) -> Vec<Option<Result<serde_json::Value>>> {
-    par_map(paths, &|path| {
-        if is_module(path) {
-            None
-        } else {
-            Some(entry(path, search_path))
-        }
-    })
+    let entries = read_entries(paths, search_path, read);
+    // A module never reads as a recipe: only what failed can be one.
+    paths
+        .iter()
+        .zip(entries)
+        .map(|(path, entry)| (entry.is_ok() || !is_module(path)).then_some(entry))
+        .collect()
 }
 
 /// One recipe as a catalog entry.
@@ -94,7 +103,7 @@ pub fn entry_of_file(
     search_path: Option<&Path>,
 ) -> serde_json::Value {
     let mut entry = entry_of(declaration);
-    entry["runs_in"] = crate::execution::runs_in(&declaration.recipe, search_path).into();
+    entry["runs_in"] = crate::execution::runs_in(declaration, search_path).into();
     entry["sha256"] = declaration.file_sha256().into();
     entry
 }
@@ -148,13 +157,11 @@ pub fn network_note(network: &[String]) -> Option<String> {
     ))
 }
 
-/// What `recipe` declares about its C library (`ABOUT.libc`,
+/// What a recipe declares about its C library (`ABOUT.libc`,
 /// `ABOUT.libc_carried`); None when it declares none, meaning any.
 pub fn declared_libc(
-    recipe: &Path,
-    search_path: Option<&Path>,
+    declaration: &crate::needs::Declaration,
 ) -> Result<Option<crate::clibrary::Declared>> {
-    let declaration = crate::needs::declaration(recipe, search_path)?;
     match &declaration.declared.about {
         Some(about) => crate::clibrary::declared(about),
         None => Ok(None),
@@ -340,7 +347,7 @@ pub fn index(folder: &Path) -> Result<Index> {
         Some(
             crate::needs::declaration(&path, Some(folder)).map(|compiled| {
                 let mut value = entry_of(&compiled);
-                value["runs_in"] = crate::execution::runs_in(&compiled.recipe, Some(folder)).into();
+                value["runs_in"] = crate::execution::runs_in(&compiled, Some(folder)).into();
                 (compiled, value)
             }),
         )

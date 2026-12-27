@@ -4,8 +4,9 @@ pub mod report;
 use anyhow::{Context, Result, bail, ensure};
 use rhai::{ASTFlags, Expr, Stmt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Kinds that can cross a recipe's input/publication boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -614,6 +615,39 @@ pub fn declaration(recipe: &Path, search_path: Option<&Path>) -> Result<Declarat
         .context("the recipe's file name is not UTF-8")?
         .to_owned();
     declaration_named(recipe, &name, search_path)
+}
+
+/// The declarations one answer has read so far, so that a recipe many others
+/// need is compiled once for it. Only for a command that tells something: it
+/// makes one, passes it down and drops it with the answer. What installs,
+/// builds or removes calls [`declaration`], which reads the files every time.
+#[derive(Default)]
+pub struct ReadOnce(Mutex<HashMap<ReadAs, Arc<Declaration>>>);
+
+/// The recipe and the search path, as [`declaration`] takes them.
+type ReadAs = (PathBuf, Option<PathBuf>);
+
+impl ReadOnce {
+    /// [`declaration`], or what it gave before. A recipe that cannot be read
+    /// is tried again.
+    pub fn declaration(
+        &self,
+        recipe: &Path,
+        search_path: Option<&Path>,
+    ) -> Result<Arc<Declaration>> {
+        let key = (recipe.to_owned(), search_path.map(Path::to_owned));
+        let kept = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(read) = kept().get(&key) {
+            return Ok(read.clone());
+        }
+        // Not under the lock: other threads read other recipes meanwhile.
+        let read = Arc::new(declaration(recipe, search_path)?);
+        // Also by its canonical path, which entries and dependencies name.
+        let canonical = search_path.map(|path| path.canonicalize().unwrap_or(path.to_owned()));
+        kept().insert((read.recipe.clone(), canonical), read.clone());
+        kept().insert(key, read.clone());
+        Ok(read)
+    }
 }
 
 /// [`declaration`] of the recipe file `recipe` whose name is `name`.

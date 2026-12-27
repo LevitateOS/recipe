@@ -21,6 +21,7 @@
 //! `HOST_OS_ID` is that target's os-release `ID` (it selects OS-specific
 //! pins sections, docs/recipe-format.md section 2.7).
 
+use crate::needs::ReadOnce;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -429,16 +430,18 @@ pub fn command_for(prefix: &str, verb: &str, requested: &str) -> impl Fn(&str) -
 /// (the message the install would give, else null) to a catalog entry, from
 /// the same comparison the install makes. A recipe file on this machine is
 /// checked with its runtime dependencies; an entry from a published index,
-/// whose files are not here, is checked by its own `ABOUT` alone.
-pub fn annotate(entry: &mut serde_json::Value, host: &Host) {
+/// whose files are not here, is checked by its own `ABOUT` alone. `read` is
+/// the answer's, shared by its entries.
+pub fn annotate(entry: &mut serde_json::Value, host: &Host, read: &ReadOnce) {
     let name = entry["name"].as_str().unwrap_or_default().to_owned();
     let path = entry["path"].as_str().map(PathBuf::from);
     let found = match path.filter(|path| path.is_file()) {
-        Some(path) => check(
+        Some(path) => compare(
             &path,
             path.parent(),
             host,
             &command_for("", "install", &name),
+            read,
         )
         .ok()
         .and_then(|verdict| verdict.mismatches.into_iter().next()),
@@ -476,6 +479,16 @@ pub fn check(
     host: &Host,
     command: &dyn Fn(&str) -> String,
 ) -> Result<Verdict> {
+    compare(recipe, search_path, host, command, &ReadOnce::default())
+}
+
+fn compare(
+    recipe: &Path,
+    search_path: Option<&Path>,
+    host: &Host,
+    command: &dyn Fn(&str) -> String,
+    read: &ReadOnce,
+) -> Result<Verdict> {
     let mut verdict = Verdict {
         mismatches: Vec::new(),
         notes: Vec::new(),
@@ -486,6 +499,7 @@ pub fn check(
         search_path,
         host,
         command,
+        read,
         None,
         &mut seen,
         &mut verdict,
@@ -499,6 +513,7 @@ fn visit(
     search_path: Option<&Path>,
     host: &Host,
     command: &dyn Fn(&str) -> String,
+    read: &ReadOnce,
     parent: Option<&str>,
     seen: &mut Vec<PathBuf>,
     verdict: &mut Verdict,
@@ -515,10 +530,10 @@ fn visit(
         .to_owned();
     // A recipe this check cannot read is left to the command itself, which
     // reports why in its own order (options first, then the recipe).
-    let (Ok(libc), Ok(declaration)) = (
-        crate::catalog::declared_libc(recipe, search_path),
-        crate::needs::declaration(recipe, search_path),
-    ) else {
+    let Ok(declaration) = read.declaration(recipe, search_path) else {
+        return Ok(());
+    };
+    let Ok(libc) = crate::catalog::declared_libc(&declaration) else {
         return Ok(());
     };
     if let Some(declared) = libc {
@@ -534,13 +549,14 @@ fn visit(
             verdict.mismatches.push(mismatch);
         }
     }
-    for dependency in declaration.dependencies {
+    for dependency in &declaration.dependencies {
         if !dependency.build_only {
             visit(
                 &dependency.recipe,
                 search_path,
                 host,
                 command,
+                read,
                 Some(name.as_str()),
                 seen,
                 verdict,
