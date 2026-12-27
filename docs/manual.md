@@ -571,7 +571,9 @@ A download that fails the way a network does (a name lookup, a refused, reset or
 timed-out connection, a body cut off, HTTP 408, 425, 429, 500, 502, 503, 504) is
 tried again up to 4 attempts in all, after 1, 3 and 9 s, each retry printed with
 its host, path and reason; a 404, a wrong checksum, a refused host or a size limit
-fails at once. This holds for `download`, `download_exact`, the metadata fetches
+fails at once. A file's connection that says nothing for 60 s counts as timed out;
+a server that lets 60 s pass before its first byte gets 300 s from the next
+attempt on. This holds for `download`, `download_exact`, the metadata fetches
 and the download step of `SOURCES` and `PACKAGES`. A file whose connection is cut
 is continued from the bytes that arrived, within the same run: the next attempt
 asks for the rest, and a mirror tried after the pinned URL does too. When new

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A file whose connection is cut while it downloads is continued from the bytes that arrived, within the same run, instead of starting again from zero and then failing on the network byte limit. The attempts are counted anew when new bytes had arrived. The SHA-256 of the complete file still decides.
+- A download whose connection says nothing is tried again after 60 seconds instead of 300. A server that needs longer than that before its first byte gets 300 seconds from the next attempt on.
 
 ## [0.5.0] - 2026-12-27
 

@@ -76,6 +76,13 @@ pub fn download(
     from_mirrors(url, dest, sha256, None, upstream, carry)
 }
 
+/// How long a file's connection may say nothing before the attempt ends and
+/// the next one continues (recupdate waits as long).
+const SILENCE: Duration = Duration::from_secs(60);
+/// The same for a server that let [`SILENCE`] pass before its first byte: it
+/// may be making the file (an archive of a commit).
+const SLOW_SILENCE: Duration = Duration::from_secs(300);
+
 /// What a body cut off left: the staged file and what continuing it needs. It
 /// lives only inside the call that downloads the file (dropping it deletes the
 /// staged file), so an interrupted step still keeps nothing.
@@ -98,18 +105,34 @@ struct Carry {
     furthest: u64,
     /// A continued file failed its hash and was downloaded whole once.
     restarted: bool,
+    /// The server needed longer than [`SILENCE`] for its first byte.
+    slow: bool,
 }
 
-/// The headers that ask for the rest of `partial`.
-fn range_headers(partial: Option<&Partial>) -> Vec<(&'static str, String)> {
-    let Some(partial) = partial else {
-        return Vec::new();
-    };
-    let mut headers = vec![("Range", format!("bytes={}-", partial.have))];
-    if let Some((_, value)) = &partial.validator {
-        headers.push(("If-Range", value.clone()));
+/// The headers of a request besides its own, and how long it may be silent.
+struct Ask {
+    headers: Vec<(&'static str, String)>,
+    silence: Duration,
+}
+
+/// Send the request for the rest of `partial`, or for the whole file.
+fn ask(
+    slow: &mut bool,
+    partial: Option<&Partial>,
+    send: impl Fn(&Ask) -> Result<ureq::Response, Fail>,
+) -> Result<ureq::Response, Fail> {
+    let mut headers = Vec::new();
+    if let Some(partial) = partial {
+        headers.push(("Range", format!("bytes={}-", partial.have)));
+        if let Some((_, value)) = &partial.validator {
+            headers.push(("If-Range", value.clone()));
+        }
     }
-    headers
+    let silence = if *slow { SLOW_SILENCE } else { SILENCE };
+    let started = std::time::Instant::now();
+    let answer = send(&Ask { headers, silence });
+    *slow |= matches!(answer, Err(Fail::Transient(_))) && started.elapsed() >= SILENCE;
+    answer
 }
 
 /// What tells this version of the file from another one of the same URL. A
@@ -142,17 +165,17 @@ fn continues(response: &ureq::Response, partial: &Partial) -> bool {
 /// SHA-256 of the complete file decides either way; when a continued file
 /// fails it, the file is downloaded whole, once.
 ///
-/// `send` makes the request with the headers it is given, `whole` checks and
-/// saves a complete response.
+/// `send` makes the request it is given, `whole` checks and saves a complete
+/// response.
 fn attempt(
     carry: &mut Carry,
     dest: &Path,
     sha256: &str,
-    send: impl Fn(&[(&'static str, String)]) -> Result<ureq::Response, Fail>,
+    send: impl Fn(&Ask) -> Result<ureq::Response, Fail>,
     whole: impl Fn(ureq::Response, &mut Carry) -> Result<u64, Fail>,
 ) -> Result<u64, Fail> {
     if let Some(partial) = carry.partial.take() {
-        match send(&range_headers(Some(&partial))) {
+        match ask(&mut carry.slow, Some(&partial), &send) {
             Ok(response) if continues(&response, &partial) => {
                 let filename = dest.file_name().unwrap_or_default().to_string_lossy();
                 let total = Some(partial.total);
@@ -179,7 +202,7 @@ fn attempt(
             // Not the rest that was asked for, or a refusal of the range (416):
             // ask for the whole file. The part stays for the next attempt or
             // a mirror when that is not given either.
-            Ok(_) | Err(Fail::Moved(_)) => match send(&[]) {
+            Ok(_) | Err(Fail::Moved(_)) => match ask(&mut carry.slow, None, &send) {
                 Ok(response) => {
                     drop(partial);
                     return whole(response, carry);
@@ -195,7 +218,8 @@ fn attempt(
             }
         }
     }
-    whole(send(&[])?, carry)
+    let response = ask(&mut carry.slow, None, &send)?;
+    whole(response, carry)
 }
 
 /// Whether an attempt failed because the bytes did not match the pinned
@@ -232,7 +256,8 @@ fn from_mirrors(
     let mut tried = vec![(url.to_owned(), upstream_reason.clone())];
     for base in crate::mirrors::worker() {
         let address = crate::mirrors::object_url(base, sha256);
-        // Another server: its ETag and dates are its own.
+        // Another server: its ETag, dates and speed are its own.
+        carry.slow = false;
         if let Some(partial) = &mut carry.partial {
             partial.validator = None;
         }
@@ -318,13 +343,14 @@ fn all_failed(dest: &str, sha256: &str, tried: &[(String, String)]) -> String {
 }
 
 thread_local! {
-    static MIRROR_AGENTS: std::cell::RefCell<Vec<(bool, ureq::Agent)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MIRROR_AGENTS: std::cell::RefCell<Vec<((bool, Duration), ureq::Agent)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn pooled_mirror_agent(https_only: bool) -> Option<ureq::Agent> {
+fn pooled_mirror_agent(https_only: bool, silence: Duration) -> Option<ureq::Agent> {
     MIRROR_AGENTS.with(|pool| {
+        let key = (https_only, silence);
         let mut pool = pool.borrow_mut();
-        if let Some((_, agent)) = pool.iter().find(|(k, _)| *k == https_only) {
+        if let Some((_, agent)) = pool.iter().find(|(k, _)| *k == key) {
             return Some(agent.clone());
         }
         let builder = ureq::AgentBuilder::new()
@@ -334,11 +360,11 @@ fn pooled_mirror_agent(https_only: bool) -> Option<ureq::Agent> {
             .max_idle_connections_per_host(2)
             .max_idle_connections(8)
             .timeout_connect(super::net::CONNECT_TIMEOUT)
-            .timeout_read(Duration::from_secs(300))
-            .timeout_write(Duration::from_secs(300));
+            .timeout_read(silence)
+            .timeout_write(silence);
         let builder = super::net::mirror_agent(builder)?;
         let agent = builder.build();
-        pool.push((https_only, agent.clone()));
+        pool.push((key, agent.clone()));
         Some(agent)
     })
 }
@@ -352,15 +378,15 @@ fn mirror_impl(
     size: Option<i64>,
     carry: &mut Carry,
 ) -> Result<u64, Fail> {
-    let Some(agent) = pooled_mirror_agent(address.starts_with("https://")) else {
-        return Err(Fail::Moved(
-            "no network rule is installed for the mirror".into(),
-        ));
-    };
     let path = Path::new(dest);
-    let send = |headers: &[(&'static str, String)]| {
+    let send = |ask: &Ask| {
+        let Some(agent) = pooled_mirror_agent(address.starts_with("https://"), ask.silence) else {
+            return Err(Fail::Moved(
+                "no network rule is installed for the mirror".into(),
+            ));
+        };
         let mut request = agent.get(address).set("Accept-Encoding", "identity");
-        for (name, value) in headers {
+        for (name, value) in &ask.headers {
             request = request.set(name, value);
         }
         super::net::call(request, None).map_err(|e| call_failure("mirror download failed", e))
@@ -451,7 +477,7 @@ fn download_impl(url: &str, dest: &str, sha256: &str, carry: &mut Carry) -> Resu
         .to_string_lossy()
         .to_string();
 
-    let send = |headers: &[(&'static str, String)]| send(url, headers);
+    let send = |ask: &Ask| send(url, ask);
     let total_bytes = attempt(carry, dest_path, sha256, send, |response, carry| {
         save_response(response, dest_path, &filename, sha256, carry)
     })?;
@@ -464,14 +490,14 @@ fn download_impl(url: &str, dest: &str, sha256: &str, carry: &mut Carry) -> Resu
 // Internal helpers
 // ============================================================================
 
-fn request(url: &str) -> Result<super::Fetch, Box<EvalAltResult>> {
-    Ok(super::download_request(url, Duration::from_secs(300))?.set("Accept-Encoding", "identity"))
+fn request(url: &str, silence: Duration) -> Result<super::Fetch, Box<EvalAltResult>> {
+    Ok(super::download_request(url, silence)?.set("Accept-Encoding", "identity"))
 }
 
-/// Ask for the file at `url` with these headers besides [`request`]'s own.
-fn send(url: &str, headers: &[(&'static str, String)]) -> Result<ureq::Response, Fail> {
-    let mut request = request(url)?;
-    for (name, value) in headers {
+/// Ask for the file at `url`.
+fn send(url: &str, ask: &Ask) -> Result<ureq::Response, Fail> {
+    let mut request = request(url, ask.silence)?;
+    for (name, value) in &ask.headers {
         request = request.set(name, value);
     }
     request
@@ -521,7 +547,7 @@ fn resume_impl(url: &str, dest: &str, sha256: &str, carry: &mut Carry) -> Result
         Err(error) => return Err(format!("cannot open resume prefix: {error}").into()),
     };
     let existing_len = prefix.as_ref().map_or(0, |(_, len)| *len);
-    let mut req = request(url)?;
+    let mut req = request(url, SLOW_SILENCE)?;
     if existing_len > 0 {
         req = req.set("Range", &format!("bytes={existing_len}-"));
     }
@@ -775,9 +801,13 @@ pub fn fetch_bounded_scoped(
         return Err("metadata acquisition bound must be 1..1048576 bytes".into());
     }
     retrying(url, || {
-        let total = Some(Duration::from_secs(300));
+        let total = Duration::from_secs(300);
+        let ask = Ask {
+            headers: Vec::new(),
+            silence: total,
+        };
         fetch_response(
-            scoped_response(url, prefixes.clone(), total, &[])?,
+            scoped_response(url, prefixes.clone(), Some(total), &ask)?,
             dest,
             limit,
         )
@@ -833,7 +863,7 @@ pub fn download_exact(
     }
     let mut carry = Carry::default();
     let upstream = retrying_download(url, || {
-        let send = |headers: &[(&'static str, String)]| send(url, headers);
+        let send = |ask: &Ask| send(url, ask);
         attempt(
             &mut carry,
             Path::new(dest),
@@ -865,9 +895,7 @@ pub fn download_exact_scoped(
     }
     let mut carry = Carry::default();
     retrying(url, || {
-        let send = |headers: &[(&'static str, String)]| {
-            scoped_response(url, prefixes.clone(), None, headers)
-        };
+        let send = |ask: &Ask| scoped_response(url, prefixes.clone(), None, ask);
         attempt(
             &mut carry,
             Path::new(dest),
@@ -920,7 +948,7 @@ fn scoped_response(
     initial: &str,
     prefixes: rhai::Array,
     total: Option<Duration>,
-    headers: &[(&'static str, String)],
+    ask: &Ask,
 ) -> Result<ureq::Response, Fail> {
     let failure = |message: String| -> Fail { message.into() };
     if prefixes.is_empty() || prefixes.len() > 5 {
@@ -952,8 +980,8 @@ fn scoped_response(
         .https_only(true)
         .redirects(0)
         .timeout_connect(super::net::CONNECT_TIMEOUT)
-        .timeout_read(Duration::from_secs(300))
-        .timeout_write(Duration::from_secs(300));
+        .timeout_read(ask.silence)
+        .timeout_write(ask.silence);
     if let Some(total) = total {
         builder = builder.timeout(total);
     }
@@ -977,7 +1005,7 @@ fn scoped_response(
         let mut request = agent
             .get(address.as_str())
             .set("Accept-Encoding", "identity");
-        for (name, value) in headers {
+        for (name, value) in &ask.headers {
             request = request.set(name, value);
         }
         let response = match super::net::call(request, record.as_ref()) {
