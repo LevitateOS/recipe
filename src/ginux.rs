@@ -379,9 +379,8 @@ impl Ginux {
             let helper = self.helper.display();
             let way_forward = "Run Recipe as root (sudo recipe ...), or install the rule for the \
                  administrators' group with `recipe runtime stage --sudoers GROUP` (GROUP is \
-                 wheel, or sudo on Debian and Ubuntu; AcornOS uses the doas rule written by the \
-                 builder) or with Recipe's installer, and add this user to that group; recipes \
-                 that start no program run on the host without it";
+                 wheel, or sudo on Debian and Ubuntu) or with Recipe's installer, and add this \
+                 user to that group; recipes that start no program run on the host without it";
             let probe = |program: &str, list: bool| {
                 let mut command = Command::new(program);
                 if program == "sudo" {

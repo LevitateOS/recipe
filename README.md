@@ -602,7 +602,7 @@ in the superproject's `docs/recipe-standalone-release.md`.
 
 ## Independent user software
 
-On a mutable system, or with an explicit independent package root (use `doas` on AcornOS):
+On a mutable system, or with an explicit independent package root:
 
 ```sh
 sudo recipe install ripgrep
@@ -1114,8 +1114,9 @@ existing prepared artifacts.
     receipt records is a note of where that copy lay; an update by name finds
     the release's or a source's recipe by its name, and falls back to that path
     only while the file is still there.
-- `firefox` and each of the system's own tools (`recipe`, `recab`, `recab-gui`, `recagent`,
-  `recboot`, `recmcp`, `recupdate`, `updater-gui`) also change between releases, by
+- `firefox`, the groups with one of the system's own programs (`firewall`, `login-screen`,
+  `rec-apps`, `web-console`) and each of the system's own tools (`recipe`, `recab`, `recab-gui`,
+  `recagent`, `recboot`, `recmcp`, `recupdate`, `updater-gui`) also change between releases, by
   themselves, with an update signed like a release. recupdate checks it and keeps it in
   `/var/lib/recupdate/app-updates/SERIAL/`; both A/B roots share that `/var`, and with
   `--root DIR` it is DIR's own. For the names in Recipe's own list (`APP_UPDATE_NAMES`)
@@ -1127,9 +1128,13 @@ existing prepared artifacts.
   otherwise a warning says why and the release's recipe is used.
 - A tool is a file of the root's base until its first update: `updates` lists it with the
   release as `from`, and `--system update recab` works although `recab` is no package yet.
-  The update takes the tool's programs over from the base and must bring all of them and,
-  but for its licence notice, nothing else; it is for exactly the release the root runs.
-  `remove` refuses it. The base of a newer release takes the programs back.
+  The update takes over from the base what it brings: all of the tool's programs, and those of
+  its other files under `/usr` that changed (a service file). Nothing else but its licence notice
+  is accepted, and a later update must bring again what an earlier one brought. The launcher
+  and icon of an app that this kind of installation does not have are left out. It is for exactly
+  the release the root runs. `remove` refuses it. The base of a newer release takes the files back.
+- No update restarts a service. On a mutable system the answer says so for a package that has
+  one, with `"restart_needed": true`: what runs keeps the version it was started with.
 - Naming a recipe of a remote source downloads it with every recipe it needs
   (`deps`, `build_deps`), each file at the index's commit and checked against
   the index's SHA-256 and size; a file that differs stops before anything

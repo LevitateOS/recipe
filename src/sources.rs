@@ -65,10 +65,16 @@ pub const APP_UPDATES: &str = "var/lib/recupdate/app-updates";
 /// The record recupdate writes beside the recipe files of an app update.
 const APP_UPDATE_RECORD: &str = "update.json";
 /// The only programs an app update may change between two releases (the owner,
-/// 2026-12-21 and 2026-12-22): Firefox, and the [`TOOLS`]. recupdate has the
-/// same list.
-pub const APP_UPDATE_NAMES: [&str; 9] = [
+/// 2026-12-21, 2026-12-22 and 2026-12-26): Firefox, the [`TOOLS`], and the
+/// groups that are programs of our own: recfirewall, reclogin, the Recipe and
+/// Recdirstat apps, and recweb. A group's update is its whole recipe, as
+/// Firefox's is: the package keeps its name and owns the files before and
+/// after. recupdate has the same list.
+pub const APP_UPDATE_NAMES: [&str; 13] = [
     "firefox",
+    "firewall",
+    "login-screen",
+    "rec-apps",
     "recab",
     "recab-gui",
     "recagent",
@@ -77,55 +83,123 @@ pub const APP_UPDATE_NAMES: [&str; 9] = [
     "recmcp",
     "recupdate",
     "updater-gui",
+    "web-console",
 ];
-/// The system's own tools and the programs each is made of, the Recab and
-/// Updater apps with their polkit policies among them. They are files of
-/// the root's base, not of a package: a signed update of one takes exactly
-/// these over from the base ([`crate::system::plan`]), and the next release's
-/// base takes them back ([`crate::system::plan_base`]).
-const TOOLS: [(&str, &[&str]); 8] = [
-    ("recab", &["usr/bin/recab"]),
-    (
-        "recab-gui",
-        &[
+/// One of the system's own tools: files of the root's base, not of a package.
+pub struct Tool {
+    pub name: &'static str,
+    /// Its programs. Every update brings all of them.
+    pub programs: &'static [&'static str],
+    /// Its other files of the base that nobody edits (`/usr`). An update brings
+    /// the ones that changed.
+    pub own: &'static [&'static str],
+    /// Files of its own that the installer put into this kind of installation
+    /// alone, so that no package owns them. An update brings them, and they are
+    /// replaced only where they are there.
+    pub placed: &'static [&'static str],
+}
+
+impl Tool {
+    /// Whether an update of this tool may bring the file `path`.
+    pub fn brings(&self, path: &str) -> bool {
+        [self.programs, self.own, self.placed]
+            .iter()
+            .any(|files| files.contains(&path))
+    }
+}
+
+/// The system's own tools and the files of each. They are files of the root's
+/// base: a signed update of one takes exactly these over from the base
+/// ([`crate::system::plan`]), and the next release's base takes them back
+/// ([`crate::system::plan_base`]). `cargo xtask release app-update` has the
+/// same names and paths.
+const TOOLS: [Tool; 8] = [
+    Tool {
+        name: "recab",
+        programs: &["usr/bin/recab"],
+        own: &[],
+        placed: &[],
+    },
+    Tool {
+        name: "recab-gui",
+        programs: &[
             "usr/bin/recab-gui",
             "usr/share/polkit-1/actions/org.levitateos.recab.policy",
         ],
-    ),
-    (
-        "recagent",
-        &[
+        own: &[],
+        placed: &[
+            "usr/share/applications/org.levitateos.recab.desktop",
+            "usr/share/icons/hicolor/scalable/apps/org.levitateos.recab.svg",
+        ],
+    },
+    Tool {
+        name: "recagent",
+        programs: &[
             "usr/bin/recagent",
             "usr/libexec/recagent/recagent-check",
             "usr/libexec/recagent/recagent-launcher",
             "usr/libexec/recagent/recagent-start",
         ],
-    ),
-    ("recboot", &["usr/bin/recboot"]),
-    (
-        "recipe",
-        &[
-            "usr/bin/recipe",
-            "usr/libexec/recipe/recipe-ginux-guard",
+        own: &[
+            "usr/lib/systemd/system/recagent.socket",
+            "usr/lib/systemd/system/recagent@.service",
+            "usr/lib/systemd/system/recagent-stop.socket",
+            "usr/lib/systemd/system/recagent-stop@.service",
+            "usr/lib/systemd/system/recagent-rules.socket",
+            "usr/lib/systemd/system/recagent-watch.path",
+            "usr/lib/systemd/system/recagent-watch.service",
+            "usr/lib/tmpfiles.d/recagent.conf",
         ],
-    ),
-    ("recmcp", &["usr/bin/recmcp"]),
-    ("recupdate", &["usr/bin/recupdate"]),
-    (
-        "updater-gui",
-        &[
+        placed: &[],
+    },
+    Tool {
+        name: "recboot",
+        programs: &["usr/bin/recboot"],
+        own: &["usr/lib/systemd/system/recboot-refresh.service"],
+        placed: &[],
+    },
+    Tool {
+        name: "recipe",
+        programs: &["usr/bin/recipe", "usr/libexec/recipe/recipe-ginux-guard"],
+        own: &["usr/lib/environment.d/50-recipe.conf"],
+        placed: &[],
+    },
+    Tool {
+        name: "recmcp",
+        programs: &["usr/bin/recmcp"],
+        own: &[
+            "usr/lib/systemd/user/recmcp-connect.path",
+            "usr/lib/systemd/user/recmcp-connect.service",
+        ],
+        placed: &[],
+    },
+    Tool {
+        name: "recupdate",
+        programs: &["usr/bin/recupdate"],
+        own: &[
+            "usr/lib/systemd/system/recupdate-after-update.service",
+            "usr/lib/systemd/system/recupdate-notice.service",
+            "usr/lib/systemd/system/recupdate-notice.timer",
+        ],
+        placed: &[],
+    },
+    Tool {
+        name: "updater-gui",
+        programs: &[
             "usr/bin/updater-gui",
             "usr/share/polkit-1/actions/org.levitateos.updater.policy",
         ],
-    ),
+        own: &[],
+        placed: &[
+            "usr/share/applications/org.levitateos.updater.desktop",
+            "usr/share/icons/hicolor/scalable/apps/org.levitateos.updater.svg",
+        ],
+    },
 ];
 
-/// The programs of the system tool `name`; None for any other name.
-pub fn tool_programs(name: &str) -> Option<&'static [&'static str]> {
-    TOOLS
-        .iter()
-        .find(|(tool, _)| *tool == name)
-        .map(|(_, programs)| *programs)
+/// The system tool `name`; None for any other name.
+pub fn tool(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|tool| tool.name == name)
 }
 
 /// The system tools the base in `receipt` holds as the release brought them.
@@ -133,10 +207,14 @@ pub fn base_tools(receipt: &crate::system::Receipt) -> impl Iterator<Item = &'st
     let base = receipt.packages.get(crate::system::BASE_PACKAGE);
     TOOLS
         .iter()
-        .filter(move |(_, programs)| {
-            base.is_some_and(|base| programs.iter().all(|path| base.files.contains_key(*path)))
+        .filter(move |tool| {
+            base.is_some_and(|base| {
+                tool.programs
+                    .iter()
+                    .all(|path| base.files.contains_key(*path))
+            })
         })
-        .map(|(name, _)| *name)
+        .map(|tool| tool.name)
 }
 
 /// The signed app updates kept for one release.
@@ -242,14 +320,14 @@ impl Release {
     pub fn update(&self, name: &str) -> Option<(PathBuf, &str)> {
         let updates = self.updates.as_ref()?;
         let version = updates.apps.get(name)?;
-        if tool_programs(name).is_none() {
+        if tool(name).is_none() {
             self.own(name)?;
         }
         Some((updates.path.join(format!("{name}.rhai")), version))
     }
 
     /// Where the recipe `file` finds what it needs and imports when that is not
-    /// beside it: an app update brings only the program's own two files, and
+    /// beside it: an app update brings only the program's own recipe and pins, and
     /// the rest is the release's.
     pub fn search(&self, file: &Path) -> PathBuf {
         match file.parent() {
@@ -315,7 +393,11 @@ pub fn recorded(recipe: &Path, release: Option<&Release>) -> PathBuf {
         && from_release(recipe)
         && let Some(name) = recipe.file_stem().and_then(|name| name.to_str())
         && let Some(release) = release
-        && let Some(current) = if update { release.carries(name) } else { release.own(name) }
+        && let Some(current) = if update {
+            release.carries(name)
+        } else {
+            release.own(name)
+        }
     {
         return current;
     }
@@ -366,7 +448,10 @@ fn app_updates(state_root: &Path, release: &Release) -> Result<Option<AppUpdates
         );
         Ok(())
     };
-    for folder in path.ancestors().take_while(|folder| folder.starts_with(state_root)) {
+    for folder in path
+        .ancestors()
+        .take_while(|folder| folder.starts_with(state_root))
+    {
         let metadata = std::fs::symlink_metadata(folder)
             .with_context(|| format!("cannot read {}", folder.display()))?;
         ensure!(metadata.is_dir(), "{} is not a folder", folder.display());
@@ -402,12 +487,10 @@ fn app_updates(state_root: &Path, release: &Release) -> Result<Option<AppUpdates
             known.extend(app.files.into_keys());
             continue;
         }
-        // A tool's recipe names no packages, so it has no pins file.
-        let kinds: &[&str] = match tool_programs(&app.name) {
-            Some(_) => &["rhai"],
-            None => &["rhai", "pins"],
-        };
-        for file in kinds.iter().map(|kind| format!("{}.{kind}", app.name)) {
+        // Only a recipe that names packages has a pins file.
+        let pins = format!("{}.pins", app.name);
+        let pins = app.files.contains_key(&pins).then_some(pins);
+        for file in std::iter::once(format!("{}.rhai", app.name)).chain(pins) {
             ensure!(
                 app.files.get(&file) == Some(&hex::encode(Sha256::digest(read(&file)?))),
                 "{} is not the file recupdate checked",
@@ -822,9 +905,7 @@ impl Sources {
     /// The release source, when the target root carries one.
     pub fn release(&self) -> Option<&Release> {
         self.release
-            .get_or_init(|| {
-                self.find_release.as_ref().and_then(|find| find())
-            })
+            .get_or_init(|| self.find_release.as_ref().and_then(|find| find()))
             .as_ref()
     }
 
@@ -1149,7 +1230,7 @@ impl Sources {
                     "name": source.name,
                     "kind": "release",
                     "title": release.title,
-                    "about": "The group recipes of the system release this root runs. System groups change only with a system release; Firefox also with a signed update.",
+                    "about": "The group recipes of the system release this root runs. System groups change only with a system release; Firefox and the system's own programs also with a signed update.",
                     "address": null,
                     "keeper": null,
                     "path": release.path,

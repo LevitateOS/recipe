@@ -1808,8 +1808,8 @@ pub fn plan(
     // Files an interrupted change already put in place as these payloads
     // have them count as done (see [`adopt_written`]).
     let mut old = old.clone();
-    for payload in payloads.iter() {
-        take_tool(root, &mut old, &payload.package)?;
+    for payload in payloads.iter_mut() {
+        take_tool(root, &mut old, &mut payload.package)?;
         adopt_written(root, &mut old, &payload.package)?;
     }
     let old = &old;
@@ -1821,16 +1821,18 @@ pub fn plan(
     Ok(plan)
 }
 
-/// In `old`, hand the programs of a system tool from the base to `incoming`,
-/// a signed update of that tool: the change then replaces them as the files of
+/// In `old`, hand the files of a system tool from the base to `incoming`, a
+/// signed update of that tool: the change then replaces them as the files of
 /// an earlier version of it. Only an update signed for the release this root
-/// runs does so, and it brings all of the tool's programs and, but for its
-/// licence notice, nothing else. Any other recipe with a tool's name meets the
+/// runs does so. It brings all of the tool's programs, and may bring its other
+/// files ([`crate::sources::Tool`]) and its licence notice, nothing else. A
+/// file the installer puts into one kind of installation leaves `incoming`
+/// where this root has none. Any other recipe with a tool's name meets the
 /// base's files as every recipe does, and is refused.
-fn take_tool(root: &Path, old: &mut Receipt, incoming: &Package) -> Result<()> {
-    let name = &incoming.name;
-    let (Some(programs), Some(serial)) = (
-        crate::sources::tool_programs(name),
+fn take_tool(root: &Path, old: &mut Receipt, incoming: &mut Package) -> Result<()> {
+    let name = incoming.name.clone();
+    let (Some(tool), Some(serial)) = (
+        crate::sources::tool(&name),
         crate::sources::app_update_serial(&incoming.recipe),
     ) else {
         return Ok(());
@@ -1844,27 +1846,76 @@ fn take_tool(root: &Path, old: &mut Receipt, incoming: &Package) -> Result<()> {
     for (path, entry) in &incoming.files {
         ensure!(
             entry.kind == "dir"
-                || (entry.kind == "file"
-                    && (programs.contains(&path.as_str()) || path.starts_with(&notice))),
-            "the update of {name} brings /{path}, which is not one of its programs"
+                || (entry.kind == "file" && (tool.brings(path) || path.starts_with(&notice))),
+            "the update of {name} brings /{path}, which is not one of its files"
         );
     }
     let mut taken = old
         .packages
-        .get(name)
+        .get(&name)
         .map(|held| held.files.clone())
         .unwrap_or_default();
+    // An earlier update brought it in place of the base's: without a newer one
+    // the change would delete it.
+    for path in taken.keys().filter(|path| tool.brings(path)) {
+        ensure!(
+            incoming.files.contains_key(path),
+            "the update of {name} lacks /{path}, which the update before it brought"
+        );
+    }
+    // No package owns these: what is there now is what the change replaces.
+    let placed: BTreeSet<String> = tool
+        .placed
+        .iter()
+        .filter(|path| incoming.files.contains_key(**path) && !taken.contains_key(**path))
+        .map(|path| (*path).to_owned())
+        .collect();
+    let mut there = observe(root, old, &placed)?;
+    for path in placed {
+        match there.remove(&path) {
+            Some(entry) => {
+                ensure!(entry.kind == "file", "/{path} is not a plain file");
+                taken.insert(path, entry);
+            }
+            None => {
+                incoming.files.remove(&path);
+                // Nor the folders that were for it alone.
+                for folder in Path::new(&path).ancestors().skip(1) {
+                    let folder = folder.to_string_lossy();
+                    let below = format!("{folder}/");
+                    if incoming.files.keys().any(|path| path.starts_with(&below)) {
+                        break;
+                    }
+                    incoming.files.remove(folder.as_ref());
+                }
+            }
+        }
+    }
     let base = old
         .packages
         .get_mut(BASE_PACKAGE)
         .with_context(|| format!("{} records no base", root.display()))?;
-    for path in programs {
+    for path in tool.own {
+        if incoming.files.contains_key(*path)
+            && let Some(entry) = base.files.remove(*path)
+        {
+            ensure!(
+                entry.kind == "file",
+                "/{path} is not a plain file in the base"
+            );
+            taken.insert((*path).to_owned(), entry);
+        }
+    }
+    for path in tool.programs {
         ensure!(
             incoming.files.contains_key(*path),
             "the update of {name} lacks /{path}"
         );
         if let Some(entry) = base.files.remove(*path) {
-            ensure!(entry.kind == "file", "/{path} is not a plain file in the base");
+            ensure!(
+                entry.kind == "file",
+                "/{path} is not a plain file in the base"
+            );
             taken.insert((*path).to_owned(), entry);
         }
         ensure!(
@@ -1876,32 +1927,32 @@ fn take_tool(root: &Path, old: &mut Receipt, incoming: &Package) -> Result<()> {
     package.files = taken;
     package.dependencies.clear();
     package.accounts.clear();
-    old.packages.insert(name.clone(), package);
+    old.packages.insert(name, package);
     Ok(())
 }
 
 /// In `old`, give the base back what signed updates of the system's tools took
-/// from it ([`take_tool`]): a newer release brings its own.
+/// from it ([`take_tool`]): a newer release brings its own. What the installer
+/// put there is no file of any base: it stays as it is, and no package's again.
 fn return_tools(old: &mut Receipt) {
-    let tools: Vec<String> = old
-        .packages
-        .values()
-        .filter(|package| {
-            crate::sources::tool_programs(&package.name).is_some()
-                && crate::sources::app_update_serial(&package.recipe).is_some()
-        })
-        .map(|package| package.name.clone())
-        .collect();
     if !old.packages.contains_key(BASE_PACKAGE) {
         return;
     }
-    for name in tools {
+    let tools: Vec<(String, &crate::sources::Tool)> = old
+        .packages
+        .values()
+        .filter(|package| crate::sources::app_update_serial(&package.recipe).is_some())
+        .filter_map(|package| Some((package.name.clone(), crate::sources::tool(&package.name)?)))
+        .collect();
+    for (name, tool) in tools {
         let Some(package) = old.packages.remove(&name) else {
             continue;
         };
         if let Some(base) = old.packages.get_mut(BASE_PACKAGE) {
             for (path, entry) in package.files {
-                base.files.entry(path).or_insert(entry);
+                if !tool.placed.contains(&path.as_str()) {
+                    base.files.entry(path).or_insert(entry);
+                }
             }
         }
     }

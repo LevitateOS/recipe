@@ -1509,7 +1509,7 @@ pub(super) fn remove_from(
         system::PREVIOUS_KERNEL_PACKAGE
     );
     anyhow::ensure!(
-        sources::tool_programs(&name).is_none()
+        sources::tool(&name).is_none()
             || sources::app_update_serial(&old.packages[&name].recipe).is_none(),
         "{name} is a tool of the system itself, updated since its release; removing it would leave the system without it. A newer update or system release replaces it."
     );
@@ -1685,7 +1685,7 @@ fn summary(r: &Receipt, root: &Path) -> Vec<serde_json::Value> {
                 .count();
             let from_release = sources::installed_from_release(p, release.as_ref());
             let not_in_release = from_release
-                && sources::tool_programs(&p.name).is_none()
+                && sources::tool(&p.name).is_none()
                 && release
                     .as_ref()
                     .is_some_and(|release| release.carries(&p.name).is_none());
@@ -2854,6 +2854,18 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
             None => format!("{verb} {names} in {place}."),
         }
     };
+    let services = if roots.is_none() && cli.root.is_none() {
+        updated_services(&written, &after)
+    } else {
+        Vec::new()
+    };
+    if !services.is_empty() {
+        value["restart_needed"] = true.into();
+        text.push_str(&format!(
+            " What runs of {} keeps the version it was started with: the new one counts when it starts again, at the latest when the computer does.",
+            services.join(", ")
+        ));
+    }
     if !written.is_empty() && !merged.present.is_empty() {
         text.push_str(&format!(" Already there: {}.", merged.present.join(", ")));
     }
@@ -2880,6 +2892,27 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
             Err(error)
         }
     }
+}
+
+/// The packages of `written` that came with a signed app update and have a
+/// service. Recipe restarts none: a login screen or a firewall that stops at
+/// the wrong moment costs more than an old one that runs until the restart.
+fn updated_services(written: &[String], held: &Receipt) -> Vec<String> {
+    written
+        .iter()
+        .filter(|name| {
+            held.packages.get(*name).is_some_and(|package| {
+                sources::app_update_serial(&package.recipe).is_some()
+                    && package.files.iter().any(|(path, entry)| {
+                        entry.kind == "file"
+                            && ["usr/lib/systemd/system/", "etc/init.d/"]
+                                .iter()
+                                .any(|folder| path.starts_with(folder))
+                    })
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Whether the collection is explicit (`--recipes-path`, `$RECIPE_PATH`):
@@ -2911,7 +2944,7 @@ fn stays(cli: &Cli, recipe: &Path, installed: &Receipt, root: &Path) -> Option<(
             let version = kept.version().unwrap_or_default();
             levitate_recipe::updates::is_newer(&package.version, version)
         });
-        let back = if sources::tool_programs(&package.name).is_some() {
+        let back = if sources::tool(&package.name).is_some() {
             String::new()
         } else {
             format!(
