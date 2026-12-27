@@ -139,10 +139,11 @@ is that payload plus Recipe's allowance for what travels besides the files:
 pins in use (declared bytes without a `SOURCES` entry count as one file).
 64 KiB per file covers its connection's TLS handshake, the HTTP request and
 response headers and one redirect to a mirror; a quarter of the payload covers
-retries of transient failures (a cut-off body is fetched again) and TLS record
-framing. Recipe counts the response bodies of its own downloads against the
-cap, in a Ginux run and in a host run. The cap stays bounded by what the recipe
-declares and pins. A transfer stopped by the cap fails with "the run's network byte limit was
+retries of transient failures and TLS record framing. A cut-off body is
+continued from the bytes that arrived, which are counted once; a server that
+cannot do that sends the file again, and that counts again. Recipe counts the
+response bodies of its own downloads against the cap, in a Ginux run and in a
+host run. The cap stays bounded by what the recipe declares and pins. A transfer stopped by the cap fails with "the run's network byte limit was
 reached", the cap in bytes and the fields that set it. `--network-max-bytes`
 narrows the cap.
 
@@ -1001,8 +1002,9 @@ leaves the setting on, so the next install keeps again.
     the trip (the archive and the injector carry only directories, regular
     files and symlinks).
 - An interrupted step keeps nothing: its step starts again from its
-  beginning. Only finished steps (downloads, a finished result) leave
-  records, and they are deleted when the install succeeds.
+  beginning. The part of a file a cut connection left is kept only while the
+  download step still runs, to continue from. Only finished steps (downloads, a
+  finished result) leave records, and they are deleted when the install succeeds.
 - A download two programs name is deleted only when neither still needs it.
 - `recipe remove` frees the program's space at once: there are no earlier
   versions. While a program from the profile is running, the files it runs

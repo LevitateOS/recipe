@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- A file whose connection is cut while it downloads is continued from the bytes that arrived, within the same run, instead of starting again from zero and then failing on the network byte limit. The attempts are counted anew when new bytes had arrived. The SHA-256 of the complete file still decides.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
