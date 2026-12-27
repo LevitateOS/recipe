@@ -392,6 +392,14 @@ pub(crate) fn body(response: ureq::Response) -> Box<dyn Read + Send + Sync + 'st
     Box::new(Counted(reader))
 }
 
+/// Whether `bytes` more still fit under the run's network byte cap.
+pub(super) fn fits(bytes: u64) -> bool {
+    NETWORK.get().is_none_or(|network| {
+        let used = network.used.load(Ordering::Relaxed);
+        used.saturating_add(bytes) <= network.max_bytes
+    })
+}
+
 struct Counted(Box<dyn Read + Send + Sync + 'static>);
 
 impl Read for Counted {

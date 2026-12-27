@@ -575,9 +575,12 @@ its host, path and reason; a 404, a wrong checksum, a refused host or a size lim
 fails at once. This holds for `download`, `download_exact`, the metadata fetches
 and the download step of `SOURCES` and `PACKAGES`. A file whose connection is cut
 is continued from the bytes that arrived, within the same run: the next attempt
-asks for the rest, and a mirror tried after the pinned URL does too. When new
-bytes had arrived the attempts are counted anew, up to 100 for one URL. A server
-that does not give exactly the rest, or whose file changed, sends the whole file.
+asks for the rest, and a mirror tried after the pinned URL does too. Each time a
+continued file got another twentieth of its size further, the attempts are counted
+anew. A server that does not give exactly the rest, or whose file changed, sends
+the whole file. When the byte limit leaves room to start again, but not to
+continue and then start again (a cut early in the file), the file starts again
+once: a continued file could still fail its SHA-256.
 The SHA-256 of the complete file decides; when a continued file fails it, the
 file is downloaded whole once. The part is deleted when the step ends.
 `--package-root DIR` retains an independent profile and `--no-activate` retains
