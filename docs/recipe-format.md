@@ -139,10 +139,11 @@ is that payload plus Recipe's allowance for what travels besides the files:
 pins in use (declared bytes without a `SOURCES` entry count as one file).
 64 KiB per file covers its connection's TLS handshake, the HTTP request and
 response headers and one redirect to a mirror; a quarter of the payload covers
-retries of transient failures (a cut-off body is fetched again) and TLS record
-framing. Recipe counts the response bodies of its own downloads against the
-cap, in a Ginux run and in a host run. The cap stays bounded by what the recipe
-declares and pins. A transfer stopped by the cap fails with "the run's network byte limit was
+retries of transient failures and TLS record framing. A cut-off body is
+continued from the bytes that arrived, which are counted once; a server that
+cannot do that sends the file again, and that counts again. Recipe counts the
+response bodies of its own downloads against the cap, in a Ginux run and in a
+host run. The cap stays bounded by what the recipe declares and pins. A transfer stopped by the cap fails with "the run's network byte limit was
 reached", the cap in bytes and the fields that set it. `--network-max-bytes`
 narrows the cap.
 
@@ -207,7 +208,11 @@ The number of parallel jobs is not a define: it is the engine's constant `JOBS`
 
 What a front end shows, the author's claim, checked only for form (`kind`,
 `category`, `libc`, `libc_carried`, `systems`, `details`, `homepage`,
-`license`, `adds`, `steps`, `keeps`).
+`license`, `adds`, `agents`, `steps`, `keeps`).
+
+`agents` is a list of command names, without slashes: the commands of the
+package in `bin/` that are AI agents (section "AI agents"). A name the finished
+package has no command for fails the install.
 
 The keys of `ABOUT.steps` are the step
 names of section 6: `download`, `build` and `install`. Why: these are the steps
@@ -680,6 +685,31 @@ hard-linked), and the receipt records it as `{"path": "bin/node", "link":
 "../lib/node/bin/node"}`. A profile link to a package's link resolves through
 it.
 
+#### AI agents
+
+For a command named in `ABOUT.agents`, the profile's `bin/NAME` is not a link but
+a script:
+
+```sh
+#!/bin/sh
+# made by Recipe: NAME is an AI agent, and starts as the person's AI
+if /usr/bin/recagent open --help >/dev/null 2>&1; then exec /usr/bin/recagent open 'COMMAND' "$@"; fi
+exec 'COMMAND' "$@"
+```
+
+Without a recagent that has `open` (none, or an older one), the program starts
+directly.
+
+`COMMAND` is the full path of the command in its installed package, so a start
+script that finds its package with `readlink -f "$0"` still does. A menu entry
+that starts an agent shows `Exec=env RECAGENT_WINDOW=1 ...`, so that recagent
+asks in a window. D-Bus services are as for any command. Recipe keeps the names
+in the package's `lib/recipe-agents`, so do not ship a file of that name.
+
+In a root's own profile (`--system`) the package's files are not kept apart, so
+the program moves to `libexec/NAME` of the profile and the script takes
+`bin/NAME`. A `system` output is left as the recipe made it.
+
 #### What the desktop finds
 
 The profile's `share` is on `XDG_DATA_DIRS`, so a package installed for one
@@ -972,8 +1002,9 @@ leaves the setting on, so the next install keeps again.
     the trip (the archive and the injector carry only directories, regular
     files and symlinks).
 - An interrupted step keeps nothing: its step starts again from its
-  beginning. Only finished steps (downloads, a finished result) leave
-  records, and they are deleted when the install succeeds.
+  beginning. The part of a file a cut connection left is kept only while the
+  download step still runs, to continue from. Only finished steps (downloads, a
+  finished result) leave records, and they are deleted when the install succeeds.
 - A download two programs name is deleted only when neither still needs it.
 - `recipe remove` frees the program's space at once: there are no earlier
   versions. While a program from the profile is running, the files it runs

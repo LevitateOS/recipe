@@ -498,8 +498,10 @@ pub fn payloads(result: &serde_json::Value, target: &str) -> Result<Vec<Payload>
             "system output must be a real directory"
         );
         if !system {
-            let bin = Path::new("/").join(PROFILE).join("bin");
-            crate::packages::full_paths_in_output(&root, &bin)?;
+            let profile = Path::new("/").join(PROFILE);
+            let agents = crate::packages::declared_agents(producer)?;
+            crate::packages::full_paths_in_output(&root, &profile.join("bin"), &agents)?;
+            crate::packages::wrap_agents_in_output(&root, &profile, &agents)?;
         }
         if system {
             ensure!(

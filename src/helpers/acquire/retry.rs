@@ -17,7 +17,9 @@
 //!
 //! Transient: a name lookup that failed, a connection refused, reset or timed
 //! out, a TLS handshake or a body cut off, HTTP 408, 425, 429, 500, 502, 503
-//! and 504. Each attempt builds its own HTTP client, so it looks the name up
+//! and 504. A body cut off after it brought new bytes of the file is continued
+//! by the next attempt (`super::download`), so the attempts are counted anew
+//! ([`Fail::Cut`]), up to [`MOST_ATTEMPTS`]. Each attempt builds its own HTTP client, so it looks the name up
 //! again (inside a Ginux domain the worker resolves names itself; in a host
 //! run the resolver answers from the coordinator's pinned addresses, which
 //! cannot fail transiently, and a refusal there is a permission error that is
@@ -32,11 +34,17 @@ use std::time::{Duration, Instant};
 const ATTEMPTS: usize = 4;
 /// The pause before attempt 2, 3 and 4, in seconds.
 const PAUSES: [u64; ATTEMPTS - 1] = [1, 3, 9];
+/// Attempts in all when connections keep being cut after new bytes arrived: a
+/// server that cuts every few bytes must end too.
+const MOST_ATTEMPTS: usize = 100;
 
 /// Why one attempt failed.
 pub(super) enum Fail {
     /// Worth another attempt; the message is the reason.
     Transient(String),
+    /// As `Transient`, but the attempt brought new bytes, which the next one
+    /// continues from: the attempts are counted anew.
+    Cut(String),
     /// An answer: the run fails now with this error.
     Fatal(Box<EvalAltResult>),
     /// An answer that means the file is not where the URL says (gone,
@@ -182,7 +190,8 @@ fn source_io(error: &ureq::Error) -> Option<&std::io::Error> {
     None
 }
 
-/// Run `attempt` up to [`ATTEMPTS`] times while it fails transiently. `url`
+/// Run `attempt` up to [`ATTEMPTS`] times while it fails transiently, counted
+/// anew after one that brought new bytes ([`Fail::Cut`]). `url`
 /// names the transfer in the line printed before each new attempt (host and
 /// path only).
 pub(super) fn retrying<T>(
@@ -203,24 +212,35 @@ pub(super) fn retrying_download<T>(
 ) -> Result<T, Failure> {
     let target = describe(url);
     let mut number = 1;
+    let mut made = 1;
     loop {
         interrupted().map_err(Failure::Fatal)?;
         match attempt() {
             Ok(value) => return Ok(value),
             Err(Fail::Fatal(error)) => return Err(Failure::Fatal(error)),
             Err(Fail::Moved(reason)) => return Err(Failure::Moved(reason)),
-            Err(Fail::Transient(reason)) if number == ATTEMPTS => {
-                return Err(Failure::Moved(format!(
-                    "{reason} (gave up after {ATTEMPTS} attempts)"
-                )));
+            Err(Fail::Cut(reason)) if made < MOST_ATTEMPTS => {
+                let pause = PAUSES[0];
+                number = 2;
+                made += 1;
+                output::warning(&format!(
+                    "{target}: {reason}; trying to continue in {pause} s"
+                ));
+                pause_for(Duration::from_secs(pause)).map_err(Failure::Fatal)?;
             }
-            Err(Fail::Transient(reason)) => {
+            Err(Fail::Transient(reason)) if number < ATTEMPTS && made < MOST_ATTEMPTS => {
                 let pause = PAUSES[number - 1];
                 number += 1;
+                made += 1;
                 output::warning(&format!(
                     "{target}: {reason}; attempt {number} of {ATTEMPTS} in {pause} s"
                 ));
                 pause_for(Duration::from_secs(pause)).map_err(Failure::Fatal)?;
+            }
+            Err(Fail::Transient(reason) | Fail::Cut(reason)) => {
+                return Err(Failure::Moved(format!(
+                    "{reason} (gave up after {made} attempts)"
+                )));
             }
         }
     }

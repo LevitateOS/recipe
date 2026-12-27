@@ -94,8 +94,8 @@ pub struct Payload {
 const ALLOWANCE_PER_FILE: u64 = 64 * 1024;
 
 /// The share of the payload set aside for retries (`helpers/acquire/retry.rs`
-/// tries a transient failure up to four times, and a body cut off is fetched
-/// again from its start) and for the framing of TLS records (under 0.5%): a
+/// tries a transient failure up to four times; a body cut off is continued,
+/// but fetched again from its start when the server cannot do that) and for the framing of TLS records (under 0.5%): a
 /// quarter of the payload may be transferred a second time.
 const RETRY_SHARE_DIVISOR: u64 = 4;
 

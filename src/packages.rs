@@ -61,8 +61,10 @@ pub const SYSTEM_BIN: [&str; 6] = [
     "bin",
 ];
 
+mod agents;
 mod desktop;
 mod history;
+pub use agents::{declared_agents, wrap_agents_in_output};
 pub use desktop::{NotConnected, full_paths_in_output};
 pub use history::HistoryEntry;
 
@@ -240,11 +242,20 @@ impl PackageStore {
             .with_context(|| format!("the folder of installed package {name} is damaged"))?;
         let all = commands(active.packages.values());
         let own = commands([package]);
-        let bin = self.root.canonicalize()?.join("profile/bin");
+        let root = self.root.canonicalize()?;
+        let bin = root.join("profile/bin");
+        let real = root.join(
+            active
+                .target
+                .as_ref()
+                .context("missing active generation")?,
+        );
+        let agents = profile_agents(&generation, &active.packages)?;
         let commands = desktop::Commands {
             bin: &bin,
             own: &own,
             all: &all,
+            agents: &agents,
         };
         for entry in &package.files {
             let file = entry.path.as_str();
@@ -292,6 +303,17 @@ impl PackageStore {
             // An entry with its full path is a file of the profile; a profile
             // from before 0.4.2 has a link to every entry, and is made again.
             let shown = generation.join(relative);
+            if let Some(command) = agent_command(&agents, file) {
+                let program = real.join(PACKAGES).join(name).join(file);
+                let metadata = fs::symlink_metadata(&shown)?;
+                ensure!(
+                    metadata.is_file()
+                        && metadata.mode() & 0o111 != 0
+                        && fs::read(&shown)? == agents::script(command, &program),
+                    "active package command was changed: {file}"
+                );
+                continue;
+            }
             let intact = match desktop::entry(&payload, file, &commands)? {
                 Some(text) => {
                     fs::symlink_metadata(&shown)?.is_file() && fs::read(&shown)? == text.as_bytes()
@@ -316,6 +338,7 @@ impl PackageStore {
         source_recipe: &Path,
         needs: Option<&crate::needs::Needs>,
         state_key: Option<&str>,
+        agents: &[String],
         package_output: &Path,
         update_only: bool,
     ) -> Result<InstalledPackage> {
@@ -328,6 +351,7 @@ impl PackageStore {
         let recipe = source_recipe
             .canonicalize()
             .with_context(|| format!("cannot locate recipe {}", source_recipe.display()))?;
+        agents::check(package_output, agents)?;
         let (root, _lock) = self.lock()?;
         let active = read_active(&root)?;
         sweep(&root, &active);
@@ -339,13 +363,14 @@ impl PackageStore {
         let mut packages = active.packages.clone();
         copy_existing(&root, &active, pending.path(), Some(name))?;
         let destination = pending.path().join(PACKAGES).join(name);
-        let files = copy_package(
+        let mut files = copy_package(
             package_output,
             &destination,
             Placing::Move,
             active.schema >= LINK_SCHEMA,
         )?;
         ensure!(!files.is_empty(), "package {name} has no installable files");
+        record_agents(&destination, &mut files, agents)?;
         let mut size_bytes = 0;
         for file in &files {
             size_bytes += fs::symlink_metadata(destination.join(&file.path))?.len();
@@ -528,6 +553,59 @@ fn valid_name(name: &str) -> Result<()> {
 /// linked nowhere, so two packages never meet over it.
 fn private(file: &str) -> bool {
     file.starts_with("lib/")
+}
+
+/// Keep the `agents` of the package now in `destination` with its files.
+fn record_agents(
+    destination: &Path,
+    files: &mut Vec<PackageFile>,
+    agents: &[String],
+) -> Result<()> {
+    if agents.is_empty() {
+        return Ok(());
+    }
+    let path = destination.join(agents::RECORD);
+    create_directory(path.parent().context("the record has a folder")?)?;
+    if files.iter().any(|file| file.path == agents::RECORD) {
+        fs::remove_file(&path)?;
+        files.retain(|file| file.path != agents::RECORD);
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(&path)?;
+    for name in agents {
+        writeln!(file, "{name}")?;
+    }
+    file.sync_all()?;
+    files.push(PackageFile {
+        path: agents::RECORD.to_owned(),
+        link: None,
+    });
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(())
+}
+
+/// The agents of every package of the generation in `generation`.
+fn profile_agents(
+    generation: &Path,
+    packages: &BTreeMap<String, InstalledPackage>,
+) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    for (name, package) in packages {
+        found.extend(agents::of(
+            &generation.join(PACKAGES).join(name),
+            package.files.iter().map(|file| file.path.as_str()),
+        )?);
+    }
+    Ok(found)
+}
+
+/// The name of the agent whose command `file` is.
+fn agent_command<'a>(agents: &BTreeSet<String>, file: &'a str) -> Option<&'a str> {
+    file.strip_prefix("bin/")
+        .filter(|name| agents.contains(*name))
 }
 
 /// The commands `packages` put into the profile's `bin`.
@@ -1309,6 +1387,7 @@ fn finish_generation(
     }
     let all = commands(packages.values());
     let bin = root.join("profile/bin");
+    let agents = profile_agents(pending.path(), &packages)?;
     let mut exposed = BTreeSet::new();
     for (name, package) in &packages {
         let own = commands([package]);
@@ -1316,6 +1395,7 @@ fn finish_generation(
             bin: &bin,
             own: &own,
             all: &all,
+            agents: &agents,
         };
         for file in package.files.iter().filter(|file| !private(&file.path)) {
             let file = file.path.as_str();
@@ -1335,6 +1415,11 @@ fn finish_generation(
                 .mode(0o755)
                 .create(parent)?;
             let package = pending.path().join(PACKAGES).join(name);
+            if let Some(command) = agent_command(&agents, file) {
+                agents::write(&destination, &agents::script(command, &package.join(file)))
+                    .with_context(|| format!("cannot expose package file {file}"))?;
+                continue;
+            }
             if let Some(text) = desktop::entry(&package, file, &commands)? {
                 desktop::write(&destination, &text)
                     .with_context(|| format!("cannot expose package file {file}"))?;

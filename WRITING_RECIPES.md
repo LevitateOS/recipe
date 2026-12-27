@@ -176,8 +176,14 @@ host path.
 
 `ABOUT` is what a front end shows, the author's claim, checked only for form:
 `kind`, `category`, `libc`, `libc_carried`, `systems`, `details`, `homepage`,
-`license`, `adds`, `steps` and `keeps`. The keys of `ABOUT.steps` are the step
-names `download`, `build` and `install`.
+`license`, `adds`, `agents`, `steps` and `keeps`. The keys of `ABOUT.steps` are
+the step names `download`, `build` and `install`.
+
+`ABOUT.agents` names the package's commands in `bin/` that are AI agents, for
+example `agents: ["claude"]`. This is what registers a program as an agent: typing
+its name or using its menu entry then starts it through recagent, where the
+computer's recagent has `open`. A name without a `bin/` command in the finished package is an
+error. See "AI agents" in docs/recipe-format.md.
 
 `PACKAGE` holds `name`, `version` and `description`, all literal strings.
 `name` equals the file name without `.rhai` and may be left out. `version` is

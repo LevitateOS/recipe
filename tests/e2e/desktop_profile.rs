@@ -287,3 +287,102 @@ fn the_login_profile_names_the_share_folders_in_the_order_of_path() {
     assert_eq!(run(None), format!("{ours}:/usr/local/share:/usr/share\n"));
     assert_eq!(run(Some("/opt/share")), format!("{ours}:/opt/share\n"));
 }
+
+#[test]
+fn an_agent_starts_through_the_script_of_its_profile() {
+    // With recagent here the script would start a real AI session.
+    assert!(
+        !Path::new("/usr/bin/recagent").exists(),
+        "precondition: a computer without /usr/bin/recagent"
+    );
+    let (_dir, recipes) = create_test_env();
+    // It finds its package from its own path, as real start scripts do.
+    let agent = |version: &str, agents: &str| {
+        write_recipe(
+            &recipes,
+            "agent-probe",
+            &format!(
+                r##"const RECIPE_API = 1;
+const NEEDS = #{{ outputs: #{{ "package": "directory" }} }};
+const ABOUT = #{{ agents: {agents} }};
+const PACKAGE = #{{ version: "{version}", description: "An agent" }};
+fn build(src, out) {{
+    mkdir(join_path(out, "bin"));
+    write_file(join_path(out, "bin/agent-probe"), "#!/bin/sh\nroot=$(dirname -- \"$(readlink -f -- \"$0\")\")/..\nprintf '%s;' \"$(cat \"$root/lib/version\")\" \"$@\"\n");
+    chmod(join_path(out, "bin/agent-probe"), 0o755);
+    mkdir(join_path(out, "lib"));
+    write_file(join_path(out, "lib/version"), "{version}");
+    mkdir(join_path(out, "share/applications"));
+    write_file(join_path(out, "share/applications/agent-probe.desktop"), "[Desktop Entry]\nType=Application\nName=Agent\nTryExec=agent-probe\nExec=agent-probe %u\nActions=a;\n\n[Desktop Action a]\nName=A\nExec=env A=1 agent-probe\n");
+}}
+"##
+            ),
+        );
+    };
+    let profile = profile(&recipes);
+    let command = profile.join("bin/agent-probe");
+    let runs = |expected: &str| {
+        let output = Command::new(&command)
+            .args(["a b", "it's"])
+            .output()
+            .unwrap();
+        assert_success(&output);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    };
+
+    agent("1.0.0", r#"["agent-probe", "absent"]"#);
+    let refused = recipe(&recipes, &["install", "agent-probe"]);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stdout);
+    assert!(said.contains("has no bin/absent command"), "{said}");
+    assert!(command.symlink_metadata().is_err());
+
+    agent("1.0.0", r#"["agent-probe"]"#);
+    assert_success(&recipe(&recipes, &["install", "agent-probe"]));
+    assert!(command.symlink_metadata().unwrap().is_file());
+    let script = std::fs::read_to_string(&command).unwrap();
+    let real = profile.canonicalize().unwrap();
+    let real = real.join(".packages/agent-probe/bin/agent-probe");
+    assert!(
+        script.contains(&format!(
+            "if /usr/bin/recagent open --help >/dev/null 2>&1; then exec /usr/bin/recagent open '{}' \"$@\"; fi\n",
+            real.display()
+        )),
+        "{script}"
+    );
+    runs("1.0.0;a b;it's;");
+    let entry = read(&profile, "share/applications/agent-probe.desktop");
+    let shown = command.display();
+    assert!(
+        entry.contains(&format!(
+            "TryExec={shown}\nExec=env RECAGENT_WINDOW=1 \"{shown}\" %u\n"
+        )) && entry.contains(&format!("\nExec=env RECAGENT_WINDOW=1 A=1 \"{shown}\"\n")),
+        "{entry}"
+    );
+    let info = recipe(&recipes, &["info", "agent-probe"]);
+    assert_success(&info);
+
+    // Installed again, the script is found as it was made.
+    let again = recipe(&recipes, &["install", "agent-probe"]);
+    assert_success(&again);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("already"));
+
+    // Another change makes the profile again, without the agent's recipe.
+    probe_recipe(
+        &recipes,
+        "other",
+        r#"    mkdir(join_path(out, "share/other"));
+    write_file(join_path(out, "share/other/a"), "a");"#,
+    );
+    assert_success(&recipe(&recipes, &["install", "other"]));
+    assert!(command.symlink_metadata().unwrap().is_file());
+    runs("1.0.0;a b;it's;");
+
+    agent("2.0.0", r#"["agent-probe"]"#);
+    assert_success(&recipe(&recipes, &["update", "agent-probe"]));
+    runs("2.0.0;a b;it's;");
+
+    assert_success(&recipe(&recipes, &["remove", "agent-probe"]));
+    assert!(command.symlink_metadata().is_err());
+    assert!(!profile.join(".packages/agent-probe").exists());
+}

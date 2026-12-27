@@ -87,6 +87,10 @@ and the [helper reference](docs/helpers.md) owns registered signatures.
   replaces is deleted once the new one is active, or by a later change when a
   running program still uses it. `storage` and `history` are
   Recipe's own concept.
+- A command a recipe names in `ABOUT.agents` is in the profile a script, not a
+  link: it starts the program with `recagent open` where `/usr/bin/recagent` has
+  `open`, and directly where it does not. Its menu entry sets `RECAGENT_WINDOW=1`.
+  Recipe keeps no list of agents.
 - `recipe list --json` carries, for a front end, each recipe's `ABOUT`, `NEEDS`,
   `sha256`, `runs_here`, `not_runnable_reason`, `runs_in` and `account_reason`, and at the top
   `host_libc`. A recipe whose declared C library this system cannot run is
@@ -245,7 +249,8 @@ and the [helper reference](docs/helpers.md) owns registered signatures.
 ## Acquisition
 
 - Payload downloads require recipe-owned full SHA256 pins and checked staging
-  before replacement. Resume validates range/response identity. Failed/truncated
+  before replacement. Resume validates range/response identity, also when a cut
+  connection is continued inside a run. Failed/truncated
   or wrong-digest responses preserve valid previous destinations.
 - A pinned download is taken from the offline cache, then the pinned URL, then
   the mirrors (`RECIPE_MIRRORS`, at most 2; by default the LevitateOS mirror,
