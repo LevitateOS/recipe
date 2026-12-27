@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `recipe list`, `snapshot`, `source list` and the other commands that only tell something read each recipe once per answer, so a list no longer compiles a recipe again for every program that needs it. The answers are the same.
+- `recipe list`, `snapshot` and `source list` no longer compile a recipe again for every program that needs it. The answers are the same.
 
 ## [0.5.0] - 2026-12-27
 
