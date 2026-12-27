@@ -28,6 +28,7 @@
 //! release, which recupdate checks and keeps in [`APP_UPDATES`].
 
 use crate::catalog::{self, Published};
+use crate::needs::ReadOnce;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1194,8 +1195,9 @@ impl Sources {
     }
 
     /// A source and its recipes for a front end. Nothing is fetched: a remote
-    /// source is listed from the index kept by the last refresh.
-    pub fn listing(&self, source: &Source) -> Listing {
+    /// source is listed from the index kept by the last refresh. `read` is the
+    /// answer's, shared by the sources it lists.
+    pub fn listing(&self, source: &Source, read: &ReadOnce) -> Listing {
         let mut recipes = Vec::new();
         let mut problems = Vec::new();
         let about = match &source.kind {
@@ -1222,7 +1224,7 @@ impl Sources {
                 })
             }
             Kind::Release(release) => {
-                read_folder(&release.path, &mut recipes, &mut problems);
+                read_folder(&release.path, read, &mut recipes, &mut problems);
                 for recipe in &mut recipes {
                     let name = recipe["name"].as_str().unwrap_or_default();
                     if let Some((file, _)) = release.update(name)
@@ -1250,7 +1252,7 @@ impl Sources {
                     .join(catalog::SOURCE_FILE)
                     .is_file()
                     .then(|| catalog::source(path));
-                read_folder(path, &mut recipes, &mut problems);
+                read_folder(path, read, &mut recipes, &mut problems);
                 let described = match described {
                     Some(Err(error)) => {
                         problems.push(Problem {
@@ -1776,7 +1778,12 @@ impl Sources {
 
 /// The recipes of a folder, each read without running anything; one that
 /// cannot be read is a problem and does not hide the others.
-fn read_folder(path: &Path, recipes: &mut Vec<serde_json::Value>, problems: &mut Vec<Problem>) {
+fn read_folder(
+    path: &Path,
+    read: &ReadOnce,
+    recipes: &mut Vec<serde_json::Value>,
+    problems: &mut Vec<Problem>,
+) {
     let mut names: Vec<_> = std::fs::read_dir(path)
         .into_iter()
         .flatten()
@@ -1788,7 +1795,7 @@ fn read_folder(path: &Path, recipes: &mut Vec<serde_json::Value>, problems: &mut
         })
         .collect();
     names.sort();
-    let results = catalog::read_non_module_entries(&names, Some(path));
+    let results = catalog::read_non_module_entries(&names, Some(path), read);
     for (recipe, outcome) in names.into_iter().zip(results) {
         let Some(outcome) = outcome else {
             continue;

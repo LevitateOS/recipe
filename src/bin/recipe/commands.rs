@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use levitate_recipe::execution::Placed;
+use levitate_recipe::needs::ReadOnce;
 use levitate_recipe::sources::{self, Sources};
 use levitate_recipe::state::State;
 
@@ -2772,6 +2773,7 @@ fn list_recipes_inner(
 ) -> Result<Option<serde_json::Value>> {
     use owo_colors::OwoColorize;
 
+    let read = ReadOnce::default();
     // The recipe folder first, as before sources existed.
     let folder_name = |_: usize| sources::LOCAL;
     let mut names = std::collections::BTreeSet::new();
@@ -2789,7 +2791,7 @@ fn list_recipes_inner(
         .partition(|source| matches!(source.kind, sources::Kind::Release(_)));
     if let Some(all) = lookup.sources {
         for source in &release {
-            let listing = all.listing(source);
+            let listing = all.listing(source, &read);
             about.push(listing.about);
             recipes.extend(listing.recipes);
             problems.extend(listing.problems.iter().map(problem_json));
@@ -2813,6 +2815,7 @@ fn list_recipes_inner(
         for (path, result) in to_read.iter().zip(levitate_recipe::catalog::read_entries(
             &to_read,
             Some(recipes_path),
+            &read,
         )) {
             // For a front end: every recipe it could offer, read without
             // running anything. One unreadable recipe must not hide the others.
@@ -2836,7 +2839,7 @@ fn list_recipes_inner(
     if let Some(all) = lookup.sources {
         problems.extend(unreadable.iter().map(problem_json));
         for source in &others {
-            let listing = all.listing(source);
+            let listing = all.listing(source, &read);
             about.push(listing.about);
             recipes.extend(listing.recipes);
             problems.extend(listing.problems.iter().map(problem_json));
@@ -2892,7 +2895,7 @@ fn list_recipes_inner(
             if recipe["runs_in"].is_null() {
                 recipe["runs_in"] = serde_json::Value::Null;
             }
-            levitate_recipe::clibrary::annotate(recipe, &host);
+            levitate_recipe::clibrary::annotate(recipe, &host, &read);
             let source = recipe["source"].as_str().unwrap_or_default().to_owned();
             levitate_recipe::execution::annotate(recipe, &|needed| {
                 let holds = |own: bool| {
@@ -2999,7 +3002,11 @@ fn source_command(all: &Sources, command: SourceCommands, json: bool) -> Result<
     match command {
         SourceCommands::List => {
             let (found, unreadable) = all.all();
-            let listings: Vec<_> = found.iter().map(|source| all.listing(source)).collect();
+            let read = ReadOnce::default();
+            let listings: Vec<_> = found
+                .iter()
+                .map(|source| all.listing(source, &read))
+                .collect();
             if json {
                 let result = serde_json::json!({
                     "schema_version": levitate_recipe::catalog::SCHEMA_VERSION,
@@ -3058,7 +3065,7 @@ fn source_command(all: &Sources, command: SourceCommands, json: bool) -> Result<
         } => match (address, path) {
             (_, Some(folder)) => {
                 let source = all.add_folder(&folder, name.as_deref())?;
-                let count = all.listing(&source).recipes.len();
+                let count = all.listing(&source, &ReadOnce::default()).recipes.len();
                 bin_support::info(&format!(
                     "Added the folder {} as {}: {count} recipe{}",
                     folder.display(),
@@ -3097,8 +3104,7 @@ fn annotate_account(entry: &mut serde_json::Value, recipe_path: &Path, search_pa
         let found = graph.iter().find(|recipe| recipe.name() == needed)?;
         let needs = found.dependencies.iter();
         Some(Placed {
-            runs_in: levitate_recipe::execution::runs_in(&found.recipe, search_path)
-                .map(str::to_owned),
+            runs_in: levitate_recipe::execution::runs_in(found, search_path).map(str::to_owned),
             needs: needs.map(|dependency| dependency.name.clone()).collect(),
         })
     });
@@ -3126,7 +3132,11 @@ fn show_info(recipe_path: &Path, recipes_path: &Path, json: bool) -> Result<()> 
             .filter(|(path, _)| **path != declaration.recipe)
             .map(|(path, sha256)| serde_json::json!({"path": path, "sha256": sha256}))
             .collect();
-        levitate_recipe::clibrary::annotate(&mut entry, &levitate_recipe::clibrary::detect());
+        levitate_recipe::clibrary::annotate(
+            &mut entry,
+            &levitate_recipe::clibrary::detect(),
+            &ReadOnce::default(),
+        );
         annotate_account(&mut entry, recipe_path, search_path);
         writeln!(std::io::stdout(), "{}", serde_json::to_string(&entry)?)?;
         return Ok(());
