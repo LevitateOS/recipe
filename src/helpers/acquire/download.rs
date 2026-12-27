@@ -30,6 +30,7 @@ use super::retry::{Fail, Failure, call_failure, read_failure, retrying, retrying
 /// every failure and verifies the complete file, including size-only 416 replies.
 /// A prefix whose completed file fails its hash is followed by one download
 /// from zero (staged, so the old bytes survive if that fails too).
+/// A body cut off is continued from the bytes that arrived ([`Carry`]).
 pub fn download(
     url: &str,
     dest: &str,
@@ -58,20 +59,143 @@ pub fn download(
     // call downloads from zero. The destination is never removed;
     // `download_impl` replaces it only when the hash matches.
     let mut restarted = false;
+    let mut carry = Carry::default();
     let upstream = retrying_download(url, || {
-        if !resume || restarted {
-            return download_impl(url, dest, sha256);
+        if !resume || restarted || carry.partial.is_some() {
+            return download_impl(url, dest, sha256, &mut carry);
         }
         let had_prefix = confine::lstat(path).is_ok_and(|metadata| metadata.len() > 0);
-        match resume_impl(url, dest, sha256) {
+        match resume_impl(url, dest, sha256, &mut carry) {
             Err(fail) if had_prefix && is_hash_failure(&fail) => {
                 restarted = true;
-                download_impl(url, dest, sha256)
+                download_impl(url, dest, sha256, &mut carry)
             }
             other => other,
         }
     });
-    from_mirrors(url, dest, sha256, None, upstream)
+    from_mirrors(url, dest, sha256, None, upstream, carry)
+}
+
+/// What a body cut off left: the staged file and what continuing it needs. It
+/// lives only inside the call that downloads the file (dropping it deletes the
+/// staged file), so an interrupted step still keeps nothing.
+struct Partial {
+    file: confine::Staged,
+    hasher: sha2::Sha256,
+    have: u64,
+    total: u64,
+    /// The server's strong ETag, else its Last-Modified: the header's name and
+    /// value, sent back as `If-Range`.
+    validator: Option<(&'static str, String)>,
+}
+
+/// What the attempts at one file hand on to the next.
+#[derive(Default)]
+struct Carry {
+    partial: Option<Partial>,
+    /// The most bytes of the file any attempt reached: only an attempt that
+    /// got further counts as one that brought new bytes.
+    furthest: u64,
+    /// A continued file failed its hash and was downloaded whole once.
+    restarted: bool,
+}
+
+/// The headers that ask for the rest of `partial`.
+fn range_headers(partial: Option<&Partial>) -> Vec<(&'static str, String)> {
+    let Some(partial) = partial else {
+        return Vec::new();
+    };
+    let mut headers = vec![("Range", format!("bytes={}-", partial.have))];
+    if let Some((_, value)) = &partial.validator {
+        headers.push(("If-Range", value.clone()));
+    }
+    headers
+}
+
+/// What tells this version of the file from another one of the same URL. A
+/// weak ETag does not promise the same bytes, so it is not used.
+fn validator(response: &ureq::Response) -> Option<(&'static str, String)> {
+    ["etag", "last-modified"].into_iter().find_map(|name| {
+        response
+            .header(name)
+            .filter(|value| !value.starts_with("W/"))
+            .map(|value| (name, value.to_owned()))
+    })
+}
+
+/// Whether `response` is exactly the rest of `partial`, of the same version of
+/// the file as far as the server tells.
+fn continues(response: &ureq::Response, partial: &Partial) -> bool {
+    let (have, total) = (partial.have, partial.total);
+    response.status() == 206
+        && identity_encoding(response).is_ok()
+        && response.header("content-range") == Some(&format!("bytes {have}-{}/{total}", total - 1))
+        && content_length(response).is_ok_and(|length| length.is_none_or(|n| n == total - have))
+        && partial
+            .validator
+            .as_ref()
+            .is_none_or(|(name, value)| response.header(name).is_none_or(|now| now == value))
+}
+
+/// One attempt at a file: the rest of what an earlier attempt left when there
+/// is such a part and the server gives exactly that, else the whole file. The
+/// SHA-256 of the complete file decides either way; when a continued file
+/// fails it, the file is downloaded whole, once.
+///
+/// `send` makes the request with the headers it is given, `whole` checks and
+/// saves a complete response.
+fn attempt(
+    carry: &mut Carry,
+    dest: &Path,
+    sha256: &str,
+    send: impl Fn(&[(&'static str, String)]) -> Result<ureq::Response, Fail>,
+    whole: impl Fn(ureq::Response, &mut Carry) -> Result<u64, Fail>,
+) -> Result<u64, Fail> {
+    if let Some(partial) = carry.partial.take() {
+        match send(&range_headers(Some(&partial))) {
+            Ok(response) if continues(&response, &partial) => {
+                let filename = dest.file_name().unwrap_or_default().to_string_lossy();
+                let total = Some(partial.total);
+                let start = Start::Partial(partial);
+                match save_response_with_prefix(
+                    response, dest, &filename, start, total, sha256, carry,
+                ) {
+                    Err(fail) if is_hash_failure(&fail) && !carry.restarted => {
+                        carry.restarted = true;
+                        carry.furthest = 0;
+                        output::warning(&format!(
+                            "{filename}: the continued download does not match its SHA-256; \
+                             downloading it whole"
+                        ));
+                    }
+                    other => return other,
+                }
+            }
+            // The whole file: the server does not continue, or its file changed.
+            Ok(response) if response.status() == 200 => {
+                drop(partial);
+                return whole(response, carry);
+            }
+            // Not the rest that was asked for, or a refusal of the range (416):
+            // ask for the whole file. The part stays for the next attempt or
+            // a mirror when that is not given either.
+            Ok(_) | Err(Fail::Moved(_)) => match send(&[]) {
+                Ok(response) => {
+                    drop(partial);
+                    return whole(response, carry);
+                }
+                Err(fail) => {
+                    carry.partial = Some(partial);
+                    return Err(fail);
+                }
+            },
+            Err(fail) => {
+                carry.partial = Some(partial);
+                return Err(fail);
+            }
+        }
+    }
+    whole(send(&[])?, carry)
 }
 
 /// Whether an attempt failed because the bytes did not match the pinned
@@ -81,7 +205,7 @@ fn is_hash_failure(fail: &Fail) -> bool {
     match fail {
         Fail::Moved(reason) => reason.contains(WORDING),
         Fail::Fatal(error) => error.to_string().contains(WORDING),
-        Fail::Transient(_) => false,
+        Fail::Transient(_) | Fail::Cut(_) => false,
     }
 }
 
@@ -89,14 +213,16 @@ fn is_hash_failure(fail: &Fail) -> bool {
 /// (`super::retry::Failure::Moved`), try each mirror (`crate::mirrors`) in
 /// order, with the same staged write, SHA-256 check and retries. Bytes a
 /// mirror serves that do not match are discarded and the next mirror is
-/// tried. When every source fails, the error lists each attempt and the way
-/// forward.
+/// tried. A mirror continues what the source before it left: the pin names the
+/// bytes, whoever serves them. When every source fails, the error lists each
+/// attempt and the way forward.
 fn from_mirrors(
     url: &str,
     dest: &str,
     sha256: &str,
     size: Option<i64>,
     upstream: Result<String, Failure>,
+    mut carry: Carry,
 ) -> Result<String, Box<EvalAltResult>> {
     let upstream_reason = match upstream {
         Ok(value) => return Ok(value),
@@ -106,7 +232,13 @@ fn from_mirrors(
     let mut tried = vec![(url.to_owned(), upstream_reason.clone())];
     for base in crate::mirrors::worker() {
         let address = crate::mirrors::object_url(base, sha256);
-        let attempt = retrying_download(&address, || mirror_impl(&address, dest, sha256, size));
+        // Another server: its ETag and dates are its own.
+        if let Some(partial) = &mut carry.partial {
+            partial.validator = None;
+        }
+        let attempt = retrying_download(&address, || {
+            mirror_impl(&address, dest, sha256, size, &mut carry)
+        });
         match attempt {
             Ok(_) => {
                 let named = if crate::mirrors::DEFAULT.contains(&base.as_str()) {
@@ -211,25 +343,35 @@ fn pooled_mirror_agent(https_only: bool) -> Option<ureq::Agent> {
     })
 }
 
-/// One attempt at a mirror: a complete download, through the mirror
-/// endpoints only (a redirect may reach only the mirrors' hosts).
-fn mirror_impl(address: &str, dest: &str, sha256: &str, size: Option<i64>) -> Result<u64, Fail> {
+/// One attempt at a mirror, through the mirror endpoints only (a redirect may
+/// reach only the mirrors' hosts).
+fn mirror_impl(
+    address: &str,
+    dest: &str,
+    sha256: &str,
+    size: Option<i64>,
+    carry: &mut Carry,
+) -> Result<u64, Fail> {
     let Some(agent) = pooled_mirror_agent(address.starts_with("https://")) else {
         return Err(Fail::Moved(
             "no network rule is installed for the mirror".into(),
         ));
     };
-    let response = super::net::call(agent.get(address).set("Accept-Encoding", "identity"), None)
-        .map_err(|e| call_failure("mirror download failed", e))?;
     let path = Path::new(dest);
-    let filename = path.file_name().unwrap_or_default().to_string_lossy();
-    match size {
-        Some(size) => {
-            exact_response(response, dest, sha256, size)?;
-            Ok(size as u64)
+    let send = |headers: &[(&'static str, String)]| {
+        let mut request = agent.get(address).set("Accept-Encoding", "identity");
+        for (name, value) in headers {
+            request = request.set(name, value);
         }
-        None => save_response(response, path, &filename, sha256),
-    }
+        super::net::call(request, None).map_err(|e| call_failure("mirror download failed", e))
+    };
+    attempt(carry, path, sha256, send, |response, carry| match size {
+        Some(size) => exact_response(response, dest, sha256, size, carry),
+        None => {
+            let filename = path.file_name().unwrap_or_default().to_string_lossy();
+            save_response(response, path, &filename, sha256, carry)
+        }
+    })
 }
 
 /// Note the digest of a download just published, so a recipe's check of it
@@ -300,7 +442,7 @@ fn from_cache(dest: &Path, sha256: &str) -> Result<bool, Box<EvalAltResult>> {
     Ok(true)
 }
 
-fn download_impl(url: &str, dest: &str, sha256: &str) -> Result<String, Fail> {
+fn download_impl(url: &str, dest: &str, sha256: &str, carry: &mut Carry) -> Result<String, Fail> {
     let dest_path = Path::new(dest);
 
     let filename = dest_path
@@ -309,10 +451,10 @@ fn download_impl(url: &str, dest: &str, sha256: &str) -> Result<String, Fail> {
         .to_string_lossy()
         .to_string();
 
-    let response = request(url)?
-        .call()
-        .map_err(|e| call_failure("download failed", e))?;
-    let total_bytes = save_response(response, dest_path, &filename, sha256)?;
+    let send = |headers: &[(&'static str, String)]| send(url, headers);
+    let total_bytes = attempt(carry, dest_path, sha256, send, |response, carry| {
+        save_response(response, dest_path, &filename, sha256, carry)
+    })?;
     output::detail(&format!("downloaded {} ({} bytes)", filename, total_bytes));
 
     Ok(dest.to_string())
@@ -324,6 +466,17 @@ fn download_impl(url: &str, dest: &str, sha256: &str) -> Result<String, Fail> {
 
 fn request(url: &str) -> Result<super::Fetch, Box<EvalAltResult>> {
     Ok(super::download_request(url, Duration::from_secs(300))?.set("Accept-Encoding", "identity"))
+}
+
+/// Ask for the file at `url` with these headers besides [`request`]'s own.
+fn send(url: &str, headers: &[(&'static str, String)]) -> Result<ureq::Response, Fail> {
+    let mut request = request(url)?;
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    request
+        .call()
+        .map_err(|e| call_failure("download failed", e))
 }
 
 /// [`request`] for metadata, which is small and bounded as a whole too.
@@ -352,7 +505,7 @@ fn content_length(response: &ureq::Response) -> Result<Option<u64>, Box<EvalAltR
         .transpose()
 }
 
-fn resume_impl(url: &str, dest: &str, sha256: &str) -> Result<String, Fail> {
+fn resume_impl(url: &str, dest: &str, sha256: &str, carry: &mut Carry) -> Result<String, Fail> {
     let dest_path = Path::new(dest);
     let prefix = match confine::open_read(dest_path) {
         Ok(file) => {
@@ -380,7 +533,7 @@ fn resume_impl(url: &str, dest: &str, sha256: &str) -> Result<String, Fail> {
     };
     let filename = dest_path.file_name().unwrap_or_default().to_string_lossy();
     if existing_len == 0 {
-        save_response(response, dest_path, &filename, sha256)?;
+        save_response(response, dest_path, &filename, sha256, carry)?;
         return Ok(dest.to_owned());
     }
     match response.status() {
@@ -410,7 +563,8 @@ fn resume_impl(url: &str, dest: &str, sha256: &str) -> Result<String, Fail> {
             if content_length(&response)?.is_some_and(|len| len != total - start) {
                 return Err("resume Content-Length does not match Content-Range".into());
             }
-            save_response_with_prefix(response, dest_path, &filename, prefix, Some(total), sha256)?;
+            let start = prefix.map_or(Start::Empty, |(file, len)| Start::Prefix(file, len));
+            save_response_with_prefix(response, dest_path, &filename, start, Some(total), sha256, carry)?;
         }
         200 => return Err("resume requested but server did not honor Range (returned 200); use download to restart explicitly".into()),
         status => return Err(format!("unexpected HTTP status {status} while resuming").into()),
@@ -424,6 +578,7 @@ fn save_response(
     dest: &Path,
     filename: &str,
     sha256: &str,
+    carry: &mut Carry,
 ) -> Result<u64, Fail> {
     if response.status() != 200 {
         return Err(Fail::Moved(format!(
@@ -433,16 +588,27 @@ fn save_response(
     }
     identity_encoding(&response)?;
     let total = content_length(&response)?;
-    save_response_with_prefix(response, dest, filename, None, total, sha256)
+    save_response_with_prefix(response, dest, filename, Start::Empty, total, sha256, carry)
 }
 
+/// What is there before the response's bytes.
+enum Start {
+    Empty,
+    /// The old file at the destination and its length, copied first.
+    Prefix(File, u64),
+    /// What an earlier attempt left, continued in place.
+    Partial(Partial),
+}
+
+/// A body cut off leaves its bytes in `carry` when the file's length is known.
 fn save_response_with_prefix(
     response: ureq::Response,
     dest: &Path,
     filename: &str,
-    prefix: Option<(File, u64)>,
+    start: Start,
     expected_total: Option<u64>,
     sha256: &str,
+    carry: &mut Carry,
 ) -> Result<u64, Fail> {
     let pb = Spinner::new(&format!("downloading {}", filename));
     if let Some(len) = expected_total {
@@ -455,18 +621,29 @@ fn save_response_with_prefix(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut file = confine::Staged::new(parent, ".recipe-download.").map_err(|e| {
-            format!(
-                "cannot create partial download in {}: {}",
-                parent.display(),
-                e
-            )
-        })?;
-
-        let mut total_bytes = 0u64;
+        let mut validator = validator(&response);
         // Hashed while writing (resume prefix included), so the staged
         // file is not read back for verification below.
-        let mut hasher = sha2::Sha256::new();
+        let (mut file, mut hasher, mut total_bytes, prefix) = match start {
+            Start::Partial(partial) => {
+                validator = validator.or(partial.validator);
+                (partial.file, partial.hasher, partial.have, None)
+            }
+            start => {
+                let file = confine::Staged::new(parent, ".recipe-download.").map_err(|e| {
+                    format!(
+                        "cannot create partial download in {}: {}",
+                        parent.display(),
+                        e
+                    )
+                })?;
+                let prefix = match start {
+                    Start::Prefix(prefix, length) => Some((prefix, length)),
+                    _ => None,
+                };
+                (file, sha2::Sha256::new(), 0, prefix)
+            }
+        };
         // On the heap: a download can run on a thread with a small stack.
         let mut buffer = vec![0u8; 1024 * 1024];
         if let Some((mut prefix, length)) = prefix {
@@ -493,13 +670,17 @@ fn save_response_with_prefix(
         crate::core::output::fetch_event(filename, total_bytes, expected_total);
         let mut told = std::time::Instant::now();
         let mut reader = super::net::body(response);
-        loop {
-            let bytes_read = reader
-                .read(&mut buffer)
-                .map_err(|e| read_failure("read error", e))?;
-            if bytes_read == 0 {
-                break;
-            }
+        let cut = loop {
+            let bytes_read = match reader.read(&mut buffer) {
+                Ok(0) if expected_total.is_some_and(|total| total_bytes < total) => {
+                    break Some(Fail::Transient(
+                        "download ended before the declared length".into(),
+                    ));
+                }
+                Ok(0) => break None,
+                Ok(count) => count,
+                Err(error) => break Some(read_failure("read error", error)),
+            };
             total_bytes = total_bytes
                 .checked_add(bytes_read as u64)
                 .ok_or("download length overflow")?;
@@ -515,12 +696,30 @@ fn save_response_with_prefix(
                 crate::core::output::fetch_event(filename, total_bytes, expected_total);
                 told = std::time::Instant::now();
             }
-        }
+        };
         crate::core::output::fetch_event(filename, total_bytes, expected_total);
-        if expected_total.is_some_and(|total| total_bytes != total) {
-            return Err(Fail::Transient(
-                "download ended before the declared length".into(),
-            ));
+        if let Some(fail) = cut {
+            let (Fail::Transient(reason), Some(total)) = (&fail, expected_total) else {
+                return Err(fail);
+            };
+            if total_bytes == 0 || total_bytes >= total {
+                return Err(fail);
+            }
+            let further = total_bytes > carry.furthest;
+            carry.furthest = carry.furthest.max(total_bytes);
+            let reason = format!("{reason} after {total_bytes} of {total} bytes");
+            carry.partial = Some(Partial {
+                file,
+                hasher,
+                have: total_bytes,
+                total,
+                validator,
+            });
+            return Err(if further {
+                Fail::Cut(reason)
+            } else {
+                Fail::Transient(reason)
+            });
         }
         // Bytes that do not match the pin: the server replaced the file.
         // The wording matches hash::verify_file_hash's, which callers
@@ -577,7 +776,11 @@ pub fn fetch_bounded_scoped(
     }
     retrying(url, || {
         let total = Some(Duration::from_secs(300));
-        fetch_response(scoped_response(url, prefixes.clone(), total)?, dest, limit)
+        fetch_response(
+            scoped_response(url, prefixes.clone(), total, &[])?,
+            dest,
+            limit,
+        )
     })
 }
 fn fetch_response(response: ureq::Response, dest: &str, limit: i64) -> Result<String, Fail> {
@@ -628,17 +831,19 @@ pub fn download_exact(
     if from_cache(Path::new(dest), sha256)? {
         return Ok(dest.to_owned());
     }
+    let mut carry = Carry::default();
     let upstream = retrying_download(url, || {
-        exact_response(
-            request(url)?
-                .call()
-                .map_err(|e| call_failure("download failed", e))?,
-            dest,
+        let send = |headers: &[(&'static str, String)]| send(url, headers);
+        attempt(
+            &mut carry,
+            Path::new(dest),
             sha256,
-            size,
-        )
+            send,
+            |response, carry| exact_response(response, dest, sha256, size, carry),
+        )?;
+        Ok(dest.to_owned())
     });
-    from_mirrors(url, dest, sha256, Some(size), upstream)
+    from_mirrors(url, dest, sha256, Some(size), upstream, carry)
 }
 /// The project's own prebuilt artifacts (`LevitateOS/prebuilt`, the
 /// builder's `prebuilt-fetch.rhai`), restricted to granted URL prefixes on
@@ -658,13 +863,19 @@ pub fn download_exact_scoped(
     if from_cache(Path::new(dest), sha256)? {
         return Ok(dest.to_owned());
     }
+    let mut carry = Carry::default();
     retrying(url, || {
-        exact_response(
-            scoped_response(url, prefixes.clone(), None)?,
-            dest,
+        let send = |headers: &[(&'static str, String)]| {
+            scoped_response(url, prefixes.clone(), None, headers)
+        };
+        attempt(
+            &mut carry,
+            Path::new(dest),
             sha256,
-            size,
-        )
+            send,
+            |response, carry| exact_response(response, dest, sha256, size, carry),
+        )?;
+        Ok(dest.to_owned())
     })
 }
 fn exact_response(
@@ -672,7 +883,8 @@ fn exact_response(
     dest: &str,
     sha256: &str,
     size: i64,
-) -> Result<String, Fail> {
+    carry: &mut Carry,
+) -> Result<u64, Fail> {
     if size <= 0 {
         return Err("download length must be positive".into());
     }
@@ -694,11 +906,11 @@ fn exact_response(
         response,
         path,
         &path.file_name().unwrap_or_default().to_string_lossy(),
-        None,
+        Start::Empty,
         Some(size as u64),
         sha256,
-    )?;
-    Ok(dest.into())
+        carry,
+    )
 }
 
 /// Follow only explicitly granted HTTPS prefixes, validating before each request.
@@ -708,6 +920,7 @@ fn scoped_response(
     initial: &str,
     prefixes: rhai::Array,
     total: Option<Duration>,
+    headers: &[(&'static str, String)],
 ) -> Result<ureq::Response, Fail> {
     let failure = |message: String| -> Fail { message.into() };
     if prefixes.is_empty() || prefixes.len() > 5 {
@@ -761,12 +974,13 @@ fn scoped_response(
                 "acquisition URL/redirect leaves installed HTTPS delivery authority".into(),
             );
         }
-        let response = match super::net::call(
-            agent
-                .get(address.as_str())
-                .set("Accept-Encoding", "identity"),
-            record.as_ref(),
-        ) {
+        let mut request = agent
+            .get(address.as_str())
+            .set("Accept-Encoding", "identity");
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let response = match super::net::call(request, record.as_ref()) {
             Ok(r) => r,
             Err(e) => return Err(call_failure("scoped acquisition failed", e)),
         };

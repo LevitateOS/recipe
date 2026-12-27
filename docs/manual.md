@@ -572,7 +572,13 @@ timed-out connection, a body cut off, HTTP 408, 425, 429, 500, 502, 503, 504) is
 tried again up to 4 attempts in all, after 1, 3 and 9 s, each retry printed with
 its host, path and reason; a 404, a wrong checksum, a refused host or a size limit
 fails at once. This holds for `download`, `download_exact`, the metadata fetches
-and the download step of `SOURCES` and `PACKAGES`.
+and the download step of `SOURCES` and `PACKAGES`. A file whose connection is cut
+is continued from the bytes that arrived, within the same run: the next attempt
+asks for the rest, and a mirror tried after the pinned URL does too. When new
+bytes had arrived the attempts are counted anew, up to 100 for one URL. A server
+that does not give exactly the rest, or whose file changed, sends the whole file.
+The SHA-256 of the complete file decides; when a continued file fails it, the
+file is downloaded whole once. The part is deleted when the step ends.
 `--package-root DIR` retains an independent profile and `--no-activate` retains
 output-only builder execution. Other commands, including catalog listing and
 validation, keep their normal routes.

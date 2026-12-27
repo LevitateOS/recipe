@@ -245,7 +245,8 @@ and the [helper reference](docs/helpers.md) owns registered signatures.
 ## Acquisition
 
 - Payload downloads require recipe-owned full SHA256 pins and checked staging
-  before replacement. Resume validates range/response identity. Failed/truncated
+  before replacement. Resume validates range/response identity, also when a cut
+  connection is continued inside a run. Failed/truncated
   or wrong-digest responses preserve valid previous destinations.
 - A pinned download is taken from the offline cache, then the pinned URL, then
   the mirrors (`RECIPE_MIRRORS`, at most 2; by default the LevitateOS mirror,
