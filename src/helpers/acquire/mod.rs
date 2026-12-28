@@ -35,6 +35,13 @@ thread_local! {
     static AGENT_POOL: RefCell<Vec<(AgentKey, PooledAgent)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Open new connections from here on: after a failure an idle one may be dead
+/// too, and waiting for an answer on it has no limit.
+fn forget_connections() {
+    AGENT_POOL.with(|pool| pool.borrow_mut().clear());
+    download::forget_mirror_connections();
+}
+
 /// `timeout` bounds each read and write, and with `total` the whole request.
 fn pooled_agent(https_only: bool, timeout: Duration, total: bool) -> PooledAgent {
     let key = (https_only, timeout, total);

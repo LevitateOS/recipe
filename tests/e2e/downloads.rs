@@ -642,3 +642,92 @@ fn build(src, out) {{
     );
     drop(granted);
 }
+
+/// After a failure the next attempt opens a new connection to every host: an
+/// idle one may be dead too, and waiting for an answer on it has no limit.
+/// The origin that redirects says whether it was asked twice on one.
+#[test]
+fn a_download_is_tried_again_on_new_connections() {
+    use sha2::{Digest, Sha256};
+    let body: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    let digest = hex::encode(Sha256::digest(&body));
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let files = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hosts = [&origin, &files].map(|listener| listener.local_addr().unwrap().to_string());
+
+    let target = format!("http://{}/payload", hosts[1]);
+    // How many requests each connection to the origin carried.
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let counts = asked.clone();
+    std::thread::spawn(move || {
+        for (number, stream) in origin.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            counts.lock().unwrap().push(0);
+            let (counts, target) = (counts.clone(), target.clone());
+            std::thread::spawn(move || {
+                let request = BufReader::new(stream.try_clone().unwrap());
+                for line in request.lines().map_while(Result::ok) {
+                    if line.is_empty() {
+                        counts.lock().unwrap()[number] += 1;
+                        write!(
+                            stream,
+                            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let sent = body.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = accept_request(&files);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            sent.len()
+        )
+        .unwrap();
+        stream.write_all(&sent[..sent.len() / 2]).unwrap();
+        drop(stream);
+        let (mut stream, request) = accept_request(&files);
+        let have = request
+            .lines()
+            .find_map(|line| line.strip_prefix("Range: bytes=")?.strip_suffix('-'))
+            .map_or(0, |have| have.parse::<usize>().unwrap());
+        write!(
+            stream,
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {have}-{}/{}\r\n\r\n",
+            sent.len() - have,
+            sent.len() - 1,
+            sent.len()
+        )
+        .unwrap();
+        stream.write_all(&sent[have..]).unwrap();
+        have
+    });
+    let (_dir, recipes) = create_test_env();
+    write_recipe(
+        &recipes,
+        "redirected",
+        &format!(
+            r#"const RECIPE_API = 1;
+const NEEDS = #{{ outputs: #{{ product: "file" }}, network: {hosts:?} }};
+fn build(src, out) {{
+    let file = join_path(WORK, "payload.dat");
+    download("http://{}/payload", file, "{digest}", false);
+    copy_file(file, out);
+}}
+"#,
+            hosts[0]
+        ),
+    );
+    let output = host_command(&recipes)
+        .args(["install", "redirected", "--no-activate", "--recipes-path"])
+        .arg(&recipes)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(server.join().unwrap(), body.len() / 2);
+    assert_eq!(*asked.lock().unwrap(), [1, 1]);
+}
