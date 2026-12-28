@@ -232,6 +232,8 @@ pub struct CpioEntry {
     pub ino: u32,
     pub mode: u32,
     pub nlink: u32,
+    /// Modification time, in seconds since 1970.
+    pub modified: u32,
     pub size: u64,
     pub dev: (u32, u32),
 }
@@ -281,6 +283,7 @@ impl<R: Read> Cpio<R> {
             u32::from_str_radix(text, 16).context("bad cpio header field")
         };
         let (ino, mode, nlink, size) = (field(0)?, field(1)?, field(4)?, field(6)?);
+        let modified = field(5)?;
         let dev = (field(7)?, field(8)?);
         let namesize = field(11)? as u64;
         ensure!((1..=4096 + 2).contains(&namesize), "bad cpio name length");
@@ -302,6 +305,7 @@ impl<R: Read> Cpio<R> {
             ino,
             mode,
             nlink,
+            modified,
             size: size as u64,
             dev,
         }))
