@@ -95,7 +95,7 @@ mod worker;
 
 pub use execution::ExecutionMode;
 pub use ginux::Ginux;
-pub use options::ExecutionOptions;
+pub use options::{ExecutionOptions, GinuxBackend};
 
 /// The default destination (lock and saved-state scope) for `recipe` under
 /// `state_dir` (or the per-user application state).

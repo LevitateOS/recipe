@@ -87,7 +87,7 @@ const NOPERM: i32 = 77;
 /// The instance config Recipe renders, the only one `import` accepts. The
 /// source of truth is `InstanceConfig::render` in `src/inputs/config.rs`, with
 /// the values it takes from `src/domain.rs` (`WORKER`, `WORKER_ARGS`, `UID`,
-/// `INPUTS`, `WORK`, `OUT`, `MAX_NETWORK_ENDPOINTS`), `src/inputs/env.rs`
+/// `INPUTS`, `WORK`, `OUT`, `SHARED_WRITABLE`, `MAX_NETWORK_ENDPOINTS`), `src/inputs/env.rs`
 /// (`allowlisted_env`), `src/options.rs` (`jobs`, `memory_mib` bounds) and
 /// `src/needs/contract.rs` (`Contract::derived`, `render_lists`, `Outbound`).
 /// Change this together with them.
@@ -115,7 +115,12 @@ mod shape {
     pub const VCPUS: RangeInclusive<i64> = 1..=16;
     pub const MEMORY_MIB: RangeInclusive<i64> = 16..=1_048_576;
     pub const PROFILE: &str = "balanced";
-    pub const BACKEND: &str = "ptrace-native";
+    /// `crate::options::GinuxBackend`, with what each may write
+    /// (`Contract::render_lists`).
+    pub const BACKENDS: [(&str, &[&str]); 2] = [
+        ("ptrace-native", &["/work", "/out"]),
+        ("kernel", &["/work", "/out", "/tmp", "/dev/shm"]),
+    ];
     pub const ACCESS_ID: i64 = 1000;
     /// Ginux's configured namespace (`CONFIGURED_CATALOG_VERSION`), not the
     /// base catalog 2: the base lacks `execveat`, `sigaltstack` and
@@ -152,7 +157,6 @@ mod shape {
         "syscall.*sockopt",
     ];
     pub const FS_READ: [&str; 1] = ["/"];
-    pub const FS_WRITE: [&str; 2] = ["/work", "/out"];
     pub const FS_DENY: [&str; 1] = ["/inputs"];
     pub const DEVICES: [&str; 3] = ["null", "random", "urandom"];
     pub const MAX_PORTS: usize = 8;
@@ -1170,6 +1174,8 @@ struct Config {
     environment: Vec<String>,
     vcpus: i64,
     memory_mib: i64,
+    backend: &'static str,
+    writable: &'static [&'static str],
     ports: Vec<u16>,
     /// `[storage] work_max_bytes`, when the config sets it.
     work_max_bytes: Option<i64>,
@@ -1263,7 +1269,14 @@ fn sanitize_config(bytes: &[u8], name: Option<&str>, images: Images<'_>) -> Chec
     let execution = top.table("execution", "execution")?;
     execution.only(&["profile", "backend"])?;
     execution.exact("profile", shape::PROFILE)?;
-    execution.exact("backend", shape::BACKEND)?;
+    let backend = execution.string("backend")?;
+    let Some(&(backend, writable)) = shape::BACKENDS.iter().find(|(name, _)| *name == backend)
+    else {
+        return Err(invalid(format!(
+            "execution.backend {} is not one Recipe uses",
+            shown(backend)
+        )));
+    };
 
     let access = top.table("access", "access")?;
     access.only(&["uid", "gid"])?;
@@ -1314,8 +1327,8 @@ fn sanitize_config(bytes: &[u8], name: Option<&str>, images: Images<'_>) -> Chec
     filesystem.only(&["default", "read", "write", "create", "deny"])?;
     filesystem.exact("default", "deny")?;
     filesystem.exact_list("read", &shape::FS_READ)?;
-    filesystem.exact_list("write", &shape::FS_WRITE)?;
-    filesystem.exact_list("create", &shape::FS_WRITE)?;
+    filesystem.exact_list("write", writable)?;
+    filesystem.exact_list("create", writable)?;
     filesystem.exact_list("deny", &shape::FS_DENY)?;
 
     let mut ports = Vec::new();
@@ -1382,6 +1395,8 @@ fn sanitize_config(bytes: &[u8], name: Option<&str>, images: Images<'_>) -> Chec
             environment: environment.into_iter().map(str::to_string).collect(),
             vcpus,
             memory_mib,
+            backend,
+            writable,
             ports,
             work_max_bytes,
         }),
@@ -1535,7 +1550,7 @@ fn render(config: &Config) -> String {
     out.push_str(&format!(
         "\n[execution]\nprofile = {}\nbackend = {}\n",
         quote(shape::PROFILE),
-        quote(shape::BACKEND)
+        quote(config.backend)
     ));
     out.push_str(&format!(
         "\n[access]\nuid = {id}\ngid = {id}\n",
@@ -1552,7 +1567,7 @@ fn render(config: &Config) -> String {
         "\n[contract.filesystem]\ndefault = \"deny\"\nread = {}\nwrite = {write}\ncreate = {write}\ndeny = {}\n",
         list(&shape::FS_READ),
         list(&shape::FS_DENY),
-        write = list(&shape::FS_WRITE),
+        write = list(config.writable),
     ));
     if shared {
         let outbound: Vec<String> = config

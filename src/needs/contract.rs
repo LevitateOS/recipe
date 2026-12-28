@@ -253,11 +253,18 @@ impl Contract {
     /// by their injected modes (no write bits) together with this deny, which
     /// is a check of the path strings the workload passes, not a complete
     /// barrier against a workload set on defeating it (docs/runtime-limits.md).
-    pub fn render_lists(ports: &[u16]) -> String {
+    ///
+    /// The kernel backend enforces `write` and `create` by path, so the
+    /// places every program may write have to be named for it. The lists'
+    /// entries do not change the digest.
+    pub fn render_lists(ports: &[u16], backend: crate::options::GinuxBackend) -> String {
+        let mut writable = vec![crate::domain::WORK, crate::domain::OUT];
+        if backend == crate::options::GinuxBackend::Kernel {
+            writable.extend(crate::domain::SHARED_WRITABLE);
+        }
+        let writable = format!("[\"{}\"]", writable.join("\", \""));
         let mut out = format!(
-            "\n[contract.filesystem]\ndefault = \"deny\"\nread = [\"/\"]\nwrite = [\"{work}\", \"{out}\"]\ncreate = [\"{work}\", \"{out}\"]\ndeny = [\"{inputs}\"]\n",
-            work = crate::domain::WORK,
-            out = crate::domain::OUT,
+            "\n[contract.filesystem]\ndefault = \"deny\"\nread = [\"/\"]\nwrite = {writable}\ncreate = {writable}\ndeny = [\"{inputs}\"]\n",
             inputs = crate::domain::INPUTS,
         );
         if !ports.is_empty() {
@@ -329,15 +336,16 @@ pub struct Receipt {
 pub fn inspection_config(options: &crate::ExecutionOptions) -> String {
     let outbound = Outbound::declared(options);
     format!(
-        "schema_version = 1\n[instance]\nid = \"recipe-contract\"\nroot = \"local/recipe-contract@sha256:{}\"\ninit = \"{}\"\nargs = []\nenvironment = []\n[resources]\nvcpus = {}\nmemory_mib = {}\n[execution]\nprofile = \"balanced\"\nbackend = \"ptrace-native\"\n[access]\nuid = {}\ngid = {}\n{}{}\n[storage]\nassignments = []\n[devices]\nassignments = []\n{}\n[audit]\nenabled = true\n[failure]\npolicy = \"stop\"\n",
+        "schema_version = 1\n[instance]\nid = \"recipe-contract\"\nroot = \"local/recipe-contract@sha256:{}\"\ninit = \"{}\"\nargs = []\nenvironment = []\n[resources]\nvcpus = {}\nmemory_mib = {}\n[execution]\nprofile = \"balanced\"\nbackend = \"{}\"\n[access]\nuid = {}\ngid = {}\n{}{}\n[storage]\nassignments = []\n[devices]\nassignments = []\n{}\n[audit]\nenabled = true\n[failure]\npolicy = \"stop\"\n",
         "0".repeat(64),
         crate::domain::WORKER,
         options.jobs,
         options.memory_mib,
+        options.ginux_backend,
         crate::domain::UID,
         crate::domain::UID,
         outbound.contract().render(),
-        Contract::render_lists(outbound.ports()),
+        Contract::render_lists(outbound.ports(), options.ginux_backend),
         outbound.network_section(),
     )
 }

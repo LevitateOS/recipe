@@ -279,6 +279,8 @@ impl Retained {
             // The mode that ran enters below: a host run has an identity of
             // its own, and a Ginux run's identity is the one it always was.
             execution: _,
+            // Enters below, for the kernel backend only.
+            ginux_backend,
         } = &options.execution;
         // The executing tools are named by their declared behaviour versions
         // (`crate::identity`); exact identity also names their bytes. The two
@@ -344,6 +346,19 @@ impl Retained {
                 storage_max_objects,
                 storage_max_bytes,
             ))?)
+        };
+        // What the kernel backend ran is kept apart: it answers a few calls
+        // differently. With the default backend the identity is the one it
+        // always was.
+        let identity = match ginux_backend {
+            crate::options::GinuxBackend::Kernel if host_root.is_none() => {
+                Sha256::digest(serde_json::to_vec(&(
+                    "recipe-state-v2-ginux-backend",
+                    hex::encode(identity),
+                    ginux_backend.as_str(),
+                ))?)
+            }
+            _ => identity,
         };
         // The package's folder is written into what a build carries
         // (PREFIX), so a build belongs to the store it was
