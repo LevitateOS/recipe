@@ -262,7 +262,7 @@ impl Contract {
         if backend == crate::options::GinuxBackend::Kernel {
             writable.extend(crate::domain::SHARED_WRITABLE);
         }
-        let writable = serde_json::to_string(&writable).expect("string array");
+        let writable = format!("[\"{}\"]", writable.join("\", \""));
         let mut out = format!(
             "\n[contract.filesystem]\ndefault = \"deny\"\nread = [\"/\"]\nwrite = {writable}\ncreate = {writable}\ndeny = [\"{inputs}\"]\n",
             inputs = crate::domain::INPUTS,
