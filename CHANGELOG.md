@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- GTK programs find the icon of a program installed with `--no-effects`, or when rebuilding the caches failed. They took the old icon cache, which lacks it. A cache whose time cannot be set no longer makes the change fail.
+
 ## [0.5.1] - 2026-12-28
 
 ### Added

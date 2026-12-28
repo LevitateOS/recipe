@@ -244,7 +244,8 @@ profile alone does not run it: no such cache is made from the profile. Its contr
   exit status nonzero, "the system change is written, but rebuilding the root's
   caches ... failed") and does not undo the change. From the moment a change that
   went beyond the profile is written until its effects and library cache have run,
-  the root holds `usr/lib/recipe/effects-due`; the next system change, also one of the
+  the root holds `usr/lib/recipe/effects-due`, and its icon caches are dated 1970, so
+  that GTK reads the icon folders themselves; the next system change, also one of the
   profile alone and one that has nothing to write itself (the same command again),
   and `recover` run them then. When recab
   refuses the write into the other root then, nothing runs, it all stays due, and the

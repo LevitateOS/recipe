@@ -839,3 +839,43 @@ fn build(src, out) {
     assert!(!profile.join("bin/agent").exists());
     assert!(!profile.join("libexec/agent").exists());
 }
+
+/// Until the caches are rebuilt, an icon cache in the root lacks the icons of
+/// the change. GTK passes over one that is older than its theme's folder.
+#[test]
+fn an_icon_cache_that_lacks_a_change_counts_as_outdated() {
+    let fixture = Fixture::new();
+    write_recipe(
+        &fixture.recipes,
+        "icon",
+        r##"const RECIPE_API = 1;
+const NEEDS = #{ outputs: #{ system: "directory" } };
+const PACKAGE = #{ version: "1.0", description: "An icon" };
+fn build(src, out) {
+    mkdir(join_path(out, "usr/share/icons/hicolor/48x48/apps"));
+    write_file(join_path(out, "usr/share/icons/hicolor/48x48/apps/icon.xpm"), "icon\n");
+}
+"##,
+    );
+    let theme = fixture.other.join("usr/share/icons/hicolor");
+    std::fs::create_dir_all(theme.join("48x48/apps")).unwrap();
+    let cache = theme.join("icon-theme.cache");
+    std::fs::write(&cache, "without the icon\n").unwrap();
+    // A theme's cache that is a link is left alone and stops nothing.
+    let linked = fixture.other.join("usr/share/icons/linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink("elsewhere", linked.join("icon-theme.cache")).unwrap();
+    give(&fixture.base);
+    let modified = |path: &Path| path.metadata().unwrap().modified().unwrap();
+    assert!(modified(&cache) >= modified(&theme));
+
+    fixture.run(&["--no-effects", "install", "icon"]);
+    assert!(theme.join("48x48/apps/icon.xpm").exists());
+    assert!(fixture.other.join("usr/lib/recipe/effects-due").exists());
+    assert!(!fixture.other.join("usr/lib/recipe/change.json").exists());
+    assert!(modified(&cache) < modified(&theme));
+    assert_eq!(
+        std::fs::read_to_string(&cache).unwrap(),
+        "without the icon\n"
+    );
+}

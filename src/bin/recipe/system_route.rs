@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -3585,8 +3584,8 @@ fn apply_effects(
     // Nothing is recorded of the caches.
     let records = serde_json::to_value(Records::default())?;
     system::apply(root, None, &payloads, &plan, records)?;
-    date_icon_caches(root, &plan.receipt)?;
     system::written(root, false, plan.affects_library_cache())?;
+    date_icon_caches(root, &plan.receipt);
     let files = plan
         .receipt
         .packages
@@ -3599,22 +3598,15 @@ fn apply_effects(
 /// it is not older than its theme's folder, and putting it in place just
 /// changed that folder, after the cache was made: without this every GTK
 /// program passed it over and read all the theme's folders at each start.
-fn date_icon_caches(root: &Path, receipt: &Receipt) -> Result<()> {
+fn date_icon_caches(root: &Path, receipt: &Receipt) {
     let Some(package) = receipt.packages.get(EFFECTS_PACKAGE) else {
-        return Ok(());
+        return;
     };
     for name in package.files.keys() {
-        if !name.ends_with("/icon-theme.cache") {
-            continue;
+        if name.ends_with("/icon-theme.cache") {
+            system::date_icon_cache(root, Path::new(name), std::time::SystemTime::now());
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(root.join(name))
-            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
-        file.with_context(|| format!("dating the icon cache /{name}"))?;
     }
-    Ok(())
 }
 
 fn report(cli: &Cli, roots: &Roots, booted: &Receipt) -> Result<()> {
