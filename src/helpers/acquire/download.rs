@@ -339,6 +339,10 @@ thread_local! {
     static MIRROR_AGENTS: std::cell::RefCell<Vec<(bool, ureq::Agent)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(super) fn forget_mirror_connections() {
+    MIRROR_AGENTS.with(|pool| pool.borrow_mut().clear());
+}
+
 fn pooled_mirror_agent(https_only: bool) -> Option<ureq::Agent> {
     MIRROR_AGENTS.with(|pool| {
         let mut pool = pool.borrow_mut();

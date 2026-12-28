@@ -19,7 +19,7 @@
 //! out, a TLS handshake or a body cut off, HTTP 408, 425, 429, 500, 502, 503
 //! and 504. A body cut off is continued by the next attempt
 //! (`super::download`); when a continued body got well further, the attempts are
-//! counted anew ([`Fail::Cut`]). Each attempt builds its own HTTP client, so it
+//! counted anew ([`Fail::Cut`]). Each further attempt opens new connections, so it
 //! looks the name up again (inside a Ginux domain the worker resolves names
 //! itself; in a host run the resolver answers from the coordinator's pinned
 //! addresses, which cannot fail transiently, and a refusal there is a
@@ -212,6 +212,9 @@ pub(super) fn retrying_download<T>(
     let mut made = 1;
     loop {
         interrupted().map_err(Failure::Fatal)?;
+        if made > 1 {
+            super::forget_connections();
+        }
         match attempt() {
             Ok(value) => return Ok(value),
             Err(Fail::Fatal(error)) => return Err(Failure::Fatal(error)),
