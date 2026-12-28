@@ -576,12 +576,19 @@ impl Retained {
         current.write_all(&data)?;
         // Two barriers per commit. First the generation (snapshot, record and
         // their directory) and the new pointer's bytes, as one batch: nothing
-        // is renamed before all of it is durable.
-        crate::fsx::sync_files(&[
-            (&pending.path, None),
-            (&record_path, None),
+        // is renamed before all of it is durable. The scope's description,
+        // written without a flush when the run began, goes with them.
+        let scope = self.directory.parent().context("identity has no scope")?;
+        let about = scope.join(SCOPE_ABOUT);
+        let mut files = vec![
+            (pending.path.as_path(), None),
+            (record_path.as_path(), None),
             (current.path(), None),
-        ])?;
+        ];
+        if about.is_file() {
+            files.push((about.as_path(), None));
+        }
+        crate::fsx::sync_files(&files)?;
         crate::fsx::sync_directories(&[pending.directory.path()])?;
         // Preserve every complete previous generation, including if publishing
         // the current pointer fails.
@@ -590,7 +597,6 @@ impl Retained {
         // Then the pointer, plus the identity and scope directories' own
         // entries the first time they hold a commit (otherwise already clean,
         // and their fsync returns without waiting).
-        let scope = self.directory.parent().context("identity has no scope")?;
         let root = scope.parent().context("scope has no state root")?;
         crate::fsx::sync_directories(&[&self.directory, scope, root])?;
         self.current = record;
@@ -883,7 +889,8 @@ fn write_scope_about(scope: &Path, recipe: &Path, destination: &Path) -> Result<
         recipe: recipe.to_owned(),
         destination: destination.to_owned(),
     })?)?;
-    file.as_file().sync_all()?;
+    // Not flushed here, before the run: the first commit in the scope flushes
+    // it with its own files, and until then it describes nothing kept.
     file.persist(path)?;
     Ok(())
 }
