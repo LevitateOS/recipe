@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- GTK programs find the icon of a program installed with `--no-effects`, or when rebuilding the caches failed. They took the old icon cache, which lacks it. A cache whose time cannot be set no longer makes the change fail.
-
 ## [0.5.1] - 2026-12-28
 
 ### Added
@@ -27,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `recab copy` puts back a program and another one it needs in one go, whatever their names. When the program came first by name, what it needs was made a second time and reported as a failure, although it was there; the other root then could not be started until the copy was run again.
+- GTK programs find the icon of a program installed with `--no-effects`, or when rebuilding the caches failed. They took the old icon cache, which lacks it. A cache whose time cannot be set no longer makes the change fail.
 
 ## [0.5.0] - 2026-12-27
 
