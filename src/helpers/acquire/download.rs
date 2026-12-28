@@ -89,15 +89,33 @@ struct Partial {
     validator: Option<(&'static str, String)>,
 }
 
+/// See [`Carry::counted_at`].
+const PROGRESS_SHARE: u64 = 20;
+
 /// What the attempts at one file hand on to the next.
 #[derive(Default)]
 struct Carry {
     partial: Option<Partial>,
-    /// The most bytes of the file any attempt reached: only an attempt that
-    /// got further counts as one that brought new bytes.
-    furthest: u64,
+    /// How far the file was when the attempts were last counted from one.
+    /// They are counted anew when a continued file got another
+    /// 1/[`PROGRESS_SHARE`] further, so at most that many times.
+    counted_at: u64,
+    /// Whether to start again was asked before; see [`start_again`].
+    started_again: bool,
     /// A continued file failed its hash and was downloaded whole once.
     restarted: bool,
+}
+
+/// Whether to start again although `partial` could be continued. Only the
+/// SHA-256 of the complete file shows that a continued part was damaged or of
+/// another version, and then the whole file is needed as well. When the byte
+/// cap has room to start again now, but not for the rest and then the whole
+/// file, start again: once, so a connection that keeps being cut is continued.
+fn start_again(partial: &Partial, carry: &mut Carry) -> bool {
+    let rest = partial.total - partial.have;
+    !std::mem::replace(&mut carry.started_again, true)
+        && super::net::fits(partial.total)
+        && !super::net::fits(rest.saturating_add(partial.total))
 }
 
 /// The headers that ask for the rest of `partial`.
@@ -151,7 +169,8 @@ fn attempt(
     send: impl Fn(&[(&'static str, String)]) -> Result<ureq::Response, Fail>,
     whole: impl Fn(ureq::Response, &mut Carry) -> Result<u64, Fail>,
 ) -> Result<u64, Fail> {
-    if let Some(partial) = carry.partial.take() {
+    let partial = carry.partial.take();
+    if let Some(partial) = partial.filter(|partial| !start_again(partial, carry)) {
         match send(&range_headers(Some(&partial))) {
             Ok(response) if continues(&response, &partial) => {
                 let filename = dest.file_name().unwrap_or_default().to_string_lossy();
@@ -162,7 +181,6 @@ fn attempt(
                 ) {
                     Err(fail) if is_hash_failure(&fail) && !carry.restarted => {
                         carry.restarted = true;
-                        carry.furthest = 0;
                         output::warning(&format!(
                             "{filename}: the continued download does not match its SHA-256; \
                              downloading it whole"
@@ -622,6 +640,7 @@ fn save_response_with_prefix(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut validator = validator(&response);
+        let continued = matches!(start, Start::Partial(_));
         // Hashed while writing (resume prefix included), so the staged
         // file is not read back for verification below.
         let (mut file, mut hasher, mut total_bytes, prefix) = match start {
@@ -705,8 +724,16 @@ fn save_response_with_prefix(
             if total_bytes == 0 || total_bytes >= total {
                 return Err(fail);
             }
-            let further = total_bytes > carry.furthest;
-            carry.furthest = carry.furthest.max(total_bytes);
+            // A start from zero is never progress: a server that cannot
+            // continue would use up the byte cap.
+            let further = continued
+                && total_bytes
+                    >= carry
+                        .counted_at
+                        .saturating_add(total.div_ceil(PROGRESS_SHARE));
+            if further || !continued {
+                carry.counted_at = carry.counted_at.max(total_bytes);
+            }
             let reason = format!("{reason} after {total_bytes} of {total} bytes");
             carry.partial = Some(Partial {
                 file,

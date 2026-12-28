@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A file whose connection is cut while it downloads is continued from the bytes that arrived, within the same run, instead of starting again from zero and then failing on the network byte limit. The attempts are counted anew when new bytes had arrived. The SHA-256 of the complete file still decides.
+- A file whose connection is cut while it downloads is continued from the bytes that arrived, within the same run, instead of starting again from zero and then failing on the network byte limit. The attempts are counted anew each time a continued file got another twentieth of its size further. A cut early in a file, which leaves room under the limit to start again, still starts it again once. The SHA-256 of the complete file still decides.
 - `recipe list`, `snapshot` and `source list` no longer compile a recipe again for every program that needs it. The answers are the same.
 
 ### Fixed
