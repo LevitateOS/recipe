@@ -225,6 +225,11 @@ fn read_rpm_payload<R: Read + 'static>(
                     }
                     set = sets.remove(&key).unwrap_or_default();
                 }
+                // The time the package gives it: Python takes a compiled module
+                // (.pyc) only when its source has the time recorded in it, and
+                // without that compiled every module again at each start.
+                let modified = std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(u64::from(item.modified));
                 let mut data = cpio.data();
                 let (first_rel, first_name, first_index, first_mode) = set[0].clone();
                 apply_member(
@@ -239,6 +244,7 @@ fn read_rpm_payload<R: Read + 'static>(
                         let mut file = File::create(dest)?;
                         std::io::copy(&mut data, &mut file)?;
                         file.set_permissions(fs::Permissions::from_mode(mode))?;
+                        file.set_modified(modified)?;
                         Ok(())
                     },
                 )?;

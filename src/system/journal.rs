@@ -934,6 +934,7 @@ fn put_file_with_digest(
         Some(hex::encode(hash.finalize())) == entry.sha256,
         "{name} changed after the recipe published it"
     );
+    output.set_modified(input.metadata()?.modified()?)?;
     dress_open(std::os::fd::AsFd::as_fd(&output), temp, entry)
 }
 
@@ -1202,7 +1203,30 @@ pub(super) fn apply(
     write_journal(&journal_path, &journal)?;
     step("committing");
     commit(root, &plan, &layout, &journal_path)?;
+    date_unchanged_modules(root, payloads, &plan);
     Ok(made)
+}
+
+/// Give the Python modules that stay as they are the time their new package
+/// has for them. Its compiled copy (.pyc) records that time, and Python passes
+/// a copy over whose module has another one. Not journalled and no error: a
+/// module with its old time works, and only starts slower.
+fn date_unchanged_modules(root: &Path, payloads: &[Payload], plan: &Plan) {
+    let sources = sources(payloads);
+    for name in plan.untouched.iter().filter(|name| name.ends_with(".py")) {
+        let Some((payload, from)) = sources.get(name.as_str()) else {
+            continue;
+        };
+        let _ = (|| -> Result<()> {
+            let wanted = fs::symlink_metadata(payload.root.join(from))?;
+            let path = confined(root, name, false)?;
+            let found = fs::symlink_metadata(&path)?;
+            if wanted.is_file() && found.is_file() && wanted.mtime() != found.mtime() {
+                fs::File::open(&path)?.set_modified(wanted.modified()?)?;
+            }
+            Ok(())
+        })();
+    }
 }
 
 /// The caller has recorded the change that is written in the root at `root`
