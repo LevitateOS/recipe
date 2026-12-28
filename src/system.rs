@@ -18,8 +18,8 @@ pub const RECEIPT: &str = "usr/lib/recipe/system.json";
 mod journal;
 pub use journal::{
     EFFECTS_DUE, JOURNAL, LDCONFIG_DUE, MODES_CHECKED, Record as RecoveredRecord, Recovered,
-    describe as describe_change, effects_due, effects_ran, ldconfig_due, ldconfig_ran,
-    mark_effects_due, mark_ldconfig_due, mark_modes_checked, modes_checked,
+    date_icon_cache, describe as describe_change, effects_due, effects_ran, ldconfig_due,
+    ldconfig_ran, mark_effects_due, mark_ldconfig_due, mark_modes_checked, modes_checked,
     pending as pending_change, pending_line as pending_change_line, recover, size,
     skip_space_check, written,
 };

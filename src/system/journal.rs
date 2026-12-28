@@ -1271,7 +1271,37 @@ pub fn mark_modes_checked(root: &Path) -> Result<()> {
 
 /// The caches of the root at `root` are to be rebuilt, until [`effects_ran`].
 pub fn mark_effects_due(root: &Path) -> Result<()> {
-    mark(root, EFFECTS_DUE)
+    mark(root, EFFECTS_DUE)?;
+    // GTK reads the folders of a theme whose cache is older than its folder,
+    // so it finds the icons that the caches lack until then.
+    if let Ok(themes) = fs::read_dir(root.join("usr/share/icons")) {
+        for theme in themes.flatten() {
+            let theme = Path::new("usr/share/icons").join(theme.file_name());
+            date_icon_cache(root, &theme.join("icon-theme.cache"), std::time::UNIX_EPOCH);
+        }
+    }
+    Ok(())
+}
+
+/// Give the icon cache `relative` of the root at `root` the time `when`, if
+/// it is there. No error: a program finds its icons either way, or the next
+/// change dates the cache again.
+pub fn date_icon_cache(root: &Path, relative: &Path, when: std::time::SystemTime) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dated = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join(relative))
+        .and_then(|file| file.set_modified(when));
+    match dated {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "recipe: warning: dating the icon cache /{}: {error}",
+                relative.display()
+            );
+        }
+        _ => {}
+    }
 }
 
 /// Whether the caches of the root at `root` lack a change that is in it.
