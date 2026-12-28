@@ -788,7 +788,9 @@ is not capped and Recipe says so once.
 What enforces the limits of a run in Ginux; default ptrace-native. kernel is
 experimental: the Linux kernel enforces them by itself, which is several times
 faster for work on many files. It needs a Ginux that has it and Linux 6.12, and
-is refused otherwise. Results of the two are kept apart.
+is refused otherwise. A program may then write only under /work, /out, /tmp and
+/dev/shm; with ptrace-native it can also write elsewhere in the run's own
+throwaway root. Results of the two are kept apart.
 .TP
 .B --work-overcommit
 Start the run even when its work space does not fit in the free space beside the
