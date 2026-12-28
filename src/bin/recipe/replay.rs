@@ -91,11 +91,16 @@ pub(super) fn replay(cli: &Cli, receipt: &Path, plan: &Path) -> Result<()> {
     let mut items = Vec::new();
     let mut produced = held.clone();
     for name in &plan.put_back {
-        if check_stop(cli).is_err() {
-            outcomes.not_begun(name);
+        // Skipped too: one an earlier program brought as what it needs. The
+        // write reports it, so a stop does not.
+        if holds(&held, &recorded, name)
+            || (holds(&produced, &recorded, name)
+                && produced.packages[name].version == recorded.packages[name].version)
+        {
             continue;
         }
-        if holds(&held, &recorded, name) {
+        if check_stop(cli).is_err() {
+            outcomes.not_begun(name);
             continue;
         }
         match produce_recorded(cli, &site, &recorded, &held, &produced, name) {
@@ -107,7 +112,16 @@ pub(super) fn replay(cli: &Cli, receipt: &Path, plan: &Path) -> Result<()> {
         }
     }
     if !items.is_empty() {
-        let names: Vec<String> = items.iter().map(|item| item.named.clone()).collect();
+        let names: Vec<&String> = plan
+            .put_back
+            .iter()
+            .filter(|name| {
+                items
+                    .iter()
+                    .flat_map(|item| &item.payloads)
+                    .any(|payload| payload.package.name == **name)
+            })
+            .collect();
         let old = with_own_config(&held, site.root, &recorded, &items);
         // One write for all: a file may have moved from one to another.
         match write_produced_batch(cli, &site, &old, items) {

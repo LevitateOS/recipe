@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-28
+
 ### Added
 
 - `--ginux-backend kernel` runs a recipe in Ginux with the limits enforced by the Linux kernel. It is experimental, off by default, and needs a Ginux that has this backend.
@@ -17,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a build or install in Ginux, Recipe takes only the outputs out of the run, not the whole `/work` with its unpacked sources and object files. A result kept for a later install or for the recipe that needs it no longer holds `/work` either, in Ginux and on the host. `recipe download` and `--keep` keep it as before, and the storage bounds still count it.
 - Installing a program for a user is faster on a disk with a write cache. Every file is still flushed on its own before the program becomes active, but the flushes now wait together instead of one after another: about 400 instead of 2,000 for a program of 1,000 files.
 - After a system change, the icon caches it rebuilt are used. They were dated before the folder they were put in, so GTK programs, such as Firefox, passed them over and read every folder of the icon theme at each start.
+
+### Fixed
+
+- `recab copy` puts back a program and another one it needs in one go, whatever their names. When the program came first by name, what it needs was made a second time and reported as a failure, although it was there; the other root then could not be started until the copy was run again.
 
 ## [0.5.0] - 2026-12-27
 
