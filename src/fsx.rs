@@ -540,8 +540,9 @@ const SYNC_CHUNK: usize = 512;
 /// does not lengthen the wait. Per chunk, every file's final mode (if given)
 /// is applied and its writeback started before any wait, then all data is
 /// awaited, and only then is each file fsynced: the first fsync commits the
-/// journal for the whole chunk and the rest find nothing left to commit. A
-/// file left unreadable to its owner by its mode is still synced.
+/// journal for the whole chunk and the rest find nothing left to commit
+/// ([`fsync_each`]). A file left unreadable to its owner by its mode is still
+/// synced.
 pub fn sync_files(files: &[(&Path, Option<u32>)]) -> Result<()> {
     for chunk in files.chunks(SYNC_CHUNK) {
         let opened = chunk
@@ -573,11 +574,36 @@ pub fn sync_files(files: &[(&Path, Option<u32>)]) -> Result<()> {
                 );
             }
         }
-        for file in &opened {
-            file.sync_all()?;
-        }
+        fsync_each(&opened)?;
     }
     Ok(())
+}
+
+/// fsyncs waited for at once by [`fsync_each`].
+const FSYNC_THREADS: usize = 64;
+
+/// fsync every one of these files, up to [`FSYNC_THREADS`] at once. On XFS
+/// and ext4 an fsync that finds nothing left to commit still sends the disk a
+/// cache flush and waits for it, one after another in a plain loop; the kernel
+/// joins those that wait together. The threads only wait, so their number has
+/// nothing to do with CPU cores. Ok only after every fsync succeeded; the
+/// caller's thread works too, so it does them all where no other can start.
+fn fsync_each(files: &[File]) -> std::io::Result<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            file.sync_all()?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (1..files.len().min(FSYNC_THREADS))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        threads.into_iter().fold(work(), |result, thread| {
+            result.and(thread.join().expect("the fsync thread panicked"))
+        })
+    })
 }
 
 /// Make a new tree's directories durable, each given children before
