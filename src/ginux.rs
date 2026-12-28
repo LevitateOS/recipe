@@ -841,11 +841,14 @@ impl WorkSpace {
 
     /// Whether everything in the layer (`/work`, `/out`, the injected inputs
     /// and the file system's own tables) fits the storage bounds of the
-    /// archive taken out of a run, without looking at a single file. Ext4
-    /// makes one inode per 16 KiB; a layer made with fewer counts as fuller
-    /// than it is, which only means that the files are looked at.
+    /// archive taken out of a run, without looking at a single file. Of a
+    /// layer under 512 MiB this is never sure: `mkfs.ext4` makes one inode
+    /// per 4 KiB there, and one per 16 KiB from that size on. A layer made
+    /// with fewer counts as fuller than it is. Both only mean that the files
+    /// are looked at.
     pub(crate) fn surely_within(&self, execution: &crate::ExecutionOptions) -> bool {
-        self.max_bytes.saturating_sub(self.free_bytes) <= execution.storage_byte_bound()
+        self.max_bytes >= 512 << 20
+            && self.max_bytes.saturating_sub(self.free_bytes) <= execution.storage_byte_bound()
             && (self.max_bytes / 16384)
                 .checked_sub(self.free_inodes)
                 .is_some_and(|used| used <= execution.storage_max_objects)
