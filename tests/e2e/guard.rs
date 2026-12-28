@@ -56,13 +56,13 @@ fn guard_bin() -> std::path::PathBuf {
 /// with the build-base digest Recipe pins, and keeps a copy of the second.
 /// The pinned digest is read from Recipe itself: a first run answers with a
 /// digest no pin has and Recipe's refusal names the one it expects.
-fn rendered_config(dir: &Path, recipes: &Path) -> String {
+fn rendered_config(dir: &Path, recipes: &Path, backend: &str) -> String {
     write_recipe(
         recipes,
         "guarded",
         "const RECIPE_API = 1;\nconst NEEDS = #{};\nfn build(src, out) {}\n",
     );
-    let capture = dir.join("captured-config.toml");
+    let capture = dir.join(format!("captured-config-{backend}.toml"));
     let cli = dir.join("ginux-capture");
     std::fs::write(
         &cli,
@@ -93,6 +93,8 @@ fn rendered_config(dir: &Path, recipes: &Path) -> String {
                 "guarded",
                 "--execution",
                 "ginux",
+                "--ginux-backend",
+                backend,
                 "--recipes-path",
             ])
             .arg(recipes)
@@ -177,7 +179,7 @@ fn set_line(text: &str, section: &str, key: &str, line: &str) -> String {
 #[test]
 fn the_guard_accepts_the_config_recipe_renders_and_refuses_each_widening_of_it() {
     let (dir, recipes) = create_test_env();
-    let config = rendered_config(dir.path(), &recipes);
+    let config = rendered_config(dir.path(), &recipes, "ptrace-native");
     assert!(config.contains("[instance]"), "{config}");
     // `instance.id` is the invocation id `<recipe>-<unix millis>-<pid>`.
     let id = config
@@ -341,7 +343,26 @@ fn the_guard_accepts_the_config_recipe_renders_and_refuses_each_widening_of_it()
     let unsorted = shared("[\"tcp:443\",\"tcp:80\"]");
     let repeated = shared("[\"tcp:443\",\"tcp:443\"]");
     let udp = shared("[\"udp:53\"]");
+    // `--ginux-backend kernel` differs in the backend and in what may be
+    // written, and only the two together are Recipe's.
+    let kernel = rendered_config(dir.path(), &recipes, "kernel");
+    let line = |text: &str, start: &str| -> String {
+        let found = text.lines().find(|line| line.starts_with(start));
+        found.unwrap_or_else(|| panic!("no {start}")).to_owned()
+    };
+    let (traced_write, kernel_write) = (line(&config, "write = "), line(&kernel, "write = "));
+    assert_ne!(traced_write, kernel_write);
+    let (code, stderr) = check_config(dir.path(), "kernel.toml", &kernel);
+    assert_eq!(code, 0, "the guard refused the kernel config: {stderr}");
+    let kernel_narrow = mutate(&kernel, &kernel_write, &traced_write);
+    let traced_wide = mutate(&config, &traced_write, &kernel_write);
+    let kernel_root = mutate(&kernel, &kernel_write, "write = [\"/\"]");
+    let kernel_no_input_deny = mutate(&kernel, "deny = [\"/inputs\"]\n", "");
     for (name, text) in [
+        ("kernel-narrow", &kernel_narrow),
+        ("traced-wide", &traced_wide),
+        ("kernel-write-root", &kernel_root),
+        ("kernel-no-input-deny", &kernel_no_input_deny),
         ("forward", &network),
         ("hook", &hook),
         ("init-binary", &foreign_init),
@@ -756,7 +777,7 @@ fn trusted_location(dir: &Path) -> bool {
 #[test]
 fn the_guard_checks_the_image_against_the_root_owned_allowlist() {
     let (dir, recipes) = create_test_env();
-    let config_text = rendered_config(dir.path(), &recipes);
+    let config_text = rendered_config(dir.path(), &recipes, "ptrace-native");
     let config = dir.path().join("config.toml");
     std::fs::write(&config, &config_text).unwrap();
     let other = set_line(
