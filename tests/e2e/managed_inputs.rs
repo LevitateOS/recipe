@@ -1446,7 +1446,7 @@ fn build(src, out) { write_file(out, "valid"); }
     ] {
         // Run the real instance and worker, let the real `extract` write its
         // archive, then replace that archive with one that keeps the real
-        // `work/.recipe-result.json` member (so the coordinator reads the
+        // `work/.recipe/result.json` member (so the coordinator reads the
         // genuine result first) and adds the malformed entries after it. The
         // run then reaches the publication check. This is not a protocol stub.
         let wrapper = ginux_wrapper(
@@ -1461,7 +1461,7 @@ if code: sys.exit(code)
 path = option('--output')
 kind = {kind:?}
 with tarfile.open(path) as genuine:
-    result_info = genuine.getmember('work/.recipe-result.json')
+    result_info = genuine.getmember('work/.recipe/result.json')
     result_bytes = genuine.extractfile(result_info).read()
 with tarfile.open(path, 'w') as archive:
     archive.addfile(result_info, io.BytesIO(result_bytes))

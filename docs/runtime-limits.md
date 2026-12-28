@@ -40,7 +40,11 @@ not limit.
   below are then all there is. What else holds: the archive taken out of the instance
   (`ginux extract --max-bytes/--max-members`) is bounded by the recipe's
   `NEEDS.storage_max_bytes` and `storage_max_objects`, and an output over them
-  fails the run with the storage message **after the fact**; and Recipe's own
+  fails the run with the storage message **after the fact**. `/work` counts
+  with it; where it is not kept, the space and files used in the work image
+  are what is counted, so a file with holes in `/work` counts for what it
+  takes, and only a run whose image is fuller than the bounds is looked at
+  file by file; and Recipe's own
   free-space watchdog (not Ginux's) cancels a run (category `storage`, "the
   host disk is nearly full") when the free space of the state root's file
   system drops below `max(2 GiB, 5 %)`. The watchdog bounds the damage, not

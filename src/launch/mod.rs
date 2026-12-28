@@ -258,6 +258,7 @@ fn run_domain_inner(
         restore,
         restore_path: &restore_path,
         export_path: &export_path,
+        keep_work: keeps_work(run),
         timeout,
         progress: &mut progress,
     });
@@ -297,6 +298,15 @@ fn run_domain_inner(
         log_total_bytes: outcome.log.total_bytes,
         log_discarded_bytes: outcome.log.discarded_bytes,
     })
+}
+
+/// Whether a run's `/work` stays with what it keeps: the downloads of
+/// `recipe download`, and the build material of a program with the keep
+/// option. A result kept for a later install or for the recipe that needs it
+/// is only ever read for its outputs.
+pub(crate) fn keeps_work(run: &Invocation<'_>) -> bool {
+    run.operation == crate::worker::records::Operation::Download
+        || run.finish.is_some_and(|finish| finish.keep)
 }
 
 /// The request record of one run (`crate::worker::records::WorkerRequest`),

@@ -19,6 +19,27 @@ thread_local! {
         const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
+/// Wait until `child` ends, `longest` at most: a caller that also looks at a
+/// deadline or a cancellation between two waits notices the end at once
+/// instead of at its next look. Without pidfds (Linux before 5.3) it sleeps.
+pub(crate) fn wait_for_end(child: &std::process::Child, longest: Duration) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    const SYS_PIDFD_OPEN: libc::c_long = 434;
+    let fd = unsafe { libc::syscall(SYS_PIDFD_OPEN, child.id() as libc::pid_t, 0) };
+    if fd < 0 {
+        std::thread::sleep(longest);
+        return;
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // A signal ends the wait early: the caller looks again.
+    unsafe { libc::poll(&mut poll, 1, longest.as_millis() as i32) };
+}
+
 /// Restores the executing thread's previous environment overlay on drop.
 /// Guards nest: drop them in reverse order of creation.
 pub(crate) struct EnvironmentGuard(BTreeMap<OsString, OsString>);

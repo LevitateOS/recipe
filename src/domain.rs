@@ -39,9 +39,14 @@ macro_rules! work_root {
         "/work"
     };
 }
+macro_rules! result_folder {
+    () => {
+        ".recipe"
+    };
+}
 macro_rules! result_name {
     () => {
-        ".recipe-result.json"
+        "result.json"
     };
 }
 
@@ -119,23 +124,34 @@ pub const OUT: &str = "/out";
 /// them named (`crate::options::GinuxBackend::Kernel`). Never published.
 pub const SHARED_WRITABLE: [&str; 2] = ["/tmp", "/dev/shm"];
 /// Every writable directory the domain gets, parents first.
-pub const WRITABLE_DIRS: [&str; 5] = [WORK, BUILD, TOOLS, TMP, OUT];
+pub const WRITABLE_DIRS: [&str; 6] = [WORK, BUILD, TOOLS, TMP, RESULT_DIR, OUT];
 /// Top-level names of the writable trees, as they appear in the export archive.
 pub const WRITABLE_ROOTS: [&str; 2] = ["work", "out"];
+/// Folder of the result file, with nothing else in it: Ginux hands back
+/// folders, not files, so a run whose [`WORK`] is not kept can be asked for
+/// this one alone (`crate::launch::lifecycle`).
+pub const RESULT_DIR: &str = concat!(work_root!(), "/", result_folder!());
 /// Domain path of the result file (`crate::worker::records::WorkerResult`).
-/// It is in [`WORK`], a writable tree the coordinator reads back after the
+/// It is below [`WORK`], a writable tree the coordinator reads back after the
 /// run (the export archive of a Ginux run, the run directory of a host run),
 /// and never an output: outputs are `/out/NAME`, and a name with a `.` is
 /// not a valid output name ([`valid_name`]).
-pub const RESULT: &str = concat!(work_root!(), "/", result_name!());
-/// The result file's name in [`WORK`].
+pub const RESULT: &str = concat!(work_root!(), "/", result_folder!(), "/", result_name!());
+/// The result file's name in [`RESULT_DIR`].
 pub const RESULT_NAME: &str = result_name!();
 /// Where the worker writes the result before renaming it to [`RESULT`] (the
 /// same directory, so the rename is atomic).
-pub const RESULT_STAGING: &str = concat!(work_root!(), "/", result_name!(), ".partial");
+pub const RESULT_STAGING: &str = concat!(
+    work_root!(),
+    "/",
+    result_folder!(),
+    "/",
+    result_name!(),
+    ".partial"
+);
 /// The result file as a member of the export archive (relative to the
 /// domain root, below one of [`WRITABLE_ROOTS`]).
-pub const RESULT_MEMBER: &str = concat!("work/", result_name!());
+pub const RESULT_MEMBER: &str = concat!("work/", result_folder!(), "/", result_name!());
 /// Upper bound on the result file.
 pub const MAX_RESULT_BYTES: u64 = 4 * 1024 * 1024;
 /// Space the worker reserves for the result file before any recipe code

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `--ginux-backend kernel` runs a recipe in Ginux with the limits enforced by the Linux kernel. It is experimental, off by default, and needs a Ginux that has this backend.
 
+### Changed
+
+- After a build or install in Ginux, Recipe takes only the outputs out of the run, not the whole `/work` with its unpacked sources and object files. A result kept for a later install or for the recipe that needs it no longer holds `/work` either, in Ginux and on the host. `recipe download` and `--keep` keep it as before, and the storage bounds still count it.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
