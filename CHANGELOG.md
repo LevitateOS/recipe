@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- After a build or install in Ginux, Recipe takes only the outputs out of the run, not the whole `/work` with its unpacked sources and object files. A result kept for a later install or for the recipe that needs it no longer holds `/work` either, in Ginux and on the host. `recipe download` and `--keep` keep it as before, and the storage bounds still count it.
 - Installing a program for a user is faster on a disk with a write cache. Every file is still flushed on its own before the program becomes active, but the flushes now wait together instead of one after another: about 400 instead of 2,000 for a program of 1,000 files.
 
 ## [0.5.0] - 2026-12-27

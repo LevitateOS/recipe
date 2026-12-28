@@ -722,13 +722,14 @@ pub(crate) fn result_from_tree(
     invocation: &str,
 ) -> std::result::Result<WorkerResult, String> {
     let open = || -> std::io::Result<std::fs::File> {
-        let root = crate::fsx::open_dir(root)?;
-        let work = crate::fsx::open_dir_at(
-            root.as_fd(),
-            &crate::fsx::cstring(crate::domain::WORK.trim_start_matches('/').as_bytes())?,
-        )?;
+        // One folder at a time: none on the way may be a link.
+        let mut folder = crate::fsx::open_dir(root)?;
+        for name in crate::domain::RESULT_DIR.trim_start_matches('/').split('/') {
+            folder =
+                crate::fsx::open_dir_at(folder.as_fd(), &crate::fsx::cstring(name.as_bytes())?)?;
+        }
         crate::fsx::open_regular_at(
-            work.as_fd(),
+            folder.as_fd(),
             &crate::fsx::cstring(crate::domain::RESULT_NAME.as_bytes())?,
         )
     };
@@ -773,7 +774,7 @@ pub(crate) fn reap_launcher(child: &mut Child, mut deadline: Instant) -> Result<
                 return Ok(status.code());
             }
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(delay);
+                crate::process::wait_for_end(child, delay);
                 delay = (delay * 2).min(Duration::from_millis(25));
             }
             result => {

@@ -414,19 +414,22 @@ fn run_inner(
         // When an install will immediately discard retained state (`!finish.keep`),
         // skip archiving `/work` + `/out` into an ephemeral `files.tar`: move
         // `out` directly into publication via `can_move` when on the same FS.
+        // A result that stays is kept without `/work`, unless that is to stay.
         let keep_retained = retained.is_some() && !invocation.finish.is_some_and(|f| !f.keep);
-        let in_out = !keep_retained
+        let in_out = !crate::launch::keeps_work(invocation)
             && result
                 .outputs
                 .values()
                 .all(|path| path.starts_with(&format!("{}/", crate::domain::OUT)));
         let tree = crate::publication::can_move(&root, &result.outputs, state_dir)
             .then_some(root.as_path());
-        if tree.is_some() && !keep_retained {
+        // The bounds count `work` too where it is not archived.
+        if (tree.is_some() && !keep_retained) || (in_out && keep_retained) {
             check_storage(&root, &options.execution).map_err(|error| {
                 Category::Storage.wrap(error, "cannot archive the run's outputs")
             })?;
-        } else {
+        }
+        if tree.is_none() || keep_retained {
             let tops: &[&str] = if in_out {
                 &["out"]
             } else {

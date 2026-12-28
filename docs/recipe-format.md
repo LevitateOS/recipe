@@ -988,12 +988,15 @@ leaves the setting on, so the next install keeps again.
   - A host run moves its outputs from the run's directory into publication
     where that directory and the state root share a disk. When the result is
     to stay (`build`, a needed recipe, `install --keep`) it first archives the
-    run's `work` and `out` as the kept result, so the result's bytes are on
-    disk twice until cleanup deletes it. An `install` that does not keep, and
+    run's `out` as the kept result (with `--keep` its `work` too), so the
+    result's bytes are on disk twice until cleanup deletes it. An `install` that does not keep, and
     a run without kept records, keeps no archive.
-  - A Ginux run hands back one archive of its `/work` and `/out`
-    (`ginux extract`, bounded by `storage_max_bytes` and `storage_max_objects`),
-    and its outputs are unpacked from that archive. While the run lives, its
+  - A Ginux run hands back one archive (`ginux extract`, bounded by
+    `storage_max_bytes` and `storage_max_objects`), and its outputs are
+    unpacked from that archive. It holds `/out`. `/work` is in it for
+    `recipe download` and with `--keep`, and also when the run's work layer is
+    fuller than the two bounds, which count `/work` and `/out` together, so
+    that a run over them fails. While the run lives, its
     files are on the host disk in the instance root; Recipe deletes the
     instance when the run ends. Until cleanup deletes the kept result (or,
     without kept records, until the run ends) the result's bytes are on disk

@@ -42,8 +42,9 @@
 //!   helper appends to the CLI's standard error after a marker line on every
 //!   outcome, becomes the invocation's supervisor log
 //!   ([`super::worker_io::split_cli_log`]).
-//! - Only a workload that exited has a result: `/work` and `/out` are
-//!   extracted into the export archive, the worker's result file is read
+//! - Only a workload that exited has a result: `/out` and the worker's result
+//!   file (all of `/work` with it where the run's `/work` is kept,
+//!   or may be over the storage bounds) are extracted into the export archive, the result is read
 //!   from it and must agree with the outcome. No valid result is classified
 //!   from the outcome and the CLI's exit.
 //! - An interrupted run keeps nothing of its own: the next run of the step
@@ -63,8 +64,10 @@ use crate::inputs::PreparedInvocation;
 use crate::invocation_log::{CLI_LOG, INSTANCE_RECORD};
 use crate::worker::records::{WorkerRequest, WorkerResult};
 
-/// The directories extracted after a run.
-const EXTRACTED: [&str; 2] = [crate::domain::WORK, crate::domain::OUT];
+/// All a run may have written.
+const EVERYTHING: [&str; 2] = [crate::domain::WORK, crate::domain::OUT];
+/// What the coordinator reads of a run whose `/work` nobody keeps.
+const RESULTS: [&str; 2] = [crate::domain::RESULT_DIR, crate::domain::OUT];
 /// Slack on the injection bounds over what the tar holds.
 const INJECT_SLACK_BYTES: u64 = 1 << 20;
 const INJECT_SLACK_MEMBERS: u64 = 64;
@@ -88,6 +91,9 @@ pub(crate) struct LaunchSpec<'a> {
     pub restore_path: &'a Path,
     /// Where `extract` writes the export archive (`work`, `out`).
     pub export_path: &'a Path,
+    /// Whether the run's `/work` is kept too: downloads for later runs, or
+    /// material the user asked to keep.
+    pub keep_work: bool,
     /// The output timeout (`super::worker_io::output_timeout`).
     pub timeout: Duration,
     pub progress: &'a mut Option<crate::progress_file::ProgressFile>,
@@ -117,6 +123,7 @@ pub(crate) fn run(spec: LaunchSpec<'_>) -> Result<RunOutcome> {
         restore,
         restore_path,
         export_path,
+        keep_work,
         timeout,
         progress,
     } = spec;
@@ -347,7 +354,24 @@ pub(crate) fn run(spec: LaunchSpec<'_>) -> Result<RunOutcome> {
             ));
         }
 
-        extract(ginux, name, export_path, &execution, budget)?;
+        // Without `/work` only where the work layer shows that all of it is
+        // within the storage bounds; elsewhere the extraction below decides,
+        // as it does whenever the short one does not succeed.
+        let results_only = !keep_work
+            && work.is_some_and(|work| work.surely_within(&execution))
+            && ginux
+                .extract(
+                    name,
+                    export_path,
+                    execution.archive_bound(),
+                    execution.storage_max_objects.saturating_mul(3),
+                    &RESULTS,
+                    budget,
+                )?
+                .ok();
+        if !results_only {
+            extract(ginux, name, export_path, &execution, budget)?;
+        }
         let result = match worker_io::result_from_archive(export_path, &invocation, &execution) {
             Ok(result) => result,
             Err(reason) => {
@@ -507,7 +531,7 @@ fn extract(
             export_path,
             execution.archive_bound(),
             max_members,
-            &EXTRACTED,
+            &EVERYTHING,
             budget,
         )?;
         match call.code {

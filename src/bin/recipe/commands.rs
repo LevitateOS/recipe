@@ -488,13 +488,13 @@ fn run(cli: Cli) -> Result<()> {
                 .name()
                 .to_owned();
             let choice = keep.choice();
-            remember_keep(engine_options.state_dir, &name, choice)?;
+            let keep = remember_keep(engine_options.state_dir, &name, choice)?;
             let freed = if choice == Some(false) && receipt.is_some() {
                 delete_material(&recipe_path, recipes_path, &engine_options)?
             } else {
                 0
             };
-            let engine = create_engine(&recipe_path, &engine_options)?;
+            let engine = create_engine(&recipe_path, &engine_options)?.with_keep(keep);
             let mut result = engine.build(&recipe_path)?;
             let state = if receipt.is_some() {
                 State::Installed

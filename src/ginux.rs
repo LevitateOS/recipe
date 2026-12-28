@@ -697,7 +697,7 @@ impl Ginux {
                 stopped = Some(format!("it did not finish within {}s", deadline.as_secs()));
                 break stop_group(&mut child, Duration::from_secs(10));
             }
-            std::thread::sleep(delay);
+            crate::process::wait_for_end(&child, delay);
             delay = (delay * 2).min(Duration::from_millis(25));
         };
         let stdout = stdout.join().unwrap_or_default();
@@ -839,6 +839,21 @@ impl WorkSpace {
             || self.free_inodes < Self::FULL_INODES
     }
 
+    /// Whether everything in the layer (`/work`, `/out`, the injected inputs
+    /// and the file system's own tables) fits the storage bounds of the
+    /// archive taken out of a run, without looking at a single file. Of a
+    /// layer under 512 MiB this is never sure: `mkfs.ext4` makes one inode
+    /// per 4 KiB there, and one per 16 KiB from that size on. A layer made
+    /// with fewer counts as fuller than it is. Both only mean that the files
+    /// are looked at.
+    pub(crate) fn surely_within(&self, execution: &crate::ExecutionOptions) -> bool {
+        self.max_bytes >= 512 << 20
+            && self.max_bytes.saturating_sub(self.free_bytes) <= execution.storage_byte_bound()
+            && (self.max_bytes / 16384)
+                .checked_sub(self.free_inodes)
+                .is_some_and(|used| used <= execution.storage_max_objects)
+    }
+
     /// The free space of the disk, not the cap, set the layer's size.
     pub(crate) fn clamped(&self) -> bool {
         self.max_bytes < self.requested_bytes
@@ -952,7 +967,7 @@ pub(crate) fn stop_group(child: &mut Child, grace: Duration) -> Option<ExitStatu
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) if Instant::now() < end => {
-                std::thread::sleep(delay);
+                crate::process::wait_for_end(child, delay);
                 delay = (delay * 2).min(Duration::from_millis(25));
             }
             _ => {

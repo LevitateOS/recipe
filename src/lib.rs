@@ -331,9 +331,20 @@ impl RecipeEngine {
     /// Build a recipe: its dependencies, the download step where it is
     /// missing and the build step, unless a kept result with the current
     /// identity exists. The result is kept, not published (`outputs` is
-    /// empty).
+    /// empty), with the build material if this engine keeps
+    /// ([`Self::with_keep`]).
     pub fn build(&self, recipe_path: &Path) -> Result<serde_json::Value> {
-        self.invoke(worker::records::Operation::Build, recipe_path)
+        // Without keep there is no `Finish`: one that does not keep would
+        // drop the result.
+        let finish = launch::Finish {
+            keep: true,
+            activate: None,
+        };
+        self.invoke_with(
+            worker::records::Operation::Build,
+            recipe_path,
+            self.keep.then_some(&finish),
+        )
     }
 
     /// The download step only, unless Recipe keeps the downloads already.
