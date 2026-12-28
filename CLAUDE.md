@@ -40,9 +40,9 @@ Read these instead of copies here; each fact has one home:
   alone, and `install` does the missing ones.
 - Recipes never rewrite their own source. An interrupted step (download, build,
   install, cleanup) starts again from its beginning; finished steps keep their
-  results. There are no checkpoints and no `save`, `saved` or `reached`;
-  `--restore-file` only seeds a run with kept downloads
-  and the target view.
+  results. There are no checkpoints and no `save`, `saved` or `reached`.
+  A run starts in a new instance, into which Recipe injects the kept downloads
+  and the target view with the inputs (`src/inputs/root.rs`).
 - Disk rules: after a successful install the downloads, unpacked sources, `WORK`
   and kept results are deleted unless the keep option is on (`--keep`, remembered
   per program, `--no-keep` undoes it); files are moved into place, not copied,
