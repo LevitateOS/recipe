@@ -193,6 +193,7 @@ fn run(cli: Cli) -> Result<()> {
     execution.progress_file = cli.progress_file.clone();
     execution.exact_identity = cli.exact_identity || levitate_recipe::identity::exact_from_env()?;
     execution.execution = cli.execution;
+    execution.ginux_backend = cli.ginux_backend;
     execution.work_max_bytes = cli.work_max_bytes;
     execution.work_overcommit = cli.work_overcommit;
     execution.narrowing = levitate_recipe::needs::Narrowing {

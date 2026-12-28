@@ -2,7 +2,7 @@
 //!
 //! The text is the `ginux-instance` schema the public lifecycle imports
 //! (`ginux import NAME FILE`): `[instance]` (init, args, environment),
-//! `[resources]`, `[execution]` (`balanced`/`ptrace-native`), `[access]` (the
+//! `[resources]`, `[execution]` (`balanced`/`ptrace-native` or `kernel`), `[access]` (the
 //! workload's virtual uid and gid), `[contract]` (catalog, allow, deny) with
 //! its filesystem and network lists, `[storage]`, `[devices]`, `[network]`,
 //! `[audit]` and `[failure]` (`stop`). Every bound is enforced here with an
@@ -49,6 +49,8 @@ pub struct InstanceConfig {
     contract: crate::needs::contract::Contract,
     /// `[storage] work_max_bytes`.
     work_max_bytes: u64,
+    /// `[execution] backend`.
+    backend: crate::options::GinuxBackend,
     /// `[storage] work_overcommit = true`.
     work_overcommit: bool,
 }
@@ -99,6 +101,7 @@ impl InstanceConfig {
             contract: outbound.contract(),
             outbound,
             work_max_bytes: options.work_cap(),
+            backend: options.ginux_backend,
             work_overcommit: options.work_overcommit,
         })
     }
@@ -132,7 +135,10 @@ impl InstanceConfig {
         out.push_str("\n[resources]\n");
         out.push_str(&format!("vcpus = {}\n", self.vcpus));
         out.push_str(&format!("memory_mib = {}\n", self.memory_mib));
-        out.push_str("\n[execution]\nprofile = \"balanced\"\nbackend = \"ptrace-native\"\n");
+        out.push_str(&format!(
+            "\n[execution]\nprofile = \"balanced\"\nbackend = \"{}\"\n",
+            self.backend
+        ));
         // The workload runs as the domain user, not as virtual root (the
         // native runtime's default).
         out.push_str(&format!(
@@ -149,6 +155,7 @@ impl InstanceConfig {
         }
         out.push_str(&crate::needs::contract::Contract::render_lists(
             self.outbound.ports(),
+            self.backend,
         ));
         out.push_str(&format!(
             "\n[storage]\nassignments = []\nwork_max_bytes = {}\n",

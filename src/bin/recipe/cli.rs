@@ -103,6 +103,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = defaults().execution, value_parser = clap::value_parser!(levitate_recipe::ExecutionMode))]
     #[arg(help_heading = "Build and state")]
     pub(crate) execution: levitate_recipe::ExecutionMode,
+    /// What enforces the limits of a run in Ginux: ptrace-native, or kernel (experimental; needs a Ginux that has it).
+    #[arg(long, global = true, default_value_t = defaults().ginux_backend, value_parser = clap::value_parser!(levitate_recipe::GinuxBackend))]
+    #[arg(help_heading = "Build and state")]
+    pub(crate) ginux_backend: levitate_recipe::GinuxBackend,
     /// Install or update a package whose build is linked against a C library other than this system's.
     #[arg(long, global = true)]
     #[arg(help_heading = "Target")]

@@ -1272,6 +1272,7 @@ Run `recipe --help` and `recipe install --help` for the complete current syntax.
 | `--define KEY=VALUE` | Recipe-specific constant; not a runtime path substitute. |
 | `--target-os linux --target-arch x86_64` | Currently supported native execution platform. |
 | `--execution auto\|ginux\|host` | Where recipes run (see Execution modes); default `auto`. |
+| `--ginux-backend ptrace-native\|kernel` | What enforces the limits of a run in Ginux; default `ptrace-native`. `kernel` is experimental: the Linux kernel enforces them by itself, which is several times faster for work on many files. It needs a Ginux that has it and Linux 6.12, and is refused otherwise. Results of the two are kept apart. |
 | `-j, --jobs N` | Requested jobs, 1–16, default 1; Ginux task limits still apply. |
 | `--keep`, `--no-keep` | Keep the downloads and build material after a successful install (remembered per program), or turn that off and delete them. |
 | `--memory-mib N` | Lower `NEEDS.memory_mib` (default declaration 2048 MiB). |

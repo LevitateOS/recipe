@@ -2,6 +2,45 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+/// What enforces a Ginux run's contract (`--ginux-backend`, `[execution]
+/// backend`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GinuxBackend {
+    /// Ginux's supervisor stops the workload at each mediated call.
+    #[default]
+    PtraceNative,
+    /// The Linux kernel enforces it by itself (Landlock, seccomp,
+    /// namespaces). Needs a Ginux that has this backend, else Ginux refuses
+    /// the config.
+    Kernel,
+}
+
+impl GinuxBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PtraceNative => "ptrace-native",
+            Self::Kernel => "kernel",
+        }
+    }
+}
+
+impl std::fmt::Display for GinuxBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GinuxBackend {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> Result<Self> {
+        match text {
+            "ptrace-native" => Ok(Self::PtraceNative),
+            "kernel" => Ok(Self::Kernel),
+            _ => bail!("the Ginux backend must be ptrace-native or kernel (got {text:?})"),
+        }
+    }
+}
+
 /// The work space of a Ginux run when neither `NEEDS.work_max_bytes` nor
 /// `--work-max-bytes` names one: the size of the instance's writable layer
 /// (`[storage] work_max_bytes`), everything the run writes into its root.
@@ -79,6 +118,10 @@ pub struct ExecutionOptions {
     /// sent to the worker, which learns its mode from the request.
     #[serde(skip)]
     pub execution: crate::ExecutionMode,
+    /// What enforces the contract of a run in Ginux. Coordinator only: never
+    /// sent to the worker.
+    #[serde(skip)]
+    pub ginux_backend: GinuxBackend,
 }
 fn unknown_libc() -> String {
     "unknown".into()
@@ -107,6 +150,7 @@ impl Default for ExecutionOptions {
             host_libc: host.libc.into(),
             host_os_id: host.os_id,
             execution: crate::ExecutionMode::Auto,
+            ginux_backend: GinuxBackend::default(),
         }
     }
 }

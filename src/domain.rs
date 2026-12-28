@@ -115,6 +115,9 @@ pub const SOURCES: &str = "/work/sources";
 /// The output tree: each declared output is placed below it by the engine
 /// ([`output_path`]); publication takes them from there.
 pub const OUT: &str = "/out";
+/// Places of the image any program may write to, for the backend that needs
+/// them named (`crate::options::GinuxBackend::Kernel`). Never published.
+pub const SHARED_WRITABLE: [&str; 2] = ["/tmp", "/dev/shm"];
 /// Every writable directory the domain gets, parents first.
 pub const WRITABLE_DIRS: [&str; 5] = [WORK, BUILD, TOOLS, TMP, OUT];
 /// Top-level names of the writable trees, as they appear in the export archive.

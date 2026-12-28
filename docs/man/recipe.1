@@ -784,6 +784,12 @@ NEEDS.work_max_bytes (default 16 GiB) for this run and may raise it. A run that
 fills it fails in the storage category. On a host without overlay mounts the run
 is not capped and Recipe says so once.
 .TP
+.B --ginux-backend ptrace-native|kernel
+What enforces the limits of a run in Ginux; default ptrace-native. kernel is
+experimental: the Linux kernel enforces them by itself, which is several times
+faster for work on many files. It needs a Ginux that has it and Linux 6.12, and
+is refused otherwise. Results of the two are kept apart.
+.TP
 .B --work-overcommit
 Start the run even when its work space does not fit in the free space beside the
 work spaces of the runs already going; without it such a run is refused with the
