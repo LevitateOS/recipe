@@ -228,15 +228,15 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 pub fn env_source(name: &'static str) -> Option<std::ffi::OsString> {
     static SAID: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let value = std::env::var_os(name).filter(|v| !v.is_empty())?;
-    if let Ok(mut said) = SAID.lock() {
-        if !said.contains(&name) {
-            said.push(name);
-            eprintln!(
-                "{}: warning: using {} from the environment ({name}), not the built-in one",
-                crate::program(),
-                value.to_string_lossy()
-            );
-        }
+    if let Ok(mut said) = SAID.lock()
+        && !said.contains(&name)
+    {
+        said.push(name);
+        eprintln!(
+            "{}: warning: using {} from the environment ({name}), not the built-in one",
+            crate::program(),
+            value.to_string_lossy()
+        );
     }
     Some(value)
 }

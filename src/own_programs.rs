@@ -319,3 +319,17 @@ pub(crate) fn return_to_base(old: &mut Receipt, stay: &BTreeSet<String>) {
         }
     }
 }
+
+/// In `old`, the records of a root of 1.3 whose base is about to be replaced by
+/// one with the list `new`, give the programs back to the base that signed
+/// updates kept by recupdate took from it. A root of 1.3 has no list of its own.
+/// What its installer placed is no file of any base: it stays as it is.
+pub(crate) fn return_updates_of_1_3(old: &mut Receipt, new: &List) {
+    for program in &new.programs {
+        if old.packages.get(&program.name).is_some_and(|package| {
+            crate::sources::kept_by_recupdate(&package.recipe).is_some()
+        }) {
+            give_back(old, program);
+        }
+    }
+}

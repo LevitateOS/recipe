@@ -240,6 +240,7 @@ const SOURCES = #{
     program: #{
         url: "https://github.com/LevitateOS/releases/releases/download/recab-0.9.0/recab-0.9.0.tar.zst",
         sha256: "5f0c1f7c0d1b8a4e6a2e3d9b7c4f8e1a0b2c3d4e5f60718293a4b5c6d7e8f901",
+        strip: false,
     },
 };
 const FILES = [
@@ -247,6 +248,9 @@ const FILES = [
     ["usr/share/licenses/recab/", "usr/share/licenses/recab/"],
 ];
 ```
+
+The archive has the files where the system has them, under `usr/`. `strip: false`
+keeps that folder: without it the only top folder of an archive is taken off.
 
 #### The list of a system's own programs
 
@@ -304,7 +308,8 @@ the checksum the file has. Then, for each program in it:
 - A recipe of that name is installed only when it is the release's or one the
   signed list of program updates names.
 
-A root without a list is read as it was before there was one.
+A root without a list is one of release 1.3 or older: its programs are files of
+its base, and it gets no update of them.
 
 ### 2.3 `PACKAGE`
 
@@ -1195,8 +1200,9 @@ What is installed for this user. `recipe --system installed --json` answers for
 the roots instead: `schema_version` (1) and, on an A/B system, `booted` and
 `other` (each with `root` and `packages`); on one root, or with
 `--root DIR`, `root` and `packages`. A system package has `name`, `version`,
-`recipe`, `recipe_digest`, `dependencies`, `sessions`, `from_release` and
-`not_in_release`.
+`recipe`, `recipe_digest`, `dependencies`, `sessions`, `from_release`,
+`not_in_release` and `part_of_system` (one of the system's own programs, which
+`remove` refuses).
 
 | Field | Meaning |
 |---|---|

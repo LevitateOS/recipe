@@ -414,10 +414,8 @@ still of an earlier release although this one has a changed recipe for it, the r
 caches are due, or an apply was cut off. Then the same command finishes it.
 `recipe --system release-state [--json]` says so without changing anything
 (`{"schema_version": 1, "root", "os", "version", "serial", "unfinished": [NAME...],
-"complete": BOOL, "apps": {"firefox": VERSION}}`; `apps` has the programs a signed app update
-may change, below, with the newer version of the two roots on A/B). A program from a signed app
-update of the installed release does not count as unfinished, and applying that release again
-leaves it as it is; a newer release brings its own copy.
+"complete": BOOL}`). A program from a signed update does not count as unfinished, and applying the
+installed release again leaves it as it is.
 
 An update from system release 1.0 goes in two such steps. 1.0's own Recipe lost the
 set-user-ID bits of what it wrote and takes that for an administrator's edit, so it
@@ -1111,8 +1109,8 @@ existing prepared artifacts.
     release's recipe; a package installed from a release's recipes that the
     current release no longer carries is reported (`"not_in_release": true`,
     `"changed": false`, exit 0) and not updated from anywhere else.
-    `--system installed --json` gives each package `from_release` and
-    `not_in_release`. A package is from the release when it was installed from
+    `--system installed --json` gives each package `from_release`,
+    `not_in_release` and `part_of_system` (one of the system's own programs). A package is from the release when it was installed from
     a release's recipes, or from any other copy (the install medium's) of the
     recipe the root's release carries with the same content. The recipe path a
     receipt records is a note of where that copy lay; an update by name finds
@@ -1150,13 +1148,23 @@ existing prepared artifacts.
     take the version of the release.
   - `recipe notify-user` shows one desktop notice of the updates that wait, each version once per
     person. It reads what is kept and uses no network. `recupdate notify-user` starts it at login.
-- A tool is a file of the root's base until its first update: `updates` lists it with the
-  release as `from`, and `--system update recab` works although `recab` is no package yet.
-  The update takes over from the base what it brings: all of the tool's programs, and those of
-  its other files under `/usr` that changed (a service file). Nothing else but its licence notice
-  is accepted, and a later update must bring again what an earlier one brought. The launcher
-  and icon of an app that this kind of installation does not have are left out. It is for exactly
-  the release the root runs. `remove` refuses it. The base of a newer release takes the files back.
+- `remove` refuses a program that is part of the system: `recab is part of this system and cannot be
+  removed. Updates replace it.`
+- An update of Recipe brings the Ginux that fits it. Installing one of the system's own programs starts
+  nothing in Ginux, so Recipe can also be repaired while Ginux is broken.
+- When a new Recipe starts but cannot install: on an A/B system, start the other root, which has the
+  Recipe from before. On a system with one root, put the one file in place by hand; it needs nothing
+  beside it. `recipe.rhai` beside the signed list
+  (`https://raw.githubusercontent.com/LevitateOS/releases/main/channels/OS/programs/`, with the `ID` of
+  `/etc/os-release` for `OS`) names the archive (`url`) and its `sha256`, and `index.json` there names
+  the SHA-256 of `recipe.rhai`:
+
+  ```sh
+  curl -fLO URL
+  echo "SHA256  recipe.tar.gz" | sha256sum -c      # with the archive's own name
+  tar -xf recipe.tar.gz usr/bin/recipe
+  sudo install -m 0755 usr/bin/recipe /usr/bin/recipe
+  ```
 - No update restarts a service. On a mutable system the answer says so for a package that has
   one, with `"restart_needed": true`: what runs keeps the version it was started with.
 - Naming a recipe of a remote source downloads it with every recipe it needs

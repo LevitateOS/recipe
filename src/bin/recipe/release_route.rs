@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use super::cli::Cli;
 use super::system_route::{
     Records, Roots, Site, booted_root, effects, finish, history_of, immutable, now, producer_args,
-    record, recover_first, repair_modes, roots, roots_to_read, store, tell, timed,
+    record, recover_first, repair_modes, roots, store, tell, timed,
 };
 
 /// Where the root is, and what kind of root it is.
@@ -193,47 +193,6 @@ pub(super) fn unfinished_by_1_0(root: &Path, receipt: &system::Receipt) -> Vec<S
     }
 }
 
-/// The versions of the programs a signed app update may change
-/// ([`sources::APP_UPDATE_NAMES`]) that this computer holds: the newer of the
-/// two roots' on an A/B system, where an update waits in the other root for a
-/// restart. recupdate offers what is newer.
-fn apps(cli: &Cli, receipt: &system::Receipt) -> serde_json::Map<String, serde_json::Value> {
-    let mut held = vec![receipt.clone()];
-    if cli.root.is_none()
-        && immutable()
-        && let Ok(roots) = roots_to_read()
-        && let Ok(other) = system::read_receipt(&roots.other)
-    {
-        held.push(other);
-    }
-    sources::APP_UPDATE_NAMES
-        .iter()
-        .filter_map(|name| {
-            // A tool still as the release brought it is older than any update
-            // signed for that release.
-            let versions = held.iter().filter_map(|held| {
-                held.packages
-                    .get(*name)
-                    .map(|package| package.version.as_str())
-                    .or_else(|| {
-                        sources::base_tools(held)
-                            .any(|tool| tool == *name)
-                            .then_some("0")
-                    })
-            });
-            versions
-                .reduce(|one, other| {
-                    if levitate_recipe::updates::is_newer(other, one) {
-                        other
-                    } else {
-                        one
-                    }
-                })
-                .map(|version| ((*name).to_owned(), version.into()))
-        })
-        .collect()
-}
-
 /// `recipe --system release-state`: whether the release the root records is
 /// installed as a whole. Reads only; the root is `--root`, else the booted one.
 pub(crate) fn release_state(cli: &Cli) -> Result<()> {
@@ -242,7 +201,7 @@ pub(crate) fn release_state(cli: &Cli) -> Result<()> {
         return finish(
             cli,
             serde_json::json!({"schema_version": 1, "root": root, "os": null, "version": null,
-                "serial": null, "unfinished": [], "complete": true, "apps": {}}),
+                "serial": null, "unfinished": [], "complete": true}),
             format!("{} records no system release.", root.display()),
         );
     };
@@ -269,8 +228,7 @@ pub(crate) fn release_state(cli: &Cli) -> Result<()> {
         cli,
         serde_json::json!({"schema_version": 1, "root": root, "os": installed.os,
             "version": installed.version, "serial": installed.serial,
-            "unfinished": state.unfinished, "complete": state.complete,
-            "apps": apps(cli, &receipt)}),
+            "unfinished": state.unfinished, "complete": state.complete}),
         text,
     )
 }

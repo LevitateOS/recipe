@@ -188,8 +188,7 @@ and the [helper reference](docs/helpers.md) owns registered signatures.
   root's release carries with another content, no caches due, and on a running
   root no `apply-release.json` of that serial. `recipe --system release-state
   [--json]` prints it (`{"schema_version": 1, "root", "os", "version", "serial",
-  "unfinished": [NAME...], "complete": BOOL, "apps": {NAME: VERSION}}`), reads only
-  and exits 0.
+  "unfinished": [NAME...], "complete": BOOL}`), reads only and exits 0.
 - Updates of the system's programs come from one signed list, `channels/OS/programs/index.json`
   of the releases repository, which `recipe refresh system` fetches as root. Recipe keeps it in
   `/var/lib/recipe/signed/NUMBER/`, with its signature and the recipes it needs, and checks at every
@@ -206,14 +205,10 @@ and the [helper reference](docs/helpers.md) owns registered signatures.
   applied, with the signed recipe as its proof. When its key no longer counts for the release, every
   updated own program goes to the release's version. A program that is not in the root's list of own
   programs (`firefox`) always takes the version of a new release. No update makes a release incomplete.
-- The system's tools (`TOOLS` in `src/sources.rs`) are files of the base, and the release has
-  no recipe of them. A signed update of one for the serial of the root moves exactly the tool's
-  programs from the base's record to a package of its own; it is refused when it lacks one of
-  them, brings another path (but `usr/share/licenses/NAME/`), or is for another serial. A recipe
-  with a tool's name from anywhere else is refused as any that meets a file of the base. The
-  package is not removed. A base of another release takes the programs back into its record and
-  the package ends; the base of the same release leaves them. `release-state` gives a tool
-  still in the base the version `0`.
+- A root of release 1.3 has no list of own programs and no recipes of them: they are files of its base,
+  or an update recupdate kept there (`/var/lib/recupdate/app-updates/SERIAL/`). Such a root gets no
+  program update and says what to do first (`recab copy`), and an updated program is not removed from
+  it. The first base with a list takes those updates back, so each program becomes the new release's.
 - A release carries its group recipes in `usr/lib/recipe/system-recipes/` and an
   empty `usr/lib/recipe/release-recipes/`: the Recipe of release 1.0 looks there
   and leaves every group as it is. While a base record has that empty folder and

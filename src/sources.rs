@@ -61,184 +61,6 @@ pub const RELEASE_RECIPES_1_0: &str = "usr/lib/recipe/release-recipes";
 /// of the programs the installer put in, the same recipes as the release's.
 const MEDIUM_RECIPES: &str = "usr/lib/recsetup/default-set/recipes";
 
-/// Where recupdate keeps the app updates whose signature it checked, one
-/// folder per release serial, relative to the root whose `/var` it is.
-pub const APP_UPDATES: &str = "var/lib/recupdate/app-updates";
-/// The record recupdate writes beside the recipe files of an app update.
-const APP_UPDATE_RECORD: &str = "update.json";
-/// The only programs an app update may change between two releases (the owner,
-/// 2026-12-21, 2026-12-22 and 2026-12-26): Firefox, the [`TOOLS`], and the
-/// groups that are programs of our own: recfirewall, reclogin, the Recipe and
-/// Recdirstat apps, and recweb. A group's update is its whole recipe, as
-/// Firefox's is: the package keeps its name and owns the files before and
-/// after. recupdate has the same list.
-pub const APP_UPDATE_NAMES: [&str; 13] = [
-    "firefox",
-    "firewall",
-    "login-screen",
-    "rec-apps",
-    "recab",
-    "recab-gui",
-    "recagent",
-    "recboot",
-    "recipe",
-    "recmcp",
-    "recupdate",
-    "updater-gui",
-    "web-console",
-];
-/// One of the system's own tools: files of the root's base, not of a package.
-pub struct Tool {
-    pub name: &'static str,
-    /// Its programs. Every update brings all of them.
-    pub programs: &'static [&'static str],
-    /// Its other files of the base that nobody edits (`/usr`). An update brings
-    /// the ones that changed.
-    pub own: &'static [&'static str],
-    /// Files of its own that the installer put into this kind of installation
-    /// alone, so that no package owns them. An update brings them, and they are
-    /// replaced only where they are there.
-    pub placed: &'static [&'static str],
-}
-
-impl Tool {
-    /// Whether an update of this tool may bring the file `path`.
-    pub fn brings(&self, path: &str) -> bool {
-        [self.programs, self.own, self.placed]
-            .iter()
-            .any(|files| files.contains(&path))
-    }
-}
-
-/// The system's own tools and the files of each. They are files of the root's
-/// base: a signed update of one takes exactly these over from the base
-/// ([`crate::system::plan`]), and the next release's base takes them back
-/// ([`crate::system::plan_base`]). `cargo xtask release app-update` has the
-/// same names and paths.
-const TOOLS: [Tool; 8] = [
-    Tool {
-        name: "recab",
-        programs: &["usr/bin/recab"],
-        own: &[],
-        placed: &[],
-    },
-    Tool {
-        name: "recab-gui",
-        programs: &[
-            "usr/bin/recab-gui",
-            "usr/share/polkit-1/actions/org.levitateos.recab.policy",
-        ],
-        own: &[],
-        placed: &[
-            "usr/share/applications/org.levitateos.recab.desktop",
-            "usr/share/icons/hicolor/scalable/apps/org.levitateos.recab.svg",
-        ],
-    },
-    Tool {
-        name: "recagent",
-        programs: &[
-            "usr/bin/recagent",
-            "usr/libexec/recagent/recagent-check",
-            "usr/libexec/recagent/recagent-launcher",
-            "usr/libexec/recagent/recagent-start",
-        ],
-        own: &[
-            "usr/lib/systemd/system/recagent.socket",
-            "usr/lib/systemd/system/recagent@.service",
-            "usr/lib/systemd/system/recagent-stop.socket",
-            "usr/lib/systemd/system/recagent-stop@.service",
-            "usr/lib/systemd/system/recagent-rules.socket",
-            "usr/lib/systemd/system/recagent-watch.path",
-            "usr/lib/systemd/system/recagent-watch.service",
-            "usr/lib/tmpfiles.d/recagent.conf",
-            "usr/share/polkit-1/actions/org.levitateos.recagent.policy",
-        ],
-        placed: &[],
-    },
-    Tool {
-        name: "recboot",
-        programs: &["usr/bin/recboot"],
-        // rec-power is in AcornOS's base alone.
-        own: &[
-            "usr/bin/rec-power",
-            "usr/lib/systemd/system/recboot-refresh.service",
-        ],
-        placed: &[],
-    },
-    Tool {
-        name: "recipe",
-        programs: &["usr/bin/recipe", "usr/libexec/recipe/recipe-ginux-guard"],
-        own: &["usr/lib/environment.d/50-recipe.conf"],
-        placed: &[],
-    },
-    Tool {
-        name: "recmcp",
-        programs: &["usr/bin/recmcp"],
-        own: &[
-            "usr/lib/systemd/user/recmcp-connect.path",
-            "usr/lib/systemd/user/recmcp-connect.service",
-        ],
-        placed: &[],
-    },
-    Tool {
-        name: "recupdate",
-        programs: &["usr/bin/recupdate"],
-        own: &[
-            "usr/lib/systemd/system/recupdate-after-update.service",
-            "usr/lib/systemd/system/recupdate-notice.service",
-            "usr/lib/systemd/system/recupdate-notice.timer",
-        ],
-        placed: &[],
-    },
-    Tool {
-        name: "updater-gui",
-        programs: &[
-            "usr/bin/updater-gui",
-            "usr/share/polkit-1/actions/org.levitateos.updater.policy",
-        ],
-        own: &[],
-        placed: &[
-            "usr/share/applications/org.levitateos.updater.desktop",
-            "usr/share/icons/hicolor/scalable/apps/org.levitateos.updater.svg",
-        ],
-    },
-];
-
-/// The system tool `name`; None for any other name.
-pub fn tool(name: &str) -> Option<&'static Tool> {
-    TOOLS.iter().find(|tool| tool.name == name)
-}
-
-/// The system tools the base in `receipt` holds as the release brought them.
-/// None where the root has a list of its own programs: there they are packages
-/// ([`crate::own_programs`]).
-pub fn base_tools(receipt: &crate::system::Receipt) -> impl Iterator<Item = &'static str> {
-    let base = receipt
-        .packages
-        .get(crate::system::BASE_PACKAGE)
-        .filter(|_| receipt.own.is_none());
-    TOOLS
-        .iter()
-        .filter(move |tool| {
-            base.is_some_and(|base| {
-                tool.programs
-                    .iter()
-                    .all(|path| base.files.contains_key(*path))
-            })
-        })
-        .map(|tool| tool.name)
-}
-
-/// The signed app updates recupdate kept for one release: read no more, as
-/// [`crate::program_updates`] took their place.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct AppUpdates {
-    path: PathBuf,
-    /// Recipe name to the program's own version ("162.0.2").
-    apps: BTreeMap<String, String>,
-}
-
 /// The release source of one root: its folder of group recipes, and the
 /// release it belongs to.
 #[derive(Debug, Clone)]
@@ -322,10 +144,16 @@ impl Release {
         self.updates.as_deref()
     }
 
-    /// Whether the root says which programs are its own. One of the release
-    /// before has them in its base and takes no update of those.
-    pub fn lists_own_programs(&self) -> bool {
-        self.own.is_some()
+    /// The system's own programs, when the root says which they are. One of
+    /// release 1.3 has them in its base and takes no update of those.
+    pub fn own_programs(&self) -> Option<&crate::own_programs::List> {
+        self.own.as_ref()
+    }
+
+    /// Whether `package` is an update recupdate kept of a program that is in
+    /// the base of this release, 1.3 or older: that has no recipe of it.
+    pub fn updated_in_base(&self, package: &crate::system::Package) -> bool {
+        kept_by_recupdate(&package.recipe).is_some() && self.own(&package.name).is_none()
     }
 
     /// What the signed list says of `name`, whether or not this root can have
@@ -339,10 +167,7 @@ impl Release {
     pub fn offer(&self, name: &str) -> Option<&Offer> {
         let offer = self.listed(name)?;
         let file = self.own(name)?;
-        let own = match &self.own {
-            None if tool(name).is_some() => return None,
-            list => list.as_ref().and_then(|list| list.program(name)),
-        };
+        let own = self.own.as_ref().and_then(|list| list.program(name));
         let version = match own {
             Some(program) => program.version.clone(),
             None => crate::needs::declaration(&file, Some(&self.path))
@@ -435,7 +260,7 @@ impl Release {
     /// than the release's, any other while its update is not from before the
     /// release.
     pub fn updated(&self, package: &crate::system::Package) -> bool {
-        if self.serial.is_some() && app_update_serial(&package.recipe) == self.serial {
+        if self.serial.is_some() && kept_by_recupdate(&package.recipe) == self.serial {
             return true;
         }
         if crate::program_updates::number(&package.recipe).is_none() {
@@ -498,28 +323,6 @@ pub fn unfinished(root: &Path, receipt: &crate::system::Receipt) -> Vec<String> 
     names
 }
 
-/// A recipe file recorded earlier, as a root whose release is `release` has it
-/// now: a release's copy is the root's current release's of that name when the
-/// recorded one is gone (each release replaces the folder of them). An app
-/// update is taken only as it is kept for that release now, else the release's
-/// own recipe is.
-pub fn recorded(recipe: &Path, release: Option<&Release>) -> PathBuf {
-    let update = app_update_serial(recipe).is_some();
-    if (update || !recipe.is_file())
-        && from_release(recipe)
-        && let Some(name) = recipe.file_stem().and_then(|name| name.to_str())
-        && let Some(release) = release
-        && let Some(current) = if update {
-            release.carries(name)
-        } else {
-            release.own(name)
-        }
-    {
-        return current;
-    }
-    recipe.to_owned()
-}
-
 /// Whether a file the published `entry` lists after its recipe is not as it
 /// lies beside `recipe`, a copy fetched from the same source, for itself or for
 /// a recipe that needs it: a source can correct the pins alone. A name the release source holds is not compared: its
@@ -540,120 +343,22 @@ pub fn other_beside(entry: &serde_json::Value, recipe: &Path, release: Option<&R
             })
 }
 
-/// The serial of the release the recipe file `recipe` is an app update of,
-/// when it lies where recupdate keeps those.
-pub fn app_update_serial(recipe: &Path) -> Option<u64> {
+/// The serial of the release the recipe file `recipe` was a signed update for,
+/// when it lies where recupdate kept those up to system release 1.3. Nothing is
+/// installed from there any more: a record of 1.3 can still name one.
+pub fn kept_by_recupdate(recipe: &Path) -> Option<u64> {
     let folder = recipe.parent()?;
-    let name = recipe.file_stem()?.to_str()?;
-    (APP_UPDATE_NAMES.contains(&name) && folder.parent()?.ends_with("recupdate/app-updates"))
-        .then(|| folder.file_name()?.to_str()?.parse().ok())
-        .flatten()
+    if !folder.parent()?.ends_with("recupdate/app-updates") {
+        return None;
+    }
+    folder.file_name()?.to_str()?.parse().ok()
 }
 
 /// Whether the recipe file `recipe` lies where a signed update of a program
-/// is kept, or where an earlier recupdate kept one. Its signature is checked
-/// where it is used ([`crate::program_updates`]).
+/// is kept, or where recupdate kept one. Its signature is checked where it is
+/// used ([`crate::program_updates`]).
 pub fn is_signed_update(recipe: &Path) -> bool {
-    crate::program_updates::number(recipe).is_some() || app_update_serial(recipe).is_some()
-}
-
-/// Read the app updates kept for `release` in `state_root`'s `/var`. recupdate
-/// checked their signature; here they count only when nobody but root can have
-/// written them since, and the files are the ones its record names.
-#[allow(dead_code)]
-fn app_updates(state_root: &Path, release: &Release) -> Result<Option<AppUpdates>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    #[derive(Deserialize)]
-    struct Record {
-        schema: u32,
-        os: String,
-        serial: u64,
-        apps: Vec<App>,
-    }
-    #[derive(Deserialize)]
-    struct App {
-        name: String,
-        app_version: String,
-        /// File name to SHA-256.
-        files: BTreeMap<String, String>,
-    }
-    let Some(serial) = release.serial else {
-        return Ok(None);
-    };
-    let path = state_root.join(APP_UPDATES).join(serial.to_string());
-    if std::fs::symlink_metadata(&path).is_err() {
-        return Ok(None);
-    }
-    let only_root = |path: &Path, metadata: &std::fs::Metadata| {
-        ensure!(
-            metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
-            "{} can be changed by others than root",
-            path.display()
-        );
-        Ok(())
-    };
-    for folder in path
-        .ancestors()
-        .take_while(|folder| folder.starts_with(state_root))
-    {
-        let metadata = std::fs::symlink_metadata(folder)
-            .with_context(|| format!("cannot read {}", folder.display()))?;
-        ensure!(metadata.is_dir(), "{} is not a folder", folder.display());
-        only_root(folder, &metadata)?;
-    }
-    let read = |name: &str| -> Result<Vec<u8>> {
-        let file = path.join(name);
-        let mut open = std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&file)
-            .with_context(|| format!("cannot read {}", file.display()))?;
-        let metadata = open.metadata()?;
-        ensure!(metadata.is_file(), "{} is not a file", file.display());
-        only_root(&file, &metadata)?;
-        let mut bytes = Vec::new();
-        open.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
-    let record: Record = serde_json::from_slice(&read(APP_UPDATE_RECORD)?)
-        .with_context(|| format!("{} is not a record of app updates", path.display()))?;
-    ensure!(
-        record.schema == 1 && record.serial == serial && Some(&record.os) == release.os.as_ref(),
-        "{} is not for this release",
-        path.display()
-    );
-    let mut known = vec![APP_UPDATE_RECORD.to_owned()];
-    let mut apps = BTreeMap::new();
-    for app in record.apps {
-        // recupdate can be the newer of the two and know a name this Recipe
-        // does not: that one is not used, and the others still are.
-        if !APP_UPDATE_NAMES.contains(&app.name.as_str()) {
-            known.extend(app.files.into_keys());
-            continue;
-        }
-        // Only a recipe that names packages has a pins file.
-        let pins = format!("{}.pins", app.name);
-        let pins = app.files.contains_key(&pins).then_some(pins);
-        for file in std::iter::once(format!("{}.rhai", app.name)).chain(pins) {
-            ensure!(
-                app.files.get(&file) == Some(&hex::encode(Sha256::digest(read(&file)?))),
-                "{} is not the file recupdate checked",
-                path.join(&file).display()
-            );
-            known.push(file);
-        }
-        apps.insert(app.name, app.app_version);
-    }
-    // A file beside a recipe is found before the release's of that name.
-    for item in std::fs::read_dir(&path)? {
-        let name = item?.file_name();
-        ensure!(
-            known.iter().any(|known| name == known.as_str()),
-            "{} holds {name:?}, which no app update brought",
-            path.display()
-        );
-    }
-    Ok(Some(AppUpdates { path, apps }))
+    crate::program_updates::number(recipe).is_some() || kept_by_recupdate(recipe).is_some()
 }
 
 /// Whether a catalog entry (`list --json`, or a published index) is a system
@@ -673,7 +378,12 @@ pub fn release_refusal(entry: &serde_json::Value, release: &Release) -> Option<S
         return Some(format!(
             "{name} comes with this system's release, {}, as {RELEASE}:{name}, which is the copy installed here; a newer system release{} brings a newer one.",
             release.title,
-            if APP_UPDATE_NAMES.contains(&name) {
+            if release.listed(name).is_some()
+                || release
+                    .own
+                    .as_ref()
+                    .is_some_and(|own| own.program(name).is_some())
+            {
                 " or a signed update of it (`recipe refresh system` looks for one)"
             } else {
                 ""

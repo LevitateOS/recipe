@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::cli::{Cli, Commands};
 use super::commands::{Lookup, history_line, resolve_recipe_path};
 use super::outcome::{Outcomes, failed_step, past, recipe_ended};
-use super::program_route::{look_first, needs_release, try_programs};
+use super::program_route::{in_base_of_1_3, look_first, needs_release, try_programs};
 use super::system_records::{self, Change as Recorded};
 use levitate_recipe::sources::{self, Sources};
 
@@ -1708,8 +1708,8 @@ pub(super) fn remove_from(
         "{name} is part of this system and cannot be removed. Updates replace it."
     );
     anyhow::ensure!(
-        sources::tool(&name).is_none()
-            || sources::app_update_serial(&old.packages[&name].recipe).is_none(),
+        !sources::Release::of(root)
+            .is_some_and(|release| release.updated_in_base(&old.packages[&name])),
         "{name} is a tool of the system itself, updated since its release; removing it would leave the system without it. A newer update or system release replaces it."
     );
     release_first(site, old, |names| names.retain(|waiting| *waiting == name))?;
@@ -1856,6 +1856,7 @@ pub(super) fn finish(cli: &Cli, mut value: serde_json::Value, text: String) -> R
 /// `from_release` says a package was installed from a release's recipes;
 /// `not_in_release` that the root's release source no longer carries it, so
 /// it stays as it is until it is removed (no other source updates it).
+/// `part_of_system`: one of the system's own programs, which `remove` refuses.
 fn summary(r: &Receipt, root: &Path) -> Vec<serde_json::Value> {
     let release = sources::Release::of(root);
     r.packages
@@ -1884,14 +1885,14 @@ fn summary(r: &Receipt, root: &Path) -> Vec<serde_json::Value> {
                 .count();
             let from_release = sources::installed_from_release(p, release.as_ref());
             let not_in_release = from_release
-                && sources::tool(&p.name).is_none()
-                && release
-                    .as_ref()
-                    .is_some_and(|release| release.carries(&p.name).is_none());
+                && release.as_ref().is_some_and(|release| {
+                    release.carries(&p.name).is_none() && !release.updated_in_base(p)
+                });
             serde_json::json!({"name": p.name, "version": p.version, "recipe": p.recipe,
             "recipe_digest": p.recipe_digest, "dependencies": p.dependencies,
             "sessions": sessions, "from_release": from_release,
-            "not_in_release": not_in_release})
+            "not_in_release": not_in_release,
+            "part_of_system": r.own_program(&p.name).is_some_and(|own| own.part_of_system())})
         })
         .collect()
 }
@@ -2056,35 +2057,13 @@ fn updates_command(cli: &Cli) -> Result<()> {
     let mut unknown = Vec::new();
     // A source's list matters when a program is looked for in the sources.
     let mut looked = false;
-    // A tool still in the base is no package yet: only a signed update of it
-    // is something to say.
-    if let Some(release) = &release
-        && !explicit(cli)
-    {
-        for tool in sources::base_tools(&receipt) {
-            let Some((file, version)) = release.update(tool) else {
-                if let Some(offer) = release.listed(tool) {
-                    problems.push(serde_json::json!({"name": tool,
-                        "problem": needs_release(tool, offer, release, label.as_deref())}));
-                }
-                continue;
-            };
-            match levitate_recipe::needs::declaration(&file, Some(&release.path)) {
-                Ok(update) => updates.push(serde_json::json!({"name": tool,
-                    "source": sources::RELEASE,
-                    "from": release.title,
-                    "to": update.version().unwrap_or_default(),
-                    "reason": "version",
-                    "app_version": version,
-                    // It replaces files of the base, which asked for nothing.
-                    "changes": levitate_recipe::updates::changes(&update.needs, &update.needs),
-                    "changes_known": true})),
-                Err(error) => problems
-                    .push(serde_json::json!({"name": tool, "problem": format!("{error:#}")})),
+    if let Some(release) = release.as_ref().filter(|_| !explicit(cli)) {
+        for name in in_base_of_1_3(release) {
+            if let Some(offer) = release.listed(&name) {
+                problems.push(serde_json::json!({"name": name,
+                    "problem": needs_release(&name, offer, release, label.as_deref())}));
             }
         }
-    }
-    if let Some(release) = release.as_ref().filter(|_| !explicit(cli)) {
         for (name, _, offer) in release.waiting(&receipt) {
             if !release.takes(offer) {
                 problems.push(serde_json::json!({"name": name,
@@ -2688,22 +2667,22 @@ fn prepare(
     let installed = held
         .find(named)
         .or_else(|_| held.find(Path::new(&stem(named))));
+    let name = match &installed {
+        Ok(package) => package.name.clone(),
+        Err(_) => stem(named),
+    };
     if action == "update"
-        && installed.is_err()
         && !explicit(cli)
-        && let Some(tool) = sources::base_tools(held).find(|tool| *tool == stem(named))
+        && let Some(release) = release_of(cli.root.is_some(), site.root)
+        && in_base_of_1_3(&release).contains(&name)
     {
-        // A root of a release before the own programs' list: it is in the
-        // base, and only a system release changes it.
-        let release = release_of(cli.root.is_some(), site.root);
-        if let Some(release) = &release
-            && let Some(offer) = release.listed(tool)
-        {
+        // Only a system release changes it there.
+        if let Some(offer) = release.listed(&name) {
             let other = site.booted.map(|_| site.label.as_str());
-            anyhow::bail!("{}", needs_release(tool, offer, release, other));
+            anyhow::bail!("{}", needs_release(&name, offer, &release, other));
         }
         anyhow::bail!(
-            "{tool} is as this system's release brought it, and `recipe refresh` found no newer one"
+            "{name} is as this system's release brought it, and `recipe refresh` found no newer one"
         );
     }
     if action != "install" && installed.is_err() {
@@ -3092,7 +3071,7 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
         }
     };
     let services = if roots.is_none() && cli.root.is_none() {
-        updated_services(site.root, &written, &after)
+        updated_services(&written, &after)
     } else {
         Vec::new()
     };
@@ -3134,20 +3113,18 @@ fn change(cli: &Cli, site: &Site<'_>, roots: Option<&Roots>, rewrote: bool) -> R
 /// The packages of `written` that came with a signed update and have a
 /// service. Recipe restarts none: a login screen or a firewall that stops at
 /// the wrong moment costs more than an old one that runs until the restart.
-/// A system tool's OpenRC script is the base's, not its update's.
-fn updated_services(root: &Path, written: &[String], held: &Receipt) -> Vec<String> {
+fn updated_services(written: &[String], held: &Receipt) -> Vec<String> {
     written
         .iter()
         .filter(|name| {
             held.packages.get(*name).is_some_and(|package| {
                 sources::is_signed_update(&package.recipe)
-                    && (package.files.iter().any(|(path, entry)| {
+                    && package.files.iter().any(|(path, entry)| {
                         entry.kind == "file"
                             && ["usr/lib/systemd/system/", "etc/init.d/"]
                                 .iter()
                                 .any(|folder| path.starts_with(folder))
-                    }) || sources::tool(name).is_some()
-                        && root.join("etc/init.d").join(name).is_file())
+                    })
             })
         })
         .cloned()
@@ -3183,7 +3160,7 @@ fn stays(cli: &Cli, recipe: &Path, installed: &Receipt, root: &Path) -> Option<(
             let version = kept.version().unwrap_or_default();
             levitate_recipe::updates::is_newer(&package.version, version)
         });
-        let back = if sources::tool(&package.name).is_some() && !release.lists_own_programs() {
+        let back = if release.updated_in_base(package) {
             String::new()
         } else {
             format!(
@@ -3393,9 +3370,6 @@ fn root_route(cli: &Cli, dir: &Path, kind: &str, recipe: Option<PathBuf>) -> Res
             let name = stem(&recipe);
             let mut text = match &found {
                 Some(v) => format!("{name} {v} is installed in {place}."),
-                None if sources::base_tools(&receipt).any(|tool| tool == name) => {
-                    format!("{name} is part of the base of {place}.")
-                }
                 None => format!("{name} is not installed in {place}."),
             };
             let mut value = state_json(cli, &recipe, found.as_deref(), &receipt, &place, &root);
@@ -3737,9 +3711,6 @@ fn program_state(cli: &Cli, roots: &Roots, booted: &Receipt, recipe: &Path) -> R
             "{name} {v} is in the other root ({}) only; it becomes active when root {} is booted. It is not in the running root ({}).",
             roots.other_name, roots.other_name, roots.booted_name
         ),
-        (None, None) if sources::base_tools(booted).any(|tool| tool == name) => {
-            format!("{name} is part of the base of the running root.")
-        }
         (None, None) => format!("{name} is not in the running root or the other root."),
     };
     let installed = in_other.as_deref().or(in_booted.as_deref());

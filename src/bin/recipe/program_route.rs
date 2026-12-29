@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use levitate_recipe::program_updates::{self, Looked, Offer, Unreached};
 use levitate_recipe::sources::{self, Release};
 use levitate_recipe::system::{self, Payload, Receipt};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -104,9 +104,14 @@ pub(crate) fn refresh(cli: &Cli, answer: bool) -> Result<()> {
 /// is used.
 pub(crate) fn look_first(cli: &Cli, site: &Site<'_>, names: &[String], held: &Receipt) {
     let release = Release::of(site.root);
+    let in_base = release
+        .as_ref()
+        .map(in_base_of_1_3)
+        .unwrap_or_default();
     let listed = |name: &String| {
         held.own_program(name).is_some()
-            || (held.packages.contains_key(name) || sources::tool(name).is_some())
+            || in_base.contains(name)
+            || held.packages.contains_key(name)
                 && release
                     .as_ref()
                     .is_some_and(|release| release.own(name).is_some())
@@ -121,6 +126,25 @@ pub(crate) fn look_first(cli: &Cli, site: &Site<'_>, names: &[String], held: &Re
     }
 }
 
+/// The running system's own programs, when `release` is that of an other root
+/// which does not say which are its own: one of 1.3, that has them in its base
+/// and gets no update of them. Empty for any other root.
+pub(crate) fn in_base_of_1_3(release: &Release) -> BTreeSet<String> {
+    if release.own_programs().is_some() {
+        return BTreeSet::new();
+    }
+    system::read_receipt(&booted_root())
+        .map(|booted| {
+            booted
+                .packages
+                .keys()
+                .filter(|name| booted.own_program(name).is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Why `offer`, a newer version of `name`, cannot go into the root of `release`
 /// yet. `other`: that is the other root of an A/B system, by its name.
 pub(crate) fn needs_release(
@@ -133,7 +157,7 @@ pub(crate) fn needs_release(
     if let Some(other) = other
         && let Some(booted) = Release::of(&booted_root())
         && booted.takes(offer)
-        && booted.lists_own_programs()
+        && booted.own_programs().is_some()
     {
         let needs = if booted.serial == Some(offer.min_serial) {
             booted.title.as_str()
