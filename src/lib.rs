@@ -76,6 +76,8 @@ pub mod packages;
 /// The pins file `NAME.pins` beside a recipe with `PACKAGES`.
 pub mod pins;
 mod process;
+/// Signed updates of the system's programs between two releases.
+pub mod program_updates;
 mod progress_file;
 mod publication;
 mod recipes;

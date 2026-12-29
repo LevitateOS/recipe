@@ -9,7 +9,7 @@ recipe \- execute Rhai package recipes through Ginux
 [options] cleanup [\-\-logs]
 .br
 .B recipe
-[options] list|installed|updates|storage|history|index|info|hash|refresh [argument]
+[options] list|installed|updates|storage|history|index|info|hash|refresh|notify\-user [argument]
 .br
 .B recipe
 \-\-system [options] install|update|remove|state recipe...
@@ -574,7 +574,7 @@ An explicit \fB\-\-recipes\-path\fR uses no sources.
 The release source, named \fBsystem\fR, is built in: the group recipes of the
 system release run by the root a system change targets (the other root on A/B,
 / without A/B, DIR with \-\-root), which that root carries as base files in
-usr/lib/recipe/system-recipes. It is read from disk, needs no index or refresh,
+usr/lib/recipe/system-recipes. It is read from disk, needs no index,
 cannot be removed, and is absent where the root has no such folder (another
 distribution, or an explicit \-\-recipes\-path). \fBsource list\fR and
 \fBlist \-\-json\fR show it with kind release, the title "OS-NAME VERSION" (os-release
@@ -597,14 +597,21 @@ another copy of a recipe the release carries with the same content (the install
 medium's) counts as installed from the release. A recipe given as a file path
 is used as it is.
 .IP
-One program, firefox, also changes between releases, with an update signed like a
-release that \fBrecupdate\fR checks and keeps in /var/lib/recupdate/app\-updates.
-\fBupdates\fR with \-\-system lists it, and \-\-system update firefox installs it. What it
-needs still comes from the release.
+The system's own programs, and a few others such as firefox, also change between
+releases, with updates signed like a release. \fBrefresh system\fR fetches the
+signed list of them into /var/lib/recipe/signed. \fBupdates\fR with \-\-system
+lists them, and \-\-system update NAME looks for the newest and installs it.
+A new version of one of the system's own programs is started once before anything is written.
 .TP
 .B refresh [NAME]
 Fetch the index of every remote source again, or of one, over HTTPS. A failed
-refresh leaves the index kept from before in use.
+refresh leaves the index kept from before in use. \fBrefresh system\fR, as root,
+looks for updates of the system's programs; refresh without a name does that too
+when root runs it. It exits 75 when nothing answered.
+.TP
+.B notify\-user
+Show one desktop notice of the updates of the system's programs that wait. Each
+version is told of once per person. It uses no network.
 .TP
 .B info RECIPE
 Show loader-owned declared/inherited metadata. Dynamic metadata is unavailable.
@@ -747,6 +754,14 @@ folder to look in instead of /; a system change sets it to the root it writes in
 .B --any-system
 For install and update: go ahead when the recipe's ABOUT.systems does not list the
 os-release ID of this system (or of the root a system change writes into).
+.TP
+.B --skip-revocation-check
+Go on with updates of the system's programs when the online list of withdrawn
+release keys cannot be read. RECUPDATE_SKIP_REVOCATION_CHECK=1 does the same.
+.TP
+.B --trust-revoked-key NAME
+Accept updates of the system's programs signed with one withdrawn release key.
+RECUPDATE_TRUST_REVOKED_KEY=NAME does the same.
 .TP
 .B --keep
 For build, install and update: the downloads and build material stay after a

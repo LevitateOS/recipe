@@ -38,6 +38,8 @@ mod metadata;
 mod outcome;
 #[path = "recipe/recab_lock.rs"]
 mod recab_lock;
+#[path = "recipe/program_route.rs"]
+mod program_route;
 #[path = "recipe/release_route.rs"]
 mod release_route;
 #[path = "recipe/replay.rs"]
@@ -77,6 +79,11 @@ fn run() -> Result<()> {
         .after_help(default_help_footer())
         .get_matches();
     let cli = cli::Cli::from_arg_matches(&matches).expect("clap validated arguments");
+    recipe_signed::trust::start(
+        "recipe",
+        cli.skip_revocation_check,
+        cli.trust_revoked_key.clone(),
+    );
     commands::execute(cli)
 }
 
@@ -97,6 +104,8 @@ fn main() -> std::process::ExitCode {
             } else if recab_lock::refused(&error) {
                 // recab's refusal, passed through.
                 recab_lock::REFUSED_EXIT
+            } else if program_route::unreached(&error) {
+                program_route::UNREACHED_EXIT
             } else {
                 1
             })

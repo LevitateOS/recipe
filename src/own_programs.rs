@@ -306,34 +306,16 @@ pub(crate) fn write(receipt: &Receipt) -> Cow<'_, Receipt> {
 }
 
 /// In `old`, whose base is about to be replaced, give the parts of the system
-/// back to it: the new base brings its own. A newer version stays when the
-/// base is of the `same_release`. A default program stays a package: the
-/// release's recipe updates it, as that of any other.
-pub(crate) fn return_to_base(old: &mut Receipt, same_release: bool) {
+/// back to it: the new base brings its own, but for those that `stay` in a
+/// newer version. A default program stays a package: the release's recipe
+/// updates it, as that of any other.
+pub(crate) fn return_to_base(old: &mut Receipt, stay: &BTreeSet<String>) {
     let Some(list) = old.own.take() else {
         return;
     };
     for program in list.programs.iter().filter(|p| p.part_of_system()) {
-        if old
-            .packages
-            .get(&program.name)
-            .is_some_and(|package| !same_release || program.is(package))
-        {
+        if !stay.contains(&program.name) {
             give_back(old, program);
         }
     }
-}
-
-/// Refuse `incoming` when it has the name of one of the system's own programs
-/// in `old` and is not the release's.
-pub(crate) fn check_origin(old: &Receipt, incoming: &Package) -> Result<()> {
-    if let Some(program) = old.own_program(&incoming.name) {
-        ensure!(
-            incoming.recipe_digest == program.recipe_digest,
-            "{} is one of this system's own programs: it comes only with the system release or as a signed update, and {} is neither",
-            incoming.name,
-            incoming.recipe.display()
-        );
-    }
-    Ok(())
 }

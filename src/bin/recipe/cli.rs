@@ -77,6 +77,19 @@ pub(crate) struct Cli {
     #[arg(long, requires = "system", help_heading = "Installed software")]
     pub(crate) no_space_check: bool,
 
+    /// Take a new list of program updates, or go on with the one kept here, although the online list of withdrawn release keys cannot be checked.
+    #[arg(long, global = true, help_heading = "Signed program updates")]
+    pub(crate) skip_revocation_check: bool,
+
+    /// Accept what the withdrawn release key NAME signed.
+    #[arg(
+        long,
+        value_name = "NAME",
+        global = true,
+        help_heading = "Signed program updates"
+    )]
+    pub(crate) trust_revoked_key: Option<String>,
+
     /// Logical build destination and lock (default: stable destination under the state directory).
     #[arg(short, long, global = true)]
     #[arg(help_heading = "Build and state")]
@@ -394,12 +407,20 @@ pub(crate) enum Commands {
         command: SourceCommands,
     },
 
-    /// Fetch the index of every remote source again, or of one
-    #[command(after_help = "Examples:\n  recipe refresh\n  recipe refresh levitate")]
+    /// Fetch the index of every remote source again, or of one, and as root the signed list of program updates (the source system)
+    #[command(
+        after_help = "Examples:\n  recipe refresh\n  recipe refresh levitate\n  recipe refresh system\n\n'refresh system' looks for newer versions of the system's own programs and says\nwhich wait; 'recipe --system update NAME' installs one. It exits with 75 when\nnothing answered, so that a daily job can try again soon."
+    )]
     Refresh {
-        /// The source to refresh (default: all remote sources).
+        /// The source to refresh (default: all remote sources, and as root also `system`).
         name: Option<String>,
     },
+
+    /// Tell the person who logged in, in one desktop notice, which program updates wait
+    #[command(
+        after_help = "Reads what the last 'recipe refresh system' kept and asks nobody. Each version is\ntold of once per person. 'recupdate notify-user' starts it at login."
+    )]
+    NotifyUser,
 
     /// Write the index a source of recipes publishes
     #[command(

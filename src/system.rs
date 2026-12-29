@@ -1897,7 +1897,14 @@ pub fn plan(
     // have them count as done (see [`adopt_written`]).
     let mut old = old.clone();
     for payload in payloads.iter_mut() {
-        crate::own_programs::check_origin(&old, &payload.package)?;
+        let incoming = &payload.package;
+        crate::program_updates::check_origin(
+            root,
+            &old,
+            &incoming.name,
+            &incoming.recipe_digest,
+            &incoming.recipe,
+        )?;
         if old.own.is_none() {
             take_tool(root, &mut old, &mut payload.package)?;
         }
@@ -2081,11 +2088,15 @@ pub struct BasePlan {
 /// modules an earlier apply kept go back to the base first, so they are
 /// removed unless they are kept again. Writing the same release's base once
 /// more leaves them: the boot entry they belong to stays as well.
+///
+/// The programs of `stay` ([`crate::program_updates::staying`]) keep their
+/// newer version: the base's files of them are not written.
 pub fn plan_base(
     root: &Path,
     old: &Receipt,
     payload: &mut Payload,
     updating: &[String],
+    stay: &BTreeSet<String>,
     keep_modules: Option<&str>,
     verified_untouched: Option<&BTreeMap<String, Entry>>,
 ) -> Result<BasePlan> {
@@ -2113,7 +2124,14 @@ pub fn plan_base(
         .packages
         .get(BASE_PACKAGE)
         .is_some_and(|base| base.recipe_digest == payload.package.recipe_digest);
-    crate::own_programs::return_to_base(&mut old, same_release);
+    crate::own_programs::return_to_base(&mut old, stay);
+    for program in own.iter().flat_map(|list| &list.programs) {
+        if stay.contains(&program.name) {
+            for path in &program.files {
+                payload.package.files.remove(path);
+            }
+        }
+    }
     if !same_release {
         return_tools(&mut old);
     }

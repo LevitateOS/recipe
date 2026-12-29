@@ -10,6 +10,10 @@ use crate::trust::Trust;
 /// The most a channel file, a manifest, a list of withdrawn keys or a signature may hold.
 pub const CHANNEL_FILE_LIMIT: u64 = 64 * 1024;
 
+/// The most the list of program updates may hold. It is a file of its own, and larger, because
+/// the recupdate of 1.3 refuses a channel file above [`CHANNEL_FILE_LIMIT`].
+pub const PROGRAMS_LIMIT: u64 = 1024 * 1024;
+
 /// Marks the error of a release key file that exists but cannot be used: a fault of this
 /// machine, unlike a missing key folder or channel.
 #[derive(Debug)]
@@ -52,10 +56,15 @@ pub struct Signed {
 /// Download `url` and its `.sig`, and check the signature over the exact bytes. A file that
 /// arrives and is not signed well is [`ChannelRejected`]; one that does not arrive is not.
 pub fn fetch(trust: &Trust, url: &str) -> Result<Signed> {
+    fetch_within(trust, url, CHANNEL_FILE_LIMIT)
+}
+
+/// [`fetch`] of a file that may hold `limit` bytes.
+pub fn fetch_within(trust: &Trust, url: &str, limit: u64) -> Result<Signed> {
     let sig_url = format!("{url}.sig");
     let download = || -> Result<(Vec<u8>, Vec<u8>)> {
         Ok((
-            crate::net::get_bounded(url, CHANNEL_FILE_LIMIT)?,
+            crate::net::get_bounded(url, limit)?,
             crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?,
         ))
     };

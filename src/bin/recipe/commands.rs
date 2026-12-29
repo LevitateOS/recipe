@@ -115,7 +115,26 @@ pub(crate) fn execute(mut cli: Cli) -> Result<()> {
     let changed = changed_package(&cli.command);
     let machine_events = cli.machine_events;
     let result = match super::system_route::route(&mut cli) {
-        Ok(false) => run_own(cli),
+        Ok(false) => {
+            // `recipe refresh` as root is also `recipe refresh system`; everybody
+            // else reads what root's look keeps.
+            let all = matches!(cli.command, Commands::Refresh { name: None })
+                && !super::system_route::explicit(&cli)
+                && unsafe { libc::geteuid() } == 0;
+            let programs = if all {
+                super::system_route::change_lock(&cli, true)
+                    .and_then(|_change| super::program_route::refresh(&cli, false))
+            } else {
+                Ok(())
+            };
+            match (run_own(cli), programs) {
+                (Err(error), Err(programs)) => {
+                    bin_support::warning(&format!("{}: {programs:#}", sources::RELEASE));
+                    Err(error)
+                }
+                (own, programs) => own.and(programs),
+            }
+        }
         Ok(true) => Ok(()),
         Err(error) => Err(error),
     };
@@ -850,6 +869,7 @@ fn run(cli: Cli) -> Result<()> {
         | Commands::ReleaseState
         | Commands::RepairModes
         | Commands::Replay { .. }
+        | Commands::NotifyUser
         | Commands::Recover { .. } => {
             unreachable!("system commands are handled by the system route")
         }

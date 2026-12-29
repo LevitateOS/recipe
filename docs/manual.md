@@ -1080,7 +1080,7 @@ existing prepared artifacts.
   base files in `usr/lib/recipe/system-recipes/NAME.rhai` (in release 1.0
   `usr/lib/recipe/release-recipes/`; the builder puts them
   there; `apply-release` replaces them with the base). It is read from disk: no
-  index, no refresh, and `source remove system` refuses. `source list` and
+  index, and `source remove system` refuses. `source list` and
   `list --json` show it first, with `kind` `release`, `title` "OS-NAME VERSION"
   (os-release `NAME`, the version from `usr/lib/levitate/release.json`), `path`,
   `os` and `version`; its recipes carry `"source": "system"` like any other, and
@@ -1118,18 +1118,38 @@ existing prepared artifacts.
     receipt records is a note of where that copy lay; an update by name finds
     the release's or a source's recipe by its name, and falls back to that path
     only while the file is still there.
-- `firefox`, the groups with one of the system's own programs (`firewall`, `login-screen`,
-  `rec-apps`, `web-console`) and each of the system's own tools (`recipe`, `recab`, `recab-gui`,
-  `recagent`, `recboot`, `recmcp`, `recupdate`, `updater-gui`) also change between releases, by
-  themselves, with an update signed like a release. recupdate checks it and keeps it in
-  `/var/lib/recupdate/app-updates/SERIAL/`; both A/B roots share that `/var`, and with
-  `--root DIR` it is DIR's own. For the names in Recipe's own list (`APP_UPDATE_NAMES`)
-  and the serial of the root a change targets, that recipe comes before the release's:
-  `updates` lists it, and `--system update firefox` and `install firefox` take it. What
-  it needs still resolves in the release. The folder is used only when it and every
-  folder above it are real directories of root that no one else can write, each file is
-  a regular file of root with the recorded SHA-256, and there is nothing beside them;
-  otherwise a warning says why and the release's recipe is used.
+- The system's own programs, `firefox` and the groups with a program of the system in them also
+  change between releases, by themselves, with an update signed like a release. `recipe refresh
+  system`, as root, fetches the signed list of them and keeps it in `/var/lib/recipe/signed/NUMBER/`
+  with the recipes that are newer than what is installed; both A/B roots share that `/var`, and with
+  `--root DIR` it is DIR's own. `recipe refresh` as root does it too, and so does the daily job of
+  `recupdate`. `recipe --system update NAME` looks by itself before it updates such a program, and goes
+  on with what is kept when nothing answers.
+  - The recipe of the list comes before the release's: `updates` lists it, and `--system update NAME`
+    and `install NAME` take it. What it needs comes from the release, or from the same list when that
+    has a newer one.
+  - A list counts while it is signed with a key that the root to be written has and that was not
+    withdrawn, is for this system, is not from before the installed release and has no lower number than
+    one seen before. Each recipe must have the checksum the list names. Otherwise a warning says why and
+    the release's recipe is used. A list past its date still counts, with a warning.
+  - `--skip-revocation-check` (or `RECUPDATE_SKIP_REVOCATION_CHECK=1`) goes on when the online list of
+    withdrawn keys cannot be read. `--trust-revoked-key NAME` (or `RECUPDATE_TRUST_REVOKED_KEY=NAME`)
+    accepts one withdrawn key.
+  - `refresh system` exits 75 when nothing answered; the list from before stays. A system without a
+    channel, or a channel without a list, has no updates, which is no error. Its answer in JSON is
+    `{"schema_version": 1, "channel", "number", "new", "issued", "expires", "stale", "updates":
+    [{"name", "from", "to", "date", "notes", "needs_release"}]}`; `needs_release` is true for a version
+    that works only on a newer system release.
+  - A new version of one of the system's own programs is started once before anything is written. When it does not
+    start, the update ends with `NAME VERSION does not start on this computer. Nothing was changed.`
+  - On A/B, an update that needs the release of the running root while the other root is older names
+    `recab copy`.
+  - At a newer system release an own program that is newer than the release's stays, and one that is
+    older or the same becomes the release's. When the release no longer trusts the key of such an update,
+    all of them go to the release's version. Programs outside the list of own programs, such as `firefox`,
+    take the version of the release.
+  - `recipe notify-user` shows one desktop notice of the updates that wait, each version once per
+    person. It reads what is kept and uses no network. `recupdate notify-user` starts it at login.
 - A tool is a file of the root's base until its first update: `updates` lists it with the
   release as `from`, and `--system update recab` works although `recab` is no package yet.
   The update takes over from the base what it brings: all of the tool's programs, and those of

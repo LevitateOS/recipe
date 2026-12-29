@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - On a system whose release lists its own programs, each of them is a package: `recipe --system installed` names it with its version, and `recipe --system remove` refuses the ones that are part of the system. `ABOUT.part_of_system` marks their recipes.
+- The system's programs get updates between two system releases, from a signed list that Recipe fetches and checks itself. `recipe refresh system` looks for them, `recipe refresh` as root does too, and `recipe --system update NAME` looks before it installs. `--skip-revocation-check` and `--trust-revoked-key NAME` are its two overrides.
+- `recipe notify-user` shows one desktop notice of the program updates that wait.
+- A new version of a system program is started once before anything is written. One that does not start changes nothing.
+- A program that is newer than the one of a new system release stays. When the release no longer trusts the key of its update, every updated program goes to the release's version.
+
+### Changed
+
+- Recipe no longer reads the program updates that recupdate kept in `/var/lib/recupdate/app-updates`.
 
 ### Fixed
 

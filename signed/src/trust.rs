@@ -87,6 +87,11 @@ pub fn start(
     });
 }
 
+/// Whether the person goes on without the online list of withdrawn keys.
+pub fn skips_revocation_check() -> bool {
+    overrides().skip_revocation_check
+}
+
 fn overrides() -> Overrides {
     OVERRIDES.get().cloned().unwrap_or_default()
 }
@@ -111,9 +116,15 @@ impl TrustedKey {
 }
 
 pub fn keys_dir() -> PathBuf {
+    keys_dir_of(Path::new("/"))
+}
+
+/// The key folder of the system at `root`: its keys and its list of withdrawn ones decide what
+/// may be written into it.
+pub fn keys_dir_of(root: &Path) -> PathBuf {
     crate::util::env_source("RECUPDATE_KEYS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_KEYS_DIR))
+        .unwrap_or_else(|| root.join(DEFAULT_KEYS_DIR.trim_start_matches('/')))
 }
 
 fn decode_b64(text: &[u8]) -> Result<Vec<u8>> {
@@ -125,8 +136,11 @@ fn decode_b64(text: &[u8]) -> Result<Vec<u8>> {
 
 /// Every `*.pub` of the key folder, sorted by name; none is an error.
 pub fn keys() -> Result<Vec<TrustedKey>> {
-    let dir = keys_dir();
-    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+    keys_in(&keys_dir())
+}
+
+fn keys_in(dir: &Path) -> Result<Vec<TrustedKey>> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
         .with_context(|| format!("cannot read the key folder {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "pub"))
@@ -235,6 +249,8 @@ pub struct Trust {
     pub checked: bool,
     /// Why the online check was not made, when it was not.
     pub unchecked_reason: Option<String>,
+    /// The online check was not made because nothing answered: worth trying again soon.
+    pub unreached: bool,
     /// The date of the newest list in use, or "none".
     pub list_date: String,
     /// Lists that were ignored, and why (for the report and the messages).
@@ -315,11 +331,16 @@ impl Trust {
         if let Some(w) = revoked_hit {
             bail!(
                 "{what} is signed by the release key {name}, which was withdrawn on {date} ({reason}). \
-                 Download a current ISO, or run `recupdate fetch` again to get the re-signed release. \
+                 {next}. \
                  If you are sure this file is genuine, pass --trust-revoked-key {name} (or set \
                  RECUPDATE_TRUST_REVOKED_KEY={name}).",
                 name = w.name,
                 date = w.date,
+                next = if crate::program() == "recipe" {
+                    "`recipe refresh` looks for a list that is signed again"
+                } else {
+                    "Download a current ISO, or run `recupdate fetch` again to get the re-signed release"
+                },
                 reason = if w.reason.is_empty() {
                     "no reason given"
                 } else {
@@ -436,13 +457,18 @@ fn remember(path: &Path, list: &[u8], sig: &[u8]) -> Result<()> {
 /// `need` says. With [`Need::Required`], a check that could not be made is an error unless
 /// the override is given.
 pub fn load(need: Need) -> Result<Trust> {
-    let keys = keys()?;
+    load_in(&keys_dir(), need)
+}
+
+/// [`load`] with the keys and the shipped list of the key folder `dir`, and the list this
+/// computer remembers.
+pub fn load_in(dir: &Path, need: Need) -> Result<Trust> {
+    let keys = keys_in(dir)?;
     let mut notes = Vec::new();
     let mut lists: Vec<RevocationFile> = Vec::new();
 
     // The floor shipped with the base: a damaged one is a fault of this machine.
-    let dir = keys_dir();
-    let floor = match read_pair(&dir) {
+    let floor = match read_pair(dir) {
         Ok(Some((bytes, sig))) => Some(
             verify_list(
                 &keys,
@@ -477,6 +503,7 @@ pub fn load(need: Need) -> Result<Trust> {
 
     let mut checked = false;
     let mut unchecked_reason = None;
+    let mut unreached = false;
     if need == Need::Offline {
         unchecked_reason = Some("not checked online on this path".to_owned());
     } else if !keys.iter().any(|k| k.root) {
@@ -536,6 +563,10 @@ pub fn load(need: Need) -> Result<Trust> {
                 }
             },
             Err(error) => {
+                unreached = matches!(
+                    crate::net::net_error(&error),
+                    Some(crate::net::NetError::Transport { .. })
+                );
                 let not_found = matches!(
                     crate::net::net_error(&error),
                     Some(crate::net::NetError::Status { code: 404, .. })
@@ -612,6 +643,7 @@ pub fn load(need: Need) -> Result<Trust> {
         withdrawn,
         checked,
         unchecked_reason,
+        unreached,
         list_date,
         notes,
     };

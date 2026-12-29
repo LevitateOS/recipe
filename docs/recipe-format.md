@@ -301,7 +301,8 @@ the checksum the file has. Then, for each program in it:
   receipt on the disk a program that is still exactly the release's stays in the
   base's entry; one that was updated is a package of its own.
 - `recipe --system remove NAME` is refused for a part of the system.
-- A recipe of that name is installed only when it is the release's.
+- A recipe of that name is installed only when it is the release's or one the
+  signed list of program updates names.
 
 A root without a list is read as it was before there was one.
 
@@ -1031,7 +1032,7 @@ the keep option on holds material too.
 
 The other commands: `list`, `installed`, `updates` (with `--upstream`),
 `storage`, `history`, `info`, `index`, `validate`, `inspect`, `explain`,
-`diff`, `hash`, `source`, `refresh`, `runtime status|fetch|stage`, and the
+`diff`, `hash`, `source`, `refresh`, `notify-user`, `runtime status|fetch|stage`, and the
 system scope (`--system install|update|remove|installed|state|updates|history`,
 `recover`, `repair-modes`, `check-libraries`, `release-state`, `--root`, `apply-release`, `record-base`,
 `--no-effects`).
@@ -1291,7 +1292,7 @@ older Recipe refuses a receipt field it does not know. A package installed
 before Recipe kept this has no record: `changes` is `null` and
 `changes_known` is `false`, which must not read as "nothing asked for". A
 package the release carries is at the release's version and is never listed,
-except `firefox` or one of the system's own programs when a newer signed app update is kept for this release: its
+except a program that the signed list of program updates has a newer version of: its
 `app_version` is then the program's own version, and `null` for every other entry;
 neither is one from an earlier release that the current one no longer carries.
 A package has an update when the newer recipe names another version, when its

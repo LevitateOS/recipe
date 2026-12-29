@@ -190,13 +190,22 @@ and the [helper reference](docs/helpers.md) owns registered signatures.
   [--json]` prints it (`{"schema_version": 1, "root", "os", "version", "serial",
   "unfinished": [NAME...], "complete": BOOL, "apps": {NAME: VERSION}}`), reads only
   and exits 0.
-- A signed app update that recupdate keeps for the root's serial
-  (`/var/lib/recupdate/app-updates/SERIAL/`) replaces the release's recipe of a name
-  in Recipe's own list (`firefox`), and of no other name but the system's tools (below). It is used only when the
-  folder, its parents and its files are root's alone, are no links and match the
-  recorded SHA-256. What it needs comes from the release. Kept or installed, it never
-  makes a release incomplete; the same release applied again leaves it, a newer one
-  replaces it.
+- Updates of the system's programs come from one signed list, `channels/OS/programs/index.json`
+  of the releases repository, which `recipe refresh system` fetches as root. Recipe keeps it in
+  `/var/lib/recipe/signed/NUMBER/`, with its signature and the recipes it needs, and checks at every
+  use: the signature with a key of the root that is written, the withdrawn keys, the `os`, the
+  `serial` against the root's release, the number against the highest one seen, and the SHA-256 of
+  each recipe. A list past its date gives a warning only. A new list is kept only when the online list
+  of withdrawn keys was read in the same run, or with `--skip-revocation-check`;
+  `--trust-revoked-key NAME` accepts one withdrawn key.
+- A recipe with the name of one of the root's own programs is installed only when it is the
+  release's or one a signed list names, wherever it was found. Another one is refused before it runs.
+- A new version of an own program is started once before the first write: `recipe` reads the records
+  of the root it is for, another program answers `--version`. When that fails nothing is written.
+- An updated own program that is newer than the one of a new release stays when that release is
+  applied, with the signed recipe as its proof. When its key no longer counts for the release, every
+  updated own program goes to the release's version. A program that is not in the root's list of own
+  programs (`firefox`) always takes the version of a new release. No update makes a release incomplete.
 - The system's tools (`TOOLS` in `src/sources.rs`) are files of the base, and the release has
   no recipe of them. A signed update of one for the serial of the root moves exactly the tool's
   programs from the base's record to a package of its own; it is refused when it lacks one of

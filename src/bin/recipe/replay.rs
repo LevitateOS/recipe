@@ -14,6 +14,7 @@
 //! again, and only what is missing follows.
 use anyhow::{Context, Result, bail, ensure};
 use levitate_recipe::needs;
+use levitate_recipe::program_updates;
 use levitate_recipe::system::{self, Package, Receipt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -345,6 +346,13 @@ fn produce_recorded(
         .packages
         .get(name)
         .context("the other root did not hold it before the copy")?;
+    program_updates::check_origin(
+        site.root,
+        held,
+        name,
+        &package.recipe_digest,
+        &package.recipe,
+    )?;
     let (recipe, mut args) = recorded_recipe(cli, site, package)?;
     if recipe != package.recipe {
         // A kept recipe has all it needs beside it, and looks nowhere else.

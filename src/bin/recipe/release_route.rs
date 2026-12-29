@@ -18,8 +18,10 @@
 //! 3. Every package the root's receipt holds (but `base` and the effects
 //!    package) that the release has a recipe for is installed from it; one the
 //!    root already holds from the same recipe is skipped, one the release has
-//!    no recipe for stays, and so does one from a signed app update of this
-//!    same release (`sources::APP_UPDATES`); a newer release replaces it. The base is in place by now (step 2 wrote it, or
+//!    no recipe for stays. One of the system's own programs that a signed
+//!    update made newer than the release stays too, while the release still
+//!    counts the key (`levitate_recipe::program_updates::staying`); any other
+//!    signed update stays only when this same release is applied again. The base is in place by now (step 2 wrote it, or
 //!    the root had it already), so the release's recipes are the root's own
 //!    `usr/lib/recipe/system-recipes/` (base files, the same recipes as
 //!    `recipes.tar.zst`): what the receipt records, and what later commands
@@ -41,7 +43,7 @@
 //! (`sources::RELEASE_RECIPES_1_0`). [`release_state`] says what is missing.
 use anyhow::{Context, Result};
 use levitate_recipe::system::{self, BASE_PACKAGE};
-use levitate_recipe::{release, sources};
+use levitate_recipe::{program_updates, release, sources};
 use std::path::{Path, PathBuf};
 
 use super::cli::Cli;
@@ -342,14 +344,27 @@ fn apply_base(
         let based = timed("plan base", || {
             // The packages this apply installs from the release's recipes
             // next, read from the base that was just unpacked.
+            let m = &release.manifest;
+            let stay =
+                program_updates::staying_with_base(&target.root, &old, &payload, &m.os, m.serial)?;
+            let again =
+                release::installed(&target.root)?.is_some_and(|held| held.serial == m.serial);
             let updating = sources::Release::of(&dir)
-                .map(|release| release.changes(&old))
+                .map(|release| {
+                    release.changes_but(&old, |package| {
+                        stay.contains(&package.name)
+                            || (again
+                                && old.own_program(&package.name).is_none()
+                                && release.updated(package))
+                    })
+                })
                 .unwrap_or_default();
             system::plan_base(
                 &target.root,
                 &old,
                 &mut payload,
                 &updating,
+                &stay,
                 kernel.as_deref(),
                 Some(&verified_untouched),
             )
@@ -597,16 +612,25 @@ fn apply(cli: &mut Cli, folder: &Path, reinstall: bool) -> Result<()> {
     let mut group_batch = Vec::new();
     // With what the earlier groups produced (`ProducedBatchItem::enter`).
     let mut batch_held = receipt.clone();
+    let judge = program_updates::Judge::of(&root, recipe_signed::trust::Need::Offline)?;
+    let stay = program_updates::staying(judge.as_ref(), &receipt, receipt.own.as_ref());
+    let again = previous
+        .as_ref()
+        .is_some_and(|held| held.serial == m.serial);
+    let carried = sources::Release::of(&root);
     for name in release::groups(&receipt) {
         if seen.contains(&name) {
             continue;
         }
-        // The release applied again over a signed app update of it, which is
-        // newer than its own recipe.
-        if receipt.packages.get(&name).is_some_and(|installed| {
-            sources::app_update_serial(&installed.recipe) == Some(m.serial)
-        }) {
-            eprintln!("{name} came with a signed update to this release; it stays as it is.");
+        // Newer than the release's own recipe.
+        if stay.contains(&name)
+            || (again
+                && receipt.own_program(&name).is_none()
+                && carried
+                    .as_ref()
+                    .is_some_and(|release| release.updated(&receipt.packages[&name])))
+        {
+            eprintln!("{name} came with a signed update that is newer; it stays as it is.");
             seen.insert(name);
             continue;
         }
