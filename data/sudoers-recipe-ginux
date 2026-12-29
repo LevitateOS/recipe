@@ -11,8 +11,9 @@
 # which root runs through 'sudo recipe runtime fetch') and every other instance
 # name is refused before anything is touched.
 # The members of @GROUP@ (the administrators, who may become root anyway) may
-# run the guard on Recipe's own state and run roots without a password, so
-# Recipe can create, start and delete its instances from trusted images. That
+# run the guard without a password, so Recipe can create, start and delete its
+# instances from trusted images. The rule names the guard and its protocol; the
+# guard itself refuses any state and run root but Recipe's own. That
 # is a passwordless sandbox for Recipe-shaped instances: the workloads of all
 # users run under one host account and there are no limits per user. Give this
 # rule only to people you would also trust with root
@@ -20,4 +21,4 @@
 # Other users cannot run Ginux; recipes that start no program still run on the
 # host for them.
 # Written by 'recipe runtime stage --sudoers @GROUP@'.
-%@GROUP@ ALL=(root) NOPASSWD: /usr/libexec/recipe/recipe-ginux-guard --protocol 1 --state-root /var/lib/recipe/ginux --run-root /run/recipe/ginux *
+%@GROUP@ ALL=(root) NOPASSWD: /usr/libexec/recipe/recipe-ginux-guard --protocol 1 *

@@ -118,6 +118,10 @@ program. For the others Recipe also needs Ginux and a build image:
 - [Changes](CHANGELOG.md)
 - [Reporting a security problem](SECURITY.md)
 
+## Package
+
+[recipe.rhai](recipe.rhai) is its Recipe package. The archive is the installed tree: `usr/bin/recipe`, the guard, the five Ginux files, the sudo rule, the shell and session settings and the manual pages, as LevitateOS builds them, `usr/share/licenses/recipe/` with `LICENSE-MIT`, `LICENSE-APACHE` and the build's `THIRD-PARTY-LICENSES.txt`, and `usr/share/licenses/ginux/` with Ginux's.
+
 ## Licence
 
 MIT OR Apache-2.0, at your option: [LICENSE-MIT](LICENSE-MIT),

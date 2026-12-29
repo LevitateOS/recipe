@@ -116,7 +116,7 @@ the verbs it allows (see below). There is no ordinary-user path.
 | Who | What they need |
 | --- | --- |
 | Root (OS builder, CI, `sudo recipe …`) | Nothing but a `sudo` binary on the host. |
-| An administrator | The sudoers rule `recipe runtime stage --sudoers GROUP` writes (`/etc/sudoers.d/recipe-ginux`, 0440): members of `%GROUP` (`%wheel` on Fedora, Rocky, LevitateOS and AcornOS; `%sudo` on Ubuntu) run the guard without a password, pinned to `--state-root /var/lib/recipe/ginux --run-root /run/recipe/ginux`. The rule names the guard, never the helper. |
+| An administrator | The sudoers rule `recipe runtime stage --sudoers GROUP` writes (`/etc/sudoers.d/recipe-ginux`, 0440): members of `%GROUP` (`%wheel` on Fedora, Rocky, LevitateOS and AcornOS; `%sudo` on Ubuntu) run the guard without a password. The rule names the guard and its protocol, never the helper; the guard itself refuses any other state and run root than `/var/lib/recipe/ginux` and `/run/recipe/ginux`. |
 | Anyone else | Cannot run a recipe in Ginux. Recipe stops and says to run as root or ask an administrator to install the rule. Recipes that start no program still run on the host. |
 
 The guard, helper, runtime, image tool and allocator must be root-owned files

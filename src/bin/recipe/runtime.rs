@@ -584,17 +584,19 @@ fn stage(stage: &Stage<'_>) -> Result<()> {
             group_name(group),
             "--sudoers {group:?} is not a group name (lowercase letters, digits, `_` and `-`)"
         );
-        // The rule names the guard and pins the roots Recipe uses; it must
-        // never name the helper (any verb of which is root). The template
-        // must agree.
+        // The rule names the guard and its protocol, and no more: the guard
+        // itself refuses other roots than Recipe's. It must never name the
+        // helper (any verb of which is root). The template must agree.
+        let rule = format!(
+            "%@GROUP@ ALL=(root) NOPASSWD: {} --protocol 1 *",
+            runtime::GUARD_HELPER
+        );
         ensure!(
-            SUDOERS.contains(runtime::GUARD_HELPER)
-                && SUDOERS.contains(runtime::STATE_ROOT)
-                && SUDOERS.contains(runtime::RUN_ROOT)
-                && !SUDOERS
-                    .lines()
-                    .any(|line| !line.starts_with('#') && line.contains(runtime::GINUX_HELPER)),
-            "data/sudoers-recipe-ginux does not name Recipe's guard and roots, or names the helper"
+            SUDOERS
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .eq([rule.as_str()]),
+            "data/sudoers-recipe-ginux is not the one rule for Recipe's guard: {rule}"
         );
     }
     ensure!(
