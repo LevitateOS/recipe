@@ -404,24 +404,7 @@ impl Ginux {
                     .stderr(Stdio::piped())
                     .output()
             };
-            if crate::process::find_program("sudo").is_some() {
-                match probe("sudo", true) {
-                    Ok(output) if output.status.success() => Ok(()),
-                    Ok(output) => Err(format!(
-                        "Ginux runs need root or the sudoers rule {} that lets this user run \
-                         Recipe's guard {helper} through sudo without a password, and this user \
-                         has no such rule. {way_forward}. (sudo said: {})",
-                        crate::runtime::SUDOERS,
-                        tail_text(&output.stderr)
-                    )),
-                    Err(error) => Err(format!(
-                        "Ginux runs need root or sudo, and sudo cannot be run ({error}). \
-                         Install sudo with the sudoers rule {}, or run Recipe as root. \
-                         {way_forward}",
-                        crate::runtime::SUDOERS
-                    )),
-                }
-            } else if crate::process::find_program("doas").is_some() {
+            let doas_probe = || {
                 match probe("doas", false) {
                     Ok(output) => {
                         let said = tail_text(&output.stderr);
@@ -443,6 +426,36 @@ impl Ginux {
                         "Ginux runs need root or doas, and doas cannot be run ({error}). {way_forward}"
                     )),
                 }
+            };
+            if crate::process::find_program("sudo").is_some() {
+                match probe("sudo", true) {
+                    Ok(output) if output.status.success() => Ok(()),
+                    Ok(output) => {
+                        // On AcornOS both sudo-rs and doas exist; fall back to doas
+                        // if an admin configured /etc/doas.conf instead of sudoers.
+                        if crate::process::find_program("doas").is_some()
+                            && doas_probe().is_ok()
+                        {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "Ginux runs need root or the sudoers rule {} that lets this user run \
+                                 Recipe's guard {helper} through sudo without a password, and this user \
+                                 has no such rule. {way_forward}. (sudo said: {})",
+                                crate::runtime::SUDOERS,
+                                tail_text(&output.stderr)
+                            ))
+                        }
+                    }
+                    Err(error) => Err(format!(
+                        "Ginux runs need root or sudo, and sudo cannot be run ({error}). \
+                         Install sudo with the sudoers rule {}, or run Recipe as root. \
+                         {way_forward}",
+                        crate::runtime::SUDOERS
+                    )),
+                }
+            } else if crate::process::find_program("doas").is_some() {
+                doas_probe()
             } else {
                 Err(format!(
                     "Ginux runs need root, sudo or doas, and none is available. {way_forward}"

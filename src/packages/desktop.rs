@@ -459,11 +459,12 @@ impl NotConnected {
 }
 
 /// Folders of a package that only work at a system path, with the reason.
-const SYSTEM_ONLY: [(&str, &str); 11] = [
+const SYSTEM_ONLY: [(&str, &str); 13] = [
     ("share/autostart/", AUTOSTART),
     ("share/xdg/autostart/", AUTOSTART),
     ("lib/systemd/", UNITS),
     ("share/systemd/", UNITS),
+    ("etc/init.d/", "OpenRC reads its services from the system /etc/init.d only"),
     ("share/dbus-1/system-services/", SYSTEM_BUS),
     ("share/dbus-1/system.d/", SYSTEM_BUS),
     (
@@ -481,6 +482,10 @@ const SYSTEM_ONLY: [(&str, &str); 11] = [
     ),
     (
         "share/xsessions/",
+        "the login screen lists the system's sessions only",
+    ),
+    (
+        "share/wayland-sessions/",
         "the login screen lists the system's sessions only",
     ),
 ];
