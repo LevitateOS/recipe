@@ -294,7 +294,7 @@ pub(crate) fn prepare(
             } else {
                 &mut long_link
             };
-            if pending.is_some() || !(2..=256).contains(&entry.size()) {
+            if pending.is_some() || !(2..=(crate::domain::MAX_EXPORT_PATH as u64 + 1)).contains(&entry.size()) {
                 bail!("invalid long export name");
             }
             let mut name = vec![0; entry.size() as usize];
@@ -354,7 +354,7 @@ pub(crate) fn prepare(
                 .take()
                 .or_else(|| entry.link_name_bytes().map(|name| name.into_owned()))
                 .context("export link has no target")?;
-            if bytes.is_empty() || bytes.len() > 255 || bytes.contains(&0) {
+            if bytes.is_empty() || bytes.len() > crate::domain::MAX_EXPORT_PATH || bytes.contains(&0) {
                 bail!("invalid export link target");
             }
             Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))

@@ -164,6 +164,10 @@ pub const RESERVED_ROOTS: [&str; 3] = ["inputs", "work", "out"];
 
 /// Longest domain path Recipe names (a path buffer of 256 bytes minus the NUL).
 pub const MAX_PATH: usize = 255;
+/// Longest published export path (Linux `PATH_MAX`).
+pub const MAX_EXPORT_PATH: usize = 4096;
+/// Longest component of a published export path (Linux `NAME_MAX`).
+pub const MAX_EXPORT_COMPONENT: usize = 255;
 /// Longest staged input name, so `/inputs/NAME` fits [`MAX_PATH`].
 pub const MAX_INPUT_NAME: usize = MAX_PATH - INPUTS.len() - 1;
 
@@ -262,14 +266,16 @@ pub fn validate_input_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The rule for a published path, relative to the domain root: bounded, no
-/// traversal, and inside a writable tree.
+/// The rule for a published path, relative to the domain root: real Linux
+/// limits (4096 bytes total, 255 bytes per component), no traversal, and
+/// inside a writable tree.
 pub fn validate_export_path(path: &str) -> anyhow::Result<()> {
-    if path.len() > MAX_PATH
-        || path.contains('\0')
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+    if path.is_empty() || path.len() > MAX_EXPORT_PATH || path.contains('\0') {
+        anyhow::bail!("invalid export path {path:?}");
+    }
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == ".." || part.len() > MAX_EXPORT_COMPONENT)
     {
         anyhow::bail!("invalid export path {path:?}");
     }
