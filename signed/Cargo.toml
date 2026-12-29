@@ -1,0 +1,21 @@
+[package]
+name = "recipe-signed"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "Which signatures count: release keys, withdrawn keys and the signed channel"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/LevitateOS/recipe"
+publish = false
+
+# Its own versions, not the workspace's: Recipe is also built outside it.
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+libc = "0.2"
+# Ed25519 verification of raw 32-byte keys: the ring ureq's TLS already links. ed25519-dalek
+# would vendor der/spki/pkcs8, whose PEM test fixtures the builder's key-material guard refuses.
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["native-certs"] }
