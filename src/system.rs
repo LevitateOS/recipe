@@ -63,6 +63,10 @@ pub struct Package {
 pub struct Receipt {
     pub schema_version: u32,
     pub packages: BTreeMap<String, Package>,
+    /// The root's list of the system's own programs, by which `packages` shows
+    /// them ([`crate::own_programs`]); None in a root without one.
+    #[serde(skip)]
+    pub own: Option<crate::own_programs::List>,
 }
 /// The receipt's format: version 2 records each package's files compactly
 /// ([`file_records`]). Installed 1.0 systems hold schema 2.
@@ -79,6 +83,7 @@ impl Default for Receipt {
         Self {
             schema_version: SCHEMA_VERSION,
             packages: BTreeMap::new(),
+            own: None,
         }
     }
 }
@@ -122,6 +127,10 @@ impl Receipt {
                     || requested.canonicalize().ok().as_ref() == Some(&p.recipe)
             })
             .context("system package is not selected")
+    }
+    /// The program `name` in the root's list of the system's own.
+    pub fn own_program(&self, name: &str) -> Option<&crate::own_programs::Program> {
+        self.own.as_ref()?.program(name)
     }
     pub fn affected(&self, packages: &[Payload], remove: Option<&str>) -> BTreeSet<String> {
         self.packages
@@ -408,7 +417,7 @@ pub struct Payload {
     /// created in the root's `/var` where missing (see [`seed`]). Not owned.
     pub seeds: BTreeMap<String, Entry>,
 }
-fn valid_name(name: &str) -> Result<()> {
+pub(crate) fn valid_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 128
@@ -1027,7 +1036,12 @@ pub fn reconcile(
     for package in receipt.packages.values() {
         for dependency in &package.dependencies {
             ensure!(
-                receipt.packages.contains_key(dependency),
+                receipt.packages.contains_key(dependency)
+                    // Every base brings it, as a file of its own until it is
+                    // read again.
+                    || receipt
+                        .own_program(dependency)
+                        .is_some_and(|program| program.part_of_system()),
                 "{} still requires {dependency}",
                 package.name
             );
@@ -1883,7 +1897,10 @@ pub fn plan(
     // have them count as done (see [`adopt_written`]).
     let mut old = old.clone();
     for payload in payloads.iter_mut() {
-        take_tool(root, &mut old, &mut payload.package)?;
+        crate::own_programs::check_origin(&old, &payload.package)?;
+        if old.own.is_none() {
+            take_tool(root, &mut old, &mut payload.package)?;
+        }
         adopt_written(root, &mut old, &payload.package)?;
     }
     let old = &old;
@@ -2076,6 +2093,7 @@ pub fn plan_base(
         payload.package.name == BASE_PACKAGE,
         "a base plan needs the base package"
     );
+    let own = crate::own_programs::brought(root, payload)?;
     let changes = Changed::of(old, std::slice::from_ref(&*payload), None);
     let mut old = old.clone();
     // What is never the base's (machine files, the target metadata, the
@@ -2095,6 +2113,7 @@ pub fn plan_base(
         .packages
         .get(BASE_PACKAGE)
         .is_some_and(|base| base.recipe_digest == payload.package.recipe_digest);
+    crate::own_programs::return_to_base(&mut old, same_release);
     if !same_release {
         return_tools(&mut old);
     }
@@ -2174,6 +2193,8 @@ pub fn plan_base(
         &old.affected(payloads, None),
         verified_untouched,
     )?;
+    // The receipt this makes is written by the new base's list.
+    old.own = own;
     let mut plan = reconcile(&old, payloads, None, &observed)?;
     plan.changes = changes;
     plan.accounts = accounts.files;
@@ -2328,7 +2349,7 @@ fn adopt_written(root: &Path, old: &mut Receipt, incoming: &Package) -> Result<V
 /// `relative` inside `root`, with every directory above it a real directory in
 /// that root (a link there could lead out of the root). With `create`, missing
 /// directories above it are made.
-fn confined(root: &Path, relative: &str, create: bool) -> Result<PathBuf> {
+pub(crate) fn confined(root: &Path, relative: &str, create: bool) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     let parts: Vec<&str> = relative.split('/').collect();
     for (i, part) in parts.iter().enumerate() {
@@ -2362,8 +2383,18 @@ fn confined(root: &Path, relative: &str, create: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The system receipt of the root at `root`; a root without one has no system software.
+/// The system receipt of the root at `root`; a root without one has no system
+/// software. The system's own programs are packages in it
+/// ([`crate::own_programs::show`]).
 pub fn read_receipt(root: &Path) -> Result<Receipt> {
+    let mut receipt = recorded_receipt(root)?;
+    crate::own_programs::show(root, &mut receipt)?;
+    Ok(receipt)
+}
+
+/// The receipt as it lies on the disk. Only for what makes the base entry
+/// itself (`crate::release::record_base`).
+pub(crate) fn recorded_receipt(root: &Path) -> Result<Receipt> {
     let path = confined(root, RECEIPT, false)?;
     let text = match fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -2725,7 +2756,7 @@ fn stage_receipt(root: &Path, receipt: &Receipt) -> Result<StagedReceipt> {
     let path = confined(root, RECEIPT, true)?;
     let temp = path.with_extension("json.new");
     let mut out = crate::fsx::shared_file(&temp)?;
-    out.write_all(&serde_json::to_vec(receipt)?)?;
+    out.write_all(&serde_json::to_vec(&crate::own_programs::write(receipt))?)?;
     Ok(StagedReceipt { temp, path })
 }
 

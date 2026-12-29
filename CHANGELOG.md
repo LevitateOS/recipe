@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On a system whose release lists its own programs, each of them is a package: `recipe --system installed` names it with its version, and `recipe --system remove` refuses the ones that are part of the system. `ABOUT.part_of_system` marks their recipes.
+
 ### Fixed
 
 - A download that failed on the way is tried again on new connections. After a redirect, as for a GitHub release file, the next attempt could be sent on an old connection that was dead too, and waited for its answer without a limit.

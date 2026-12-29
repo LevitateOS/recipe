@@ -209,8 +209,13 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
 }
 
 /// The system tools the base in `receipt` holds as the release brought them.
+/// None where the root has a list of its own programs: there they are packages
+/// ([`crate::own_programs`]).
 pub fn base_tools(receipt: &crate::system::Receipt) -> impl Iterator<Item = &'static str> {
-    let base = receipt.packages.get(crate::system::BASE_PACKAGE);
+    let base = receipt
+        .packages
+        .get(crate::system::BASE_PACKAGE)
+        .filter(|_| receipt.own.is_none());
     TOOLS
         .iter()
         .filter(move |tool| {

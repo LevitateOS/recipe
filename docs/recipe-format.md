@@ -208,7 +208,7 @@ The number of parallel jobs is not a define: it is the engine's constant `JOBS`
 
 What a front end shows, the author's claim, checked only for form (`kind`,
 `category`, `libc`, `libc_carried`, `systems`, `details`, `homepage`,
-`license`, `adds`, `agents`, `steps`, `keeps`).
+`license`, `adds`, `agents`, `steps`, `keeps`, `part_of_system`).
 
 `agents` is a list of command names, without slashes: the commands of the
 package in `bin/` that are AI agents (section "AI agents"). A name the finished
@@ -217,6 +217,93 @@ package has no command for fails the install.
 The keys of `ABOUT.steps` are the step
 names of section 6: `download`, `build` and `install`. Why: these are the steps
 an app shows.
+
+`part_of_system: true` says that the program is one of the system's own: in
+every image and every release, and never removed. Any other value is refused,
+and so is the word in a recipe without a `system` output. It is a message to
+whoever makes a system. On a computer only the list below counts, never what a
+recipe says about itself. The recipe of such a program is an ordinary one:
+
+```rhai
+const RECIPE_API = 1;
+const NEEDS = #{
+    network: ["github.com:443", "release-assets.githubusercontent.com:443"],
+    outputs: #{ system: "directory" },
+};
+const ABOUT = #{ kind: "system", part_of_system: true };
+const PACKAGE = #{
+    name: "recab",
+    version: "0.9.0",
+    description: "Two roots, so that a change can be undone",
+};
+const SOURCES = #{
+    program: #{
+        url: "https://github.com/LevitateOS/releases/releases/download/recab-0.9.0/recab-0.9.0.tar.zst",
+        sha256: "5f0c1f7c0d1b8a4e6a2e3d9b7c4f8e1a0b2c3d4e5f60718293a4b5c6d7e8f901",
+    },
+};
+const FILES = [
+    ["usr/bin/recab", "usr/bin/recab", 0o755],
+    ["usr/share/licenses/recab/", "usr/share/licenses/recab/"],
+];
+```
+
+#### The list of a system's own programs
+
+`/usr/lib/recipe/own-programs.json`, a file of the base, says which files of the
+base belong to which program. Whoever makes the system writes it.
+
+```json
+{
+  "schema_version": 1,
+  "programs": [
+    {
+      "name": "recab",
+      "version": "0.9.0",
+      "recipe_digest": "0d5c6f1e2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5",
+      "files": ["usr/bin/recab", "usr/share/licenses/recab/LICENSE"]
+    },
+    {
+      "name": "recab-gui",
+      "version": "0.9.0",
+      "recipe_digest": "a1b2c3d4e5f60718293a4b5c6d7e8f900d5c6f1e2a3b4c5d6e7f8091a2b3c4d5",
+      "files": [
+        "usr/bin/recab-gui",
+        "usr/share/polkit-1/actions/org.levitateos.recab.policy"
+      ],
+      "for_1_3": {
+        "menu_entry": "usr/share/applications/org.levitateos.recab.desktop",
+        "icon": "usr/share/icons/hicolor/scalable/apps/org.levitateos.recab.svg"
+      }
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | The program. Its recipe is `NAME.rhai` in `/usr/lib/recipe/system-recipes`. |
+| `version` | `PACKAGE.version` of that recipe. |
+| `recipe_digest` | What a receipt records of that recipe: `Declaration::producer_digest` in `src/needs.rs`. |
+| `files` | Every file and link of the program in the base, relative to the root. Folders are not listed; they stay the base's. |
+| `for_1_3` | Only for a default program whose files the base holds for computers that come from 1.3. Its two files are where 1.3's installer put them, and no package owns them. The program is there when its menu entry is, and it can be removed. A program without this field is part of the system. |
+
+Any other field, a name or a path given twice, or a path a package cannot own
+makes the list unusable: Recipe stops and names the fault. A list of another
+`schema_version` is refused too, also by the Recipe of the release before, which
+writes the new base. So a new number follows the two-release rule of
+`REQUIREMENTS.md` ("Record schemas").
+
+The list counts only when the base's entry in the root's receipt names it with
+the checksum the file has. Then, for each program in it:
+
+- Recipe shows it as a package, with its files taken out of the base. In the
+  receipt on the disk a program that is still exactly the release's stays in the
+  base's entry; one that was updated is a package of its own.
+- `recipe --system remove NAME` is refused for a part of the system.
+- A recipe of that name is installed only when it is the release's.
+
+A root without a list is read as it was before there was one.
 
 ### 2.3 `PACKAGE`
 

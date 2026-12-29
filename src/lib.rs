@@ -71,6 +71,7 @@ pub mod mirrors;
 pub mod needs;
 pub mod offline_cache;
 mod options;
+pub mod own_programs;
 pub mod packages;
 /// The pins file `NAME.pins` beside a recipe with `PACKAGES`.
 pub mod pins;

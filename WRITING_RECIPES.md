@@ -176,7 +176,8 @@ host path.
 
 `ABOUT` is what a front end shows, the author's claim, checked only for form:
 `kind`, `category`, `libc`, `libc_carried`, `systems`, `details`, `homepage`,
-`license`, `adds`, `agents`, `steps` and `keeps`. The keys of `ABOUT.steps` are
+`license`, `adds`, `agents`, `steps`, `keeps` and `part_of_system` (only for the
+system's own programs). The keys of `ABOUT.steps` are
 the step names `download`, `build` and `install`.
 
 `ABOUT.agents` names the package's commands in `bin/` that are AI agents, for

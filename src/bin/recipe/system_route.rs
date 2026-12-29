@@ -1694,6 +1694,11 @@ pub(super) fn remove_from(
         system::PREVIOUS_KERNEL_PACKAGE
     );
     anyhow::ensure!(
+        !old.own_program(&name)
+            .is_some_and(|program| program.part_of_system()),
+        "{name} is part of this system and cannot be removed. Updates replace it."
+    );
+    anyhow::ensure!(
         sources::tool(&name).is_none()
             || sources::app_update_serial(&old.packages[&name].recipe).is_none(),
         "{name} is a tool of the system itself, updated since its release; removing it would leave the system without it. A newer update or system release replaces it."

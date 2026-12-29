@@ -565,3 +565,139 @@ pub fn published(text: &str) -> Result<Published> {
         recipes: file.recipes,
     })
 }
+
+/// The value of `kind` in the signed list of program updates, by which no other
+/// signed file passes for one.
+pub const PROGRAMS_KIND: &str = "programs";
+
+/// The signed list of program updates of one system: an index, and what the
+/// list says beside it (LevitateOS, docs/release-engineering.md, section 10).
+/// Its signature is the caller's to check.
+pub struct Programs {
+    pub index: Published,
+    /// The os-release `ID` of the system it is for.
+    pub os: String,
+    /// Goes up with each list, across releases.
+    pub number: u64,
+    /// The serial of the newest system release when it was made.
+    pub serial: u64,
+    pub issued: String,
+    pub expires: String,
+}
+
+/// What an entry of the signed list says beside an ordinary one.
+#[derive(Debug, Deserialize)]
+pub struct ProgramUpdate {
+    pub date: String,
+    /// An `https://` address, or empty.
+    pub notes: String,
+    /// The serial of the oldest system release it works on.
+    pub min_serial: u64,
+}
+
+impl Programs {
+    /// What the list says of the update of `name`.
+    pub fn update(&self, name: &str) -> Option<Result<ProgramUpdate>> {
+        self.index.recipe(name).map(program_update)
+    }
+}
+
+fn program_update(entry: &serde_json::Value) -> Result<ProgramUpdate> {
+    let name = entry["name"].as_str().unwrap_or_default();
+    let update = ProgramUpdate::deserialize(entry)
+        .with_context(|| format!("the list has no date, notes or min_serial of {name}"))?;
+    ensure!(
+        like(&update.date, "0000-00-00"),
+        "the date of {name} is not YYYY-MM-DD: {:?}",
+        update.date
+    );
+    ensure!(
+        update.notes.is_empty() || update.notes.starts_with("https://"),
+        "the notes of {name} are not an https:// address: {:?}",
+        update.notes
+    );
+    ensure!(
+        entry["version"].as_str().is_some_and(|v| !v.is_empty()),
+        "the list names no version of {name}"
+    );
+    Ok(update)
+}
+
+/// Whether `text` has the form of `form`, where `0` stands for any digit.
+fn like(text: &str, form: &str) -> bool {
+    text.len() == form.len()
+        && text.bytes().zip(form.bytes()).all(|(byte, form)| {
+            if form == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == form
+            }
+        })
+}
+
+/// Reads the text of a signed list of program updates.
+pub fn programs(text: &str) -> Result<Programs> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        kind: String,
+        os: String,
+        number: u64,
+        serial: u64,
+        issued: String,
+        expires: String,
+        // Of an ordinary index: `published` checks them.
+        #[serde(rename = "schema_version")]
+        _schema_version: serde::de::IgnoredAny,
+        #[serde(rename = "source")]
+        _source: serde::de::IgnoredAny,
+        #[serde(rename = "commit")]
+        _commit: serde::de::IgnoredAny,
+        #[serde(rename = "recipes")]
+        _recipes: serde::de::IgnoredAny,
+    }
+    let index = published(text)?;
+    let file: File = serde_json::from_str(text).context("not a list of program updates")?;
+    ensure!(
+        file.kind == PROGRAMS_KIND,
+        "the file is a list of {:?}, not of {PROGRAMS_KIND:?}",
+        file.kind
+    );
+    ensure!(
+        index.source.name == crate::sources::RELEASE,
+        "a list of program updates is of the source {:?}, not {:?}",
+        crate::sources::RELEASE,
+        index.source.name
+    );
+    ensure!(!file.os.is_empty(), "the list names no system");
+    ensure!(
+        file.number > 0 && file.serial > 0,
+        "the list has no number or serial"
+    );
+    for (field, value) in [("issued", &file.issued), ("expires", &file.expires)] {
+        ensure!(
+            like(value, "0000-00-00T00:00:00Z"),
+            "{field} is not YYYY-MM-DDTHH:MM:SSZ: {value:?}"
+        );
+    }
+    ensure!(
+        file.issued < file.expires,
+        "the list expires before it was issued"
+    );
+    for entry in &index.recipes {
+        let update = program_update(entry)?;
+        ensure!(
+            update.min_serial <= file.serial,
+            "{} is for a release newer than the newest the list knows",
+            entry["name"]
+        );
+    }
+    Ok(Programs {
+        index,
+        os: file.os,
+        number: file.number,
+        serial: file.serial,
+        issued: file.issued,
+        expires: file.expires,
+    })
+}

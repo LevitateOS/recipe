@@ -341,7 +341,7 @@ pub(crate) fn read(
 
     let about = at("ABOUT")?;
     if let Some(about) = &about {
-        check_about(about)?;
+        check_about(about, needs)?;
     }
 
     let packages = at("PACKAGES")?.map(parse_packages).transpose()?;
@@ -612,7 +612,7 @@ fn strings(value: &serde_json::Value, what: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-fn check_about(about: &serde_json::Value) -> Result<()> {
+fn check_about(about: &serde_json::Value, needs: &Needs) -> Result<()> {
     let map = about.as_object().context("ABOUT must be a literal map")?;
     if let Some(steps) = map.get("steps") {
         let steps = steps
@@ -628,6 +628,16 @@ fn check_about(about: &serde_json::Value) -> Result<()> {
     }
     crate::clibrary::declared(about)?;
     crate::packages::declared_agents(about)?;
+    if let Some(value) = map.get("part_of_system") {
+        ensure!(
+            *value == serde_json::Value::Bool(true),
+            "ABOUT.part_of_system is `true` or left out, not {value}"
+        );
+        ensure!(
+            needs.outputs.contains_key("system"),
+            "ABOUT.part_of_system is for a recipe with a system output"
+        );
+    }
     Ok(())
 }
 

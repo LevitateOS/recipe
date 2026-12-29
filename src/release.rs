@@ -983,7 +983,7 @@ pub fn record_base(tree: &Path, manifest: &Path) -> Result<Recorded> {
         host.os_id.as_deref().unwrap_or("of no known system"),
         host.os_found
     );
-    let mut receipt = system::read_receipt(tree)?;
+    let mut receipt = system::recorded_receipt(tree)?;
     // A tree a build staged keeps each file's owner, mode and attributes in
     // its target metadata, not on disk (the build does not run as root), and
     // the image is made from that metadata. The base entry records the same.
