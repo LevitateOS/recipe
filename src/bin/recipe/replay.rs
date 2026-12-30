@@ -1,4 +1,4 @@
-//! `recipe replay --receipt FILE --plan FILE`, which `recab copy` runs once
+//! `recipe replay --receipt FILE --plan FILE`, which `recab merge` and `recab update` run once
 //! it has copied the running system over the other root: the other root's own
 //! system changes go into it again.
 //!
@@ -51,14 +51,14 @@ const PLAN_KIND: levitate_recipe::schema::Kind<'static> = levitate_recipe::schem
     newest: 1,
     oldest: 1,
     migrations: &[],
-    newer: "Start the root whose recab wrote it and run 'recab copy' there.",
-    older: "Run 'recab copy' again to make a new one.",
+    newer: "Start the root whose recab wrote it and run the recab command there.",
+    older: "Run the recab command again to make a new one.",
 };
 
 pub(super) fn replay(cli: &Cli, receipt: &Path, plan: &Path) -> Result<()> {
     ensure!(
         cli.root.is_none() && immutable(),
-        "replay belongs to `recab copy` on a system with two roots; there is nothing for it to do here"
+        "replay belongs to recab on a system with two roots; there is nothing for it to do here"
     );
     let read = |path: &Path| {
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))

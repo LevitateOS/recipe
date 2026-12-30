@@ -195,10 +195,10 @@ changes of the running root. Recipe neither asks nor copies anything first. What
 root holds is what its receipt says, and Recipe never writes a change into it again
 that it has lost.
 .PP
-When the other root has changes of its own, \fBrecab copy\fR keeps them: it
+When the other root has changes of its own, \fBrecab merge\fR keeps them: it
 copies the booted root over it and runs \fBrecipe replay\fR, which installs the
 other root's programs again from the recipes Recipe kept of them
-(/var/lib/recipe/system\-kept). \fBrecab copy \-\-fresh\fR keeps nothing of the
+(/var/lib/recipe/system\-kept). \fBrecab copy\fR keeps nothing of the
 other root.
 .PP
 Accounts on A/B: /etc is this computer's settings, shared by both roots. When the

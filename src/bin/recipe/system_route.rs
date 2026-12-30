@@ -476,7 +476,7 @@ fn keep_recipes(cli: &Cli, site: &Site<'_>, produced: &serde_json::Value, args: 
             system_records::keep_recipe(cli, recipe, digest, search.as_deref(), args)
         {
             eprintln!(
-                "recipe: warning: the change goes on, but Recipe cannot keep a copy of the recipe {}, which `recab copy` needs to put this program back: {error:#}",
+                "recipe: warning: the change goes on, but Recipe cannot keep a copy of the recipe {}, which recab needs to put this program back: {error:#}",
                 recipe.display()
             );
         }

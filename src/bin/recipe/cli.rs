@@ -501,7 +501,7 @@ pub(crate) enum Commands {
     )]
     RepairModes,
 
-    /// Run by `recab copy`: put the other root's own system changes back after a copy
+    /// Run by recab: put the other root's own system changes back after a copy
     #[command(
         name = "replay",
         hide = true,

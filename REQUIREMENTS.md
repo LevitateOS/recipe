@@ -120,7 +120,7 @@ and the [helper reference](docs/helpers.md) owns registered signatures.
   and what it needs are compiled from, and the options it ran with. A kept recipe
   stays while the receipt of either root names its digest, and all stay while recab
   has a plan in `/var/lib/recab/combine`.
-- `recipe replay --receipt FILE --plan FILE` (run by `recab copy`, not in the
+- `recipe replay --receipt FILE --plan FILE` (run by `recab merge` and `recab update`, not in the
   help) puts the other root's own changes back after a copy: it installs exactly
   the recipe digests the receipt records and removes what the plan names. A
   recorded recipe that is no longer here is a failure that names the program; no

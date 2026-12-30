@@ -81,14 +81,14 @@ understood is kept as `system-recipes.json.damaged-TIME` and a new one begins.
 
 **The other root is open.** A change goes into it as it is, also when it lacks
 changes of the running root: Recipe neither asks nor copies anything first.
-Bringing the two together is `recab copy`, at any time. What a root holds is what
+Bringing the two together is `recab merge`, at any time. What a root holds is what
 its receipt says, and Recipe never writes a change into it again that it has lost.
 
-**A copy keeps the changes.** Recipe keeps the recipes of the changes in the
+**A merge keeps the changes.** Recipe keeps the recipes of the changes in the
 other root in `/var/lib/recipe/system-kept`, a folder for each by recipe digest,
 with all the files the recipe needs. One goes when neither root's receipt names
-it, and none while a `recab copy` is unfinished. When the other root has changes
-of its own, `recab copy` copies the running system over it and then runs
+it, and none while a `recab merge` is unfinished. When the other root has changes
+of its own, `recab merge` copies the running system over it and then runs
 `recipe replay --receipt FILE --plan FILE --machine-events`. The plan is
 `{"schema_version": 1, "put_back": [NAME...], "remove": [NAME...]}` (recab may
 also name the programs it gave up, under `drop`; Recipe does nothing about them).
@@ -96,7 +96,7 @@ Recipe installs the `put_back` programs from exactly the recipes that receipt (t
 other root's from before the copy) names and removes the `remove` ones. A
 configuration file that is there already is kept as the person changed it. A
 program whose recorded recipe is no longer here fails by name, and no newer
-version takes its place. A run that was cut off is run again. `recab copy --fresh`
+version takes its place. A run that was cut off is run again. `recab copy`
 keeps nothing of the other root and runs none of this.
 
 **Accounts.** On A/B, `/etc` is this computer's settings, shared by both roots
