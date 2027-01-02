@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The command line, help, errors and manual say that the shipped recipes are a starting set, not a gate: a recipe can be written or updated for any program, in your own folder or passed as a file. Not-found and empty-list messages say how, `update` says how to move to a newer version, and `ABOUT`/`PACKAGE` requirements name published and package recipes instead of calling every recipe a catalog recipe.
 - Recipe no longer reads the program updates that recupdate kept in `/var/lib/recupdate/app-updates`. A system that has some gets each program from the next system release.
 - `recipe --system release-state --json` no longer has the field `apps`.
 - `recipe --system installed --json` gives each package `part_of_system`: one of the system's own programs, which is updated like any other and not removed.

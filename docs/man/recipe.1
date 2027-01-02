@@ -56,7 +56,8 @@ carries the published host paths in outputs.
 .PP
 OS artifact producers and user-managed software use the same format and engine.
 In the LevitateOS workspace, distro/builder/os-recipes is the builder's collection
-and the top-level recipes directory is the user catalog (starting with ripgrep).
+and the top-level recipes directory holds the shipped user recipes (starting with
+ripgrep), a starting set; a recipe of your own in a folder or file works the same way.
 The builder composes OS images from published outputs; recab owns the two roots of an A/B system.
 The CLI activates directory outputs named package through an atomic profile switch.
 The library and builder (--no-activate) continue to consume outputs only.
@@ -528,7 +529,7 @@ storage, when it can be read.
 .TP
 .B list
 List declared recipe metadata without evaluating setup/helper code.
-This lists available recipe files, not installed applications.
+This lists recipe files found in your recipe folder and the added sources, not installed applications.
 With \fB\-\-json\fR, print one entry per recipe for a front end: name, version,
 description, path, ABOUT (including its libc list), NEEDS, dependency names and the steps it has, the functions it defines, its upstream and its state on this system (none, downloaded, built or installed) with the keep option,
 and for each recipe runs_here and not_runnable_reason (whether this system's C

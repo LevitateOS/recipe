@@ -601,7 +601,7 @@ fn stage(stage: &Stage<'_>) -> Result<()> {
     }
     ensure!(
         catalog.join("index.json").is_file(),
-        "{} has no index.json; run 'recipe index' in that catalog and commit it",
+        "{} has no index.json; run 'recipe index' in that source folder and commit it",
         catalog.display()
     );
     let prefix_text = prefix.to_str().context("--prefix is not valid UTF-8")?;

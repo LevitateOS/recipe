@@ -6,15 +6,16 @@ Recipe is and how to install it, start at the [front page](../README.md).
 ## One engine, two consumers
 
 In the LevitateOS workspace, `distro/builder/os-recipes/` holds OS artifact
-producers, and the top-level `recipes/` directory is the user-managed software
-catalog. The builder selects its own collection
+producers, and the top-level `recipes/` directory holds the shipped user
+recipes, a starting set. The builder selects its own collection
 with `--recipes-path DIR` and `--no-activate`; normal CLI lookup uses an explicitly selected
-catalog, or the user's XDG recipe directory and then the sources, of which the
-image ships the official one in `/usr/share/recipe/sources`.
-Both use this engine, the same recipe format (API 1, see
+collection, or the user's XDG recipe directory and then the sources, of which the
+image ships the official one in `/usr/share/recipe/sources`. A recipe file can
+also be installed directly by path, and a folder of your own recipes is a source
+too. Both use this engine, the same recipe format (API 1, see
 `WRITING_RECIPES.md`) and the same Ginux execution rules. Directory placement expresses ownership, not a new recipe type
 or permission boundary. This repository's `examples/` and `tests/` are engine
-examples and fixtures, not the application catalog.
+examples and fixtures, not shipped application recipes.
 
 The OS builder assembles published products into images; `recab` owns the two
 roots of an A/B system (see "System software on A/B installations"). Apps bundled in a desktop image belong to that
@@ -55,8 +56,8 @@ refuse conflicting ownership and administrator edits.
 
 `recipe installed` and `state` say which software is in the running (booted)
 root and which is in the other root and becomes active when that root is booted.
-`update` resolves the current catalog first, then falls back to the recipe the
-package was installed from.
+`update` resolves the newest recipe it finds in the recipe folder or the sources
+first, then falls back to the recipe the package was installed from.
 
 `recipe --system updates` says what `recipe --system update` would change in the
 other root, and `recipe --system history` lists the system changes that are in a
@@ -435,7 +436,7 @@ every installed package but `base`, each 64-bit ELF file whose `DT_NEEDED`
 libraries resolve nowhere in the root (its own `RUNPATH`/`RPATH`, its own folder
 and the package's folders that hold a file of that name, the loader paths of
 `etc/ld.so.conf` or `etc/ld-musl-<arch>.path`, the default folders). The way
-forward of a catalog program is `recipe --system remove NAME && recipe --system
+forward of a program's recipe is `recipe --system remove NAME && recipe --system
 install NAME`, which builds it again against the root's libraries; of a release
 group (its recipe is in the base's release recipes) it is the next release,
 because reinstalling the same pins changes nothing, or finishing the installed
@@ -583,7 +584,7 @@ once: a continued file could still fail its SHA-256.
 The SHA-256 of the complete file decides; when a continued file fails it, the
 file is downloaded whole once. The part is deleted when the step ends.
 `--package-root DIR` retains an independent profile and `--no-activate` retains
-output-only builder execution. Other commands, including catalog listing and
+output-only builder execution. Other commands, including recipe listing and
 validation, keep their normal routes.
 
 ## Install on another Linux
@@ -624,9 +625,9 @@ name. Several recipes update in one run (`recipe update ripgrep fd`), each on it
 own: one failure neither undoes nor stops the others, the result names every one
 with its outcome, and the exit is not zero when one failed. `recipe install
 ripgrep fd` installs several the same way. A reviewed newer
-recipe can be placed in the user's override catalog
+recipe can be placed in the user's own recipe folder
 independently of an OS image update. Explicit `--recipes-path` or `$RECIPE_PATH`
-selects only that catalog; otherwise the XDG recipe directory overrides matching
+selects only that collection; otherwise the XDG recipe directory overrides matching
 shipped recipe filenames. `recipe updates --upstream [NAME...]` asks upstream
 (each recipe's `UPSTREAM` or `latest()`) whether a newer version exists and only
 tells; nothing is changed.
@@ -728,7 +729,7 @@ history [--json]` lists the system changes that are in a root, from
 A/B, the root's path otherwise) and its `source`; the base and the groups of an
 applied release are in it, and so is a change that was finished by `recover`.
 
-The OS builder packages the public catalog, the `ginux` CLI
+The OS builder packages the shipped recipes, the `ginux` CLI
 (`/usr/libexec/recipe/ginux`), the Ginux helper, image tool, runtime and
 allocator (`/usr/libexec/ginux/{ginux-helper,ginux-image,ginux-runtime}`,
 `/usr/lib64/ginux/libginux_allocator.so`), Recipe's guard
@@ -1094,9 +1095,9 @@ existing prepared artifacts.
     `SOURCE:NAME` of a remote source then takes the release's recipe too, with a
     note on stderr. A release recipe's dependencies resolve beside it, within the
     release, and a remote recipe's dependencies that the release carries are
-    taken from the release, so a catalog's copy of a group never replaces the
+    taken from the release, so a remote source's copy of a group never replaces the
     release's.
-  - A system group of a remote source (the LevitateOS catalog, say) is not
+  - A system group of a remote source (a public source, say) is not
     installed, whether or not the release carries the name. `list --json` marks
     it, and any remote recipe the release carries by name, `runs_here: false`,
     `not_runnable_override: null`, with a one-sentence `not_runnable_reason`;

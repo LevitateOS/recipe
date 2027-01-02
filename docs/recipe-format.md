@@ -38,8 +38,8 @@ done, installs, removes and cleans up.
 |---|---|---|
 | `RECIPE_API` | `const`, the number 1 | yes |
 | `NEEDS` | `const`, literal map | yes, in every recipe and in every child |
-| `ABOUT` | `const`, literal map | for catalog recipes |
-| `PACKAGE` | `const`, literal map | for catalog recipes |
+| `ABOUT` | `const`, literal map | for a recipe in a published source (`recipe index`) |
+| `PACKAGE` | `const`, literal map | for a `package` or `system` output |
 | `SOURCES` | `const`, literal map | no |
 | `FILES` | `const`, literal list | no |
 | `PACKAGES` | `const`, literal list or map | no |
@@ -58,7 +58,9 @@ done, installs, removes and cleans up.
 "Literal" means what it means for `NEEDS` and `ABOUT`: plain data, no helper
 calls, no variables, no arithmetic. Recipe reads every declaration without
 running the recipe, so `recipe list`, `info`, `index`, `validate`, the pin
-generator and the app can show them.
+generator and the app can show them. A source publishes its index of recipes;
+the recipes shipped with a system are a starting set, and a recipe in your own
+folder or passed by file path works the same way.
 
 A recipe may define other functions and constants of its own. The names
 above are reserved. A recipe that defines a function named `acquire`,
@@ -386,7 +388,7 @@ How a source arrives:
 - In `build(src, out)`, `src.NAME` is the path of the unpacked folder, of the
   single file, or of the checkout.
 
-Who relies on what: every prebuilt catalog recipe (archives and plain files:
+Who relies on what: every prebuilt shipped recipe (archives and plain files:
 `jq`, `claude-code` and `muse` download single programs; `rclone` and `ninja`
 are `zip`), `gxx` (three `rpm` sources unpacked into one tree), `rec-apps`
 and the `xlibre` group (`libc`), `steam` (Valve's tarball beside packages),
@@ -489,7 +491,7 @@ const PACKAGES = #{
 - `glibc_i686`: 32-bit seeds, glibc only (`lib32`).
 
 What Recipe does with them, in this order, for a recipe with `PACKAGES` and
-no `build` function (every catalog group except `lib32`):
+no `build` function (every shipped group except `lib32`):
 
 1. Download every pin for this system, as sources (offline cache first).
 2. Unpack every package into the output tree, natively, without scripts, in

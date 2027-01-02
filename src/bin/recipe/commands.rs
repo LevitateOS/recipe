@@ -2360,7 +2360,7 @@ pub(super) fn resolve_recipe_path(recipe: &Path, lookup: &Lookup) -> Result<Path
     }
 
     anyhow::bail!(
-        "Recipe not found: {}\nSearched in the current directory, the sources and: {}\nNext: run 'recipe list' to see available recipes, or pass a .rhai file path.",
+        "Recipe not found: {}\nSearched in the current directory, the sources and: {}\nNext: run 'recipe list' to see the recipes in the added sources, or write the recipe yourself: put NAME.rhai in a folder and run 'recipe source add --path FOLDER', or pass its .rhai path directly.",
         recipe.display(),
         lookup
             .folders
@@ -2482,7 +2482,7 @@ fn updates(store: &PackageStore, lookup: &Lookup) -> Result<serde_json::Value> {
             Ok(Some(entry)) => entry,
             Ok(None) => {
                 problems.push(serde_json::json!({"name": installed.name,
-                    "problem": "no recipe for it is in the collection or the sources any more"}));
+                    "problem": "no recipe for it is in the collection or the added sources any more — add the folder or source it came from to update it"}));
                 continue;
             }
             Err(error) => {
@@ -2606,7 +2606,7 @@ fn upstream_check(
                 update_candidate(store, installed, lookup, &catalog).and_then(|entry| {
                     entry.map(|entry| (entry, None)).ok_or_else(|| {
                         anyhow::anyhow!(
-                            "no recipe for it is in the collection or the sources any more"
+                            "no recipe for it is in the collection or the added sources any more — add the folder or source it came from to update it"
                         )
                     })
                 })
@@ -2662,7 +2662,7 @@ fn print_updates(result: &serde_json::Value) {
                 println!("  {name}: upstream could not be asked: {error}");
             } else if row["newer"] == true {
                 println!(
-                    "  {name}: upstream has {}, this recipe installs {}",
+                    "  {name}: upstream has {}, this recipe installs {} — update the recipe (version and checksum), then 'recipe update {name}'",
                     row["latest"].as_str().unwrap_or("?"),
                     row["recipe_version"].as_str().unwrap_or("?"),
                 );
@@ -2987,7 +2987,7 @@ fn list_recipes_inner(
         bin_support::warning(problem["problem"].as_str().unwrap_or_default());
     }
     if recipes.is_empty() {
-        bin_support::info("No recipes found in the selected collections");
+        bin_support::info("No recipes found in the selected collections. Write one: put NAME.rhai in a folder and run 'recipe source add --path FOLDER', or pass the file to 'recipe install ./NAME.rhai'.");
     }
 
     Ok(None)

@@ -28,7 +28,10 @@ refused with the line to change.
 OS artifact producers and user-managed software use the same format and engine.
 In the LevitateOS workspace they live in `distro/builder/os-recipes/` and
 `recipes/`. Their consumer owns deployment: the builder composes OS images, the
-CLI activates `package` outputs.
+CLI activates `package` outputs. The shipped recipes are a starting set, not a
+gate: a recipe in your own folder or a `.rhai` file you pass to `recipe install`
+works the same way, and a recipe of your own overrides a shipped one of the same
+name.
 
 ## The parts of a recipe
 
@@ -36,8 +39,8 @@ CLI activates `package` outputs.
 | --- | --- | --- |
 | `RECIPE_API` | `const`, the number 1 | yes |
 | `NEEDS` | `const`, literal map | yes, also in every child of `extends` |
-| `ABOUT` | `const`, literal map | for catalog recipes |
-| `PACKAGE` | `const`, literal map | for catalog recipes |
+| `ABOUT` | `const`, literal map | for a recipe in a published source (`recipe index`) |
+| `PACKAGE` | `const`, literal map | for a `package` or `system` output |
 | `SOURCES` | `const`, literal map | no |
 | `FILES` | `const`, literal list | no |
 | `PACKAGES` | `const`, literal list or map | no |
@@ -61,7 +64,7 @@ reserved.
 
 ## A prebuilt program
 
-Most catalog recipes are declarations only. This is all `ripgrep` needs:
+Most shipped recipes are declarations only. This is all `ripgrep` needs:
 
 ```rhai
 const RECIPE_API = 1;

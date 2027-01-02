@@ -2097,9 +2097,9 @@ fn updates_command(cli: &Cli) -> Result<()> {
             Ok(None) => {
                 problems.push(serde_json::json!({"name": package.name,
                 "problem": if catalog.missing.is_empty() {
-                    "no recipe for it is in the collection or the sources any more"
+                    "no recipe for it is in the collection or the added sources any more — add the folder or source it came from to update it"
                 } else {
-                    "no recipe for it is in the collection or the sources whose list is here"
+                    "no recipe for it is in the collection or the added sources whose list is here"
                 }}));
                 continue;
             }

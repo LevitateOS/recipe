@@ -391,7 +391,7 @@ pub fn release_refusal(entry: &serde_json::Value, release: &Release) -> Option<S
         ));
     }
     is_system_group(entry).then(|| format!(
-        "{name} is a system group, which comes only with a system release ({} here) and is not installed from a catalog; a newer system release brings newer groups, and a recipe folder of your own (recipe source add --path FOLDER) can hold your own recipe for it.",
+        "{name} is a system group, which comes only with a system release ({} here) and is not installed from a remote source; a newer system release brings newer groups, and a recipe folder of your own (recipe source add --path FOLDER) can hold your own recipe for it.",
         release.title
     ))
 }
@@ -1193,7 +1193,7 @@ impl Sources {
         let index = self.index(source, fresh)?;
         let own = index.recipe(recipe).with_context(|| {
             format!(
-                "{} has no recipe named {recipe}\nNext: 'recipe list' shows what it holds.",
+                "{} has no recipe named {recipe}\nNext: 'recipe list' shows the recipes it holds, or write the recipe in a folder of your own and add it with 'recipe source add --path FOLDER'.",
                 source.name
             )
         })?;

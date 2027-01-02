@@ -53,7 +53,7 @@ For the rest, build from source.
 ## Use
 
 ```sh
-recipe list                 # what there is
+recipe list                 # the recipes in the added sources
 recipe info ripgrep         # what a recipe installs and what it may use
 recipe install ripgrep      # for yourself, in ~/.local/share/recipe, no root needed
 recipe updates              # what can be updated
@@ -66,12 +66,21 @@ are on your `PATH`. Software for the whole computer is installed as root, with
 `recipe --system install NAME`. On a system with two root partitions, A and B,
 that goes into the partition that is not running and is active when you start it.
 
-Recipes come from sources. The official one is
+Recipe is for any program, not only the ones already written: a recipe is a
+short readable file, and you or your agent can write or update one. The shipped
+recipes are a starting set. The official source is
 [LevitateOS/recipes](https://github.com/LevitateOS/recipes), which the packages
-bring with them. A folder of your own recipes is a source too:
+bring with them.
+
+A folder of your own recipes is a source too. The user recipe folder is
+`$XDG_DATA_HOME/recipe/recipes` (normally `~/.local/share/recipe/recipes`; for
+a system change `/var/lib/recipe/recipes`), read as yours and overriding a
+shipped recipe of the same name. Add another folder, or install one recipe file
+directly:
 
 ```sh
 recipe source add --path ~/my-recipes
+recipe install ./NAME.rhai
 ```
 
 ## How recipes are kept in bounds

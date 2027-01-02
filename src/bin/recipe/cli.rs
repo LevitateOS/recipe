@@ -32,7 +32,7 @@ fn parse_size(text: &str) -> Result<u64, String> {
 
 #[derive(Parser)]
 #[command(name = "recipe")]
-#[command(about = "Local-first package manager using Rhai recipes")]
+#[command(about = "Local-first package manager using Rhai recipes — you or your agent write the recipes; Recipe downloads, checks, builds and installs them")]
 #[command(version)]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -269,7 +269,7 @@ pub(crate) enum Commands {
 
     /// Update installed packages to the versions pinned by their current recipes
     #[command(
-        after_help = "Examples:\n  recipe update ripgrep\n  recipe update ripgrep fd\n  sudo recipe --system update ripgrep fd\n\nUses the current catalog recipe, or the installed source path if no catalog entry\nexists. It does not edit version pins or fetch an unverified latest release.\nThe previous package remains active until the replacement is active; then it is\ndeleted. Several names update each on its own: one failure neither undoes nor\nstops the others, the plan event lists them all, each failure is a step with\nstatus failed, and the exit is not zero when one failed. A program that is not\ninstalled is a failure.\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed and\nversion, or error (and stopped, when a stop kept it from being done)."
+        after_help = "Examples:\n  recipe update ripgrep\n  recipe update ripgrep fd\n  sudo recipe --system update ripgrep fd\n\nUses the newest recipe found for it in your recipe folder or the sources, or the\nrecipe it was installed from if none is found. It does not edit version pins or\nfetch an unverified latest release: to move to a newer version, edit its recipe\n(version and checksum) and run update. Recipe never edits a recipe itself.\nThe previous package remains active until the replacement is active; then it is\ndeleted. Several names update each on its own: one failure neither undoes nor\nstops the others, the plan event lists them all, each failure is a step with\nstatus failed, and the exit is not zero when one failed. A program that is not\ninstalled is a failure.\n\nWith --json the result, of one name or several and also when it failed, has\n\"outcomes\": one entry per recipe with recipe, name and ok, and changed and\nversion, or error (and stopped, when a stop kept it from being done)."
     )]
     Update {
         /// Recipe path or recipe name. Name lookup follows the same rules as `recipe install`.
@@ -392,7 +392,7 @@ pub(crate) enum Commands {
         recipe: PathBuf,
     },
 
-    /// List recipe declarations in the selected collection, not installed applications
+    /// List recipe declarations in the selected collection (your recipe folder and the sources, or --recipes-path), not installed applications
     #[command(
         after_help = "Examples:\n  recipe list\n  recipe list --recipes-path ./recipes\n  recipe list --json\n\n--json prints one entry per recipe for a front end: name, version, description,\nABOUT, NEEDS, dependency names, steps, functions, upstream, and the state on this\nsystem, the recipe file's SHA-256, whether this system can run it (runs_here,\nelse not_runnable_reason), where the recipe runs (runs_in: host or ginux; null\nfor a recipe of a remote source whose index does not say) and why this account\ncannot run it for itself (account_reason, null when it can). Nothing is run and no Ginux is needed. A recipe that cannot be read is reported under \"problems\"."
     )]

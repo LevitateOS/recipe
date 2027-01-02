@@ -368,7 +368,7 @@ pub fn index(folder: &Path) -> Result<Index> {
         // what a front end shows (docs/recipe-format.md, section 1).
         if compiled.declared.about.is_none() {
             problems.push(format!(
-                "{recipe}: a catalog recipe declares ABOUT, what a front end shows about it"
+                "{recipe}: a recipe in a published source declares ABOUT, what a front end shows about it"
             ));
             continue;
         }
