@@ -3868,22 +3868,46 @@ static NOTE: std::sync::Mutex<Option<(String, serde_json::Value)>> = std::sync::
 /// For a report (which never recovers): whether `root` holds the journal of
 /// a system change, remembered for [`noted`].
 fn pending_report(cli: &Cli, root: &Path) {
-    let Some(operation) = system::pending_change(root) else {
+    let eff = system::effects_due(root);
+    let ld = system::ldconfig_due(root);
+    if let Some(operation) = system::pending_change(root) {
+        let running = change_running(cli);
+        let line = system::pending_change_line(&operation, running);
+        let field = serde_json::json!({
+            "operation": operation,
+            "state": match running {
+                Some(true) => "running",
+                Some(false) => "interrupted",
+                None => "unknown",
+            },
+            "root": root,
+            "effects_due": eff,
+            "ldconfig_due": ld,
+            "message": line,
+        });
+        *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((line, field));
         return;
-    };
-    let running = change_running(cli);
-    let line = system::pending_change_line(&operation, running);
-    let field = serde_json::json!({
-        "operation": operation,
-        "state": match running {
-            Some(true) => "running",
-            Some(false) => "interrupted",
-            None => "unknown",
-        },
-        "root": root,
-        "message": line,
-    });
-    *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((line, field));
+    }
+    if eff || ld {
+        let what = match (eff, ld) {
+            (true, true) => "menus, icons, and the library cache",
+            (true, false) => "menus and icons",
+            (false, true) => "the library cache",
+            (false, false) => unreachable!(),
+        };
+        let line = format!(
+            "Rebuilding {what} is still due in {} from an earlier system change; run 'recipe --system recover' or the next system change finishes it.",
+            root.display()
+        );
+        let field = serde_json::json!({
+            "state": "effects_due",
+            "root": root,
+            "effects_due": eff,
+            "ldconfig_due": ld,
+            "message": line,
+        });
+        *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((line, field));
+    }
 }
 
 /// Add the journal line [`pending_report`] found to a report's text and its
