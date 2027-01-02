@@ -93,11 +93,33 @@ const NOT_BASE: [&str; 9] = [
     "lost+found",
 ];
 
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct BasePrefix {
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct BaseTail {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Archive {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    /// Optional frame-1 metadata for a split `base.tar.zst` (docs/smaller-os-update.md).
+    #[serde(default)]
+    pub prefix: Option<BasePrefix>,
+    /// Optional tail file (compiler image) covered by frame 2 of a split `base.tar.zst`.
+    #[serde(default)]
+    pub tail: Option<BaseTail>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -186,29 +208,44 @@ pub fn installed(root: &Path) -> Result<Option<Installed>> {
 
 /// Check archive sizes and `recipes.tar.zst` SHA-256 before unpacking;
 /// `base.tar.zst`'s SHA-256 is verified in-stream during [`unpack_base`] to
-/// avoid a separate 900 MB disk read pass.
+/// avoid a separate 900 MB disk read pass. Accepts frame-1 prefix size when
+/// `base.prefix` and `base.tail` are declared in the manifest.
 pub fn verify_before_unpack(folder: &Path, release: &Release) -> Result<()> {
     let m = &release.manifest;
-    let files = [
-        (BASE_ARCHIVE, m.base.size),
-        (RECIPES_ARCHIVE, m.recipes.size),
-    ];
-    for (name, size) in files {
-        let path = folder.join(name);
-        let md = fs::metadata(&path).with_context(|| {
-            format!(
-                "{} has no {name}; `recupdate fetch` downloads the release into its folder",
-                folder.display()
-            )
-        })?;
-        ensure!(
-            md.is_file() && md.len() == size,
-            "{} is {} bytes; the release manifest says {size}. Fetch the release again.",
-            path.display(),
-            md.len()
-        );
-    }
+    let base_path = folder.join(BASE_ARCHIVE);
+    let base_md = fs::metadata(&base_path).with_context(|| {
+        format!(
+            "{} has no {BASE_ARCHIVE}; `recupdate fetch` downloads the release into its folder",
+            folder.display()
+        )
+    })?;
+    let prefix_ok = m
+        .base
+        .prefix
+        .as_ref()
+        .zip(m.base.tail.as_ref())
+        .is_some_and(|(p, _)| base_md.len() == p.size);
+    ensure!(
+        base_md.is_file() && (base_md.len() == m.base.size || prefix_ok),
+        "{} is {} bytes; the release manifest says {}. Fetch the release again.",
+        base_path.display(),
+        base_md.len(),
+        m.base.size
+    );
     let recipes_path = folder.join(RECIPES_ARCHIVE);
+    let recipes_md = fs::metadata(&recipes_path).with_context(|| {
+        format!(
+            "{} has no {RECIPES_ARCHIVE}; `recupdate fetch` downloads the release into its folder",
+            folder.display()
+        )
+    })?;
+    ensure!(
+        recipes_md.is_file() && recipes_md.len() == m.recipes.size,
+        "{} is {} bytes; the release manifest says {}. Fetch the release again.",
+        recipes_path.display(),
+        recipes_md.len(),
+        m.recipes.size
+    );
     let have = target::hash_all(&[recipes_path.as_path()])?
         .into_iter()
         .next()
@@ -224,29 +261,51 @@ pub fn verify_before_unpack(folder: &Path, release: &Release) -> Result<()> {
 
 /// Check the two archives of the release folder `folder` against the
 /// manifest's sizes and SHA-256 values, before anything is unpacked.
+/// Accepts frame-1 prefix size/hash when `base.prefix` and `base.tail` are present.
 pub fn verify(folder: &Path, release: &Release) -> Result<()> {
     let m = &release.manifest;
-    let files = [
-        (BASE_ARCHIVE, m.base.size, &m.base.sha256),
-        (RECIPES_ARCHIVE, m.recipes.size, &m.recipes.sha256),
-    ];
-    let paths: Vec<PathBuf> = files.iter().map(|(n, _, _)| folder.join(n)).collect();
-    for ((name, size, _), path) in files.iter().zip(&paths) {
-        let md = fs::metadata(path).with_context(|| {
-            format!(
-                "{} has no {name}; `recupdate fetch` downloads the release into its folder",
-                folder.display()
-            )
-        })?;
-        ensure!(
-            md.is_file() && md.len() == *size,
-            "{} is {} bytes; the release manifest says {size}. Fetch the release again.",
-            path.display(),
-            md.len()
-        );
-    }
-    let digests = target::hash_all(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
-    for ((name, _, want), have) in files.iter().zip(digests) {
+    let base_path = folder.join(BASE_ARCHIVE);
+    let base_md = fs::metadata(&base_path).with_context(|| {
+        format!(
+            "{} has no {BASE_ARCHIVE}; `recupdate fetch` downloads the release into its folder",
+            folder.display()
+        )
+    })?;
+    let base_want_sha = match (&m.base.prefix, &m.base.tail) {
+        (Some(prefix), Some(_)) if base_md.len() == prefix.size => &prefix.sha256,
+        _ => {
+            ensure!(
+                base_md.is_file() && base_md.len() == m.base.size,
+                "{} is {} bytes; the release manifest says {}. Fetch the release again.",
+                base_path.display(),
+                base_md.len(),
+                m.base.size
+            );
+            &m.base.sha256
+        }
+    };
+    let recipes_path = folder.join(RECIPES_ARCHIVE);
+    let recipes_md = fs::metadata(&recipes_path).with_context(|| {
+        format!(
+            "{} has no {RECIPES_ARCHIVE}; `recupdate fetch` downloads the release into its folder",
+            folder.display()
+        )
+    })?;
+    ensure!(
+        recipes_md.is_file() && recipes_md.len() == m.recipes.size,
+        "{} is {} bytes; the release manifest says {}. Fetch the release again.",
+        recipes_path.display(),
+        recipes_md.len(),
+        m.recipes.size
+    );
+    let digests = target::hash_all(&[base_path.as_path(), recipes_path.as_path()])?;
+    for ((name, want), have) in [
+        (BASE_ARCHIVE, base_want_sha),
+        (RECIPES_ARCHIVE, &m.recipes.sha256),
+    ]
+    .iter()
+    .zip(digests)
+    {
         ensure!(
             have.eq_ignore_ascii_case(want),
             "{name} in {} does not have the SHA-256 the release manifest names ({have} instead of {want}). Fetch the release again.",
@@ -511,6 +570,47 @@ pub fn unpack_base(
     use std::os::unix::fs::MetadataExt;
 
     let archive = folder.join(BASE_ARCHIVE);
+    let archive_len = fs::metadata(&archive)
+        .with_context(|| format!("reading {}", archive.display()))?
+        .len();
+    let prefix_mode = match (&release.manifest.base.prefix, &release.manifest.base.tail) {
+        (Some(prefix), Some(tail)) if archive_len == prefix.size => {
+            let rel = tail.path.trim_start_matches('/');
+            ensure!(
+                !rel.is_empty() && !rel.contains(".."),
+                "RECUPDATE_TAIL_MISMATCH: invalid tail path {:?}",
+                tail.path
+            );
+            let live = root.join(rel);
+            let meta = fs::symlink_metadata(&live).map_err(|err| {
+                anyhow::anyhow!(
+                    "RECUPDATE_TAIL_MISMATCH: {} is unavailable ({err})",
+                    live.display()
+                )
+            })?;
+            ensure!(
+                meta.is_file()
+                    && meta.len() == tail.size
+                    && (meta.mode() & 0o7777) == tail.mode
+                    && meta.uid() == tail.uid
+                    && meta.gid() == tail.gid,
+                "RECUPDATE_TAIL_MISMATCH: {} metadata does not match the release manifest",
+                live.display()
+            );
+            let actual_sha = target::hash_all(&[live.as_path()])?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            ensure!(
+                actual_sha.eq_ignore_ascii_case(&tail.sha256),
+                "RECUPDATE_TAIL_MISMATCH: {} has SHA-256 {actual_sha}, expected {}",
+                live.display(),
+                tail.sha256
+            );
+            Some((prefix.clone(), tail.clone()))
+        }
+        _ => None,
+    };
     let tee = TeeSha256 {
         inner: fs::File::open(&archive)?,
         hasher: Sha256::new(),
@@ -518,7 +618,14 @@ pub fn unpack_base(
     let file = BufReader::with_capacity(256 * 1024, tee);
     let decoder = zstd::stream::read::Decoder::new(file)
         .with_context(|| format!("{} is not zstd", archive.display()))?;
-    let mut tar = tar::Archive::new(decoder);
+    // When unpacking frame 1 alone, append two zero tar blocks after zstd EOF so tar::Archive
+    // terminates cleanly while TeeSha256 only hashes the compressed frame-1 bytes.
+    let eof_pad: &[u8] = if prefix_mode.is_some() {
+        &[0u8; 1024]
+    } else {
+        &[]
+    };
+    let mut tar = tar::Archive::new(decoder.chain(std::io::Cursor::new(eof_pad)));
     let mut files: BTreeMap<String, Entry> = BTreeMap::new();
     let mut seeds: BTreeMap<String, Entry> = BTreeMap::new();
     let mut paths: BTreeMap<String, String> = BTreeMap::new();
@@ -769,17 +876,39 @@ pub fn unpack_base(
         }
     }
     // Drain any trailing compressed bytes so the tee SHA-256 covers the whole
-    // `base.tar.zst` file, then verify against the release manifest.
-    let mut buf_reader = tar.into_inner().finish();
+    // `base.tar.zst` file (or frame 1 in prefix mode), then verify against the manifest.
+    let (decoder, _pad) = tar.into_inner().into_inner();
+    let mut buf_reader = decoder.finish();
     let _ = std::io::copy(&mut buf_reader, &mut std::io::sink())?;
     let tee = buf_reader.into_inner();
     let base_digest = hex::encode(tee.into_inner().hasher.finalize());
+    let expected_digest = match &prefix_mode {
+        Some((prefix, _)) => prefix.sha256.as_str(),
+        None => release.manifest.base.sha256.as_str(),
+    };
     ensure!(
-        base_digest.eq_ignore_ascii_case(&release.manifest.base.sha256),
-        "{BASE_ARCHIVE} in {} does not have the SHA-256 the release manifest names ({base_digest} instead of {}). Fetch the release again.",
-        folder.display(),
-        release.manifest.base.sha256
+        base_digest.eq_ignore_ascii_case(expected_digest),
+        "{BASE_ARCHIVE} in {} does not have the SHA-256 the release manifest names ({base_digest} instead of {expected_digest}). Fetch the release again.",
+        folder.display()
     );
+    if let Some((_, tail)) = &prefix_mode {
+        let rel = tail.path.trim_start_matches('/').to_owned();
+        let entry = Entry {
+            kind: "file".into(),
+            mode: tail.mode,
+            uid: tail.uid,
+            gid: tail.gid,
+            user: None,
+            group: None,
+            xattrs: BTreeMap::new(),
+            link: None,
+            sha256: Some(tail.sha256.to_ascii_lowercase()),
+        };
+        paths.insert(rel.clone(), rel.clone());
+        kinds.insert(rel.clone(), "file".into());
+        verified_untouched.insert(rel.clone(), entry.clone());
+        files.insert(rel, entry);
+    }
     ensure!(
         !files.is_empty(),
         "the base archive of {} holds no files",
@@ -1155,6 +1284,8 @@ pub fn record_base(tree: &Path, manifest: &Path) -> Result<Recorded> {
                 url: String::new(),
                 sha256: String::new(),
                 size: 0,
+                prefix: None,
+                tail: None,
             },
             boot: None,
             recipes: RecipesArchive {

@@ -53,6 +53,18 @@ pub struct Signed {
     pub signer: String,
 }
 
+/// Outcome of a conditional channel fetch.
+pub enum ConditionalSigned {
+    /// Server reported the channel file is unchanged (`HTTP 304`).
+    NotModified { url: String },
+    /// A freshly fetched and signature-verified file, with optional `ETag`.
+    Signed {
+        signed: Signed,
+        url: String,
+        etag: Option<String>,
+    },
+}
+
 /// Download `url` and its `.sig`, and check the signature over the exact bytes. A file that
 /// arrives and is not signed well is [`ChannelRejected`]; one that does not arrive is not.
 pub fn fetch(trust: &Trust, url: &str) -> Result<Signed> {
@@ -61,33 +73,67 @@ pub fn fetch(trust: &Trust, url: &str) -> Result<Signed> {
 
 /// [`fetch`] of a file that may hold `limit` bytes.
 pub fn fetch_within(trust: &Trust, url: &str, limit: u64) -> Result<Signed> {
-    let sig_url = format!("{url}.sig");
-    let download = || -> Result<(Vec<u8>, Vec<u8>)> {
-        Ok((
-            crate::net::get_bounded(url, limit)?,
-            crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?,
-        ))
-    };
-    // The two files are served from a cache of their own each: right after a release is
-    // published one can be new and the other still old. Both once more then.
-    let (mut bytes, mut sig) = download()?;
-    let mut signer = trust.verify(&bytes, &sig, url, &sig_url);
-    if signer.as_ref().is_err_and(is_mismatch) {
-        (bytes, sig) = download()?;
-        signer = trust.verify(&bytes, &sig, url, &sig_url);
+    match fetch_conditional(trust, &[url.to_owned()], limit, None)? {
+        ConditionalSigned::Signed { signed, .. } => Ok(signed),
+        ConditionalSigned::NotModified { .. } => unreachable!("no etag was sent"),
     }
-    let signer = signer
-        .map_err(|error| {
-            if is_mismatch(&error) {
-                error.context(
-                    "a release published in the last few minutes can cause this, so try again shortly",
-                )
-            } else {
-                error
-            }
+}
+
+/// [`fetch_within`] trying mirror URLs in order on transport/404/429/5xx failures.
+pub fn fetch_within_mirrors(trust: &Trust, urls: &[String], limit: u64) -> Result<Signed> {
+    match fetch_conditional(trust, urls, limit, None)? {
+        ConditionalSigned::Signed { signed, .. } => Ok(signed),
+        ConditionalSigned::NotModified { .. } => unreachable!("no etag was sent"),
+    }
+}
+
+/// Fetch a signed channel file trying `urls` in order, optionally passing
+/// `If-None-Match` (`etag`) to the primary URL (or matching URL). Returns
+/// [`ConditionalSigned::NotModified`] on HTTP `304`.
+pub fn fetch_conditional(
+    trust: &Trust,
+    urls: &[String],
+    limit: u64,
+    etag: Option<(&str, &str)>,
+) -> Result<ConditionalSigned> {
+    crate::net::try_mirrors(urls, |url| {
+        let sig_url = format!("{url}.sig");
+        let send_etag = etag.and_then(|(etag_url, val)| (etag_url == url).then_some(val));
+        let (mut bytes, got_etag) =
+            match crate::net::get_bounded_conditional(url, limit, send_etag)? {
+                crate::net::ConditionalBytes::NotModified => {
+                    return Ok(ConditionalSigned::NotModified {
+                        url: url.to_owned(),
+                    });
+                }
+                crate::net::ConditionalBytes::Ok { bytes, etag } => (bytes, etag),
+            };
+        let mut sig = crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?;
+        // The two files are served from a cache of their own each: right after a release is
+        // published one can be new and the other still old. Both once more then.
+        let mut signer = trust.verify(&bytes, &sig, url, &sig_url);
+        if signer.as_ref().is_err_and(is_mismatch) {
+            bytes = crate::net::get_bounded(url, limit)?;
+            sig = crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?;
+            signer = trust.verify(&bytes, &sig, url, &sig_url);
+        }
+        let signer = signer
+            .map_err(|error| {
+                if is_mismatch(&error) {
+                    error.context(
+                        "a release published in the last few minutes can cause this, so try again shortly",
+                    )
+                } else {
+                    error
+                }
+            })
+            .context(ChannelRejected)?;
+        Ok(ConditionalSigned::Signed {
+            signed: Signed { bytes, sig, signer },
+            url: url.to_owned(),
+            etag: got_etag,
         })
-        .context(ChannelRejected)?;
-    Ok(Signed { bytes, sig, signer })
+    })
 }
 
 /// A release's manifest or signature from a folder: `name`'s file, read only up to

@@ -857,12 +857,42 @@ pub fn merge_tree(source: &Path, destination: &Path) -> Result<()> {
     save(destination, &result)
 }
 
+/// Metadata of a regular file deferred into frame 2 of a split `base.tar.zst`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TarTail {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// Write a root-owned-by-policy tar stream for EROFS. Staging metadata is never
 /// installed. A published producer's content hash prevents stale capabilities
 /// or setid modes from being attached to a replaced binary.
 pub fn write_tar(root: &Path, output: impl Write) -> Result<()> {
+    let mut no_tail: Option<std::io::Sink> = None;
+    write_tar_split(root, None, output, &mut no_tail)?;
+    Ok(())
+}
+
+/// Write a root tar stream split across two concatenated tar streams:
+/// - `prefix_out` receives all entries except `tail_rel`, with NO trailing tar EOF zero-blocks
+///   (so concatenating the two decompressed streams yields a single valid tar archive).
+/// - When `tail_rel` matches a regular file (with no xattrs), `tail_out` receives that member
+///   plus the tar EOF zero-blocks, and its metadata is returned.
+///
+/// When `tail_rel` is `None` or not found, `prefix_out` is finished normally and `Ok(None)` is
+/// returned.
+pub fn write_tar_split<W1: Write, W2: Write>(
+    root: &Path,
+    tail_rel: Option<&str>,
+    prefix_out: W1,
+    tail_out: &mut Option<W2>,
+) -> Result<Option<TarTail>> {
     let manifest = load(root)?;
-    let mut writer = tar::Builder::new(output);
+    let mut writer = tar::Builder::new(prefix_out);
     let mut files = Vec::new();
     let mut links = Vec::new();
     let mut to_hash: Vec<(String, PathBuf, String)> = Vec::new();
@@ -908,8 +938,18 @@ pub fn write_tar(root: &Path, output: impl Write) -> Result<()> {
             );
         }
     }
+    let tail_target = tail_rel.map(|p| p.trim_start_matches('/'));
+    let mut deferred_tail: Option<(String, Entry)> = None;
     let mut emitted = BTreeMap::new();
     for (name, entry) in files.into_iter().chain(links) {
+        if tail_out.is_some()
+            && tail_target == Some(name.as_str())
+            && entry.kind == "file"
+            && entry.xattrs.is_empty()
+        {
+            deferred_tail = Some((name, entry));
+            continue;
+        }
         let path = if name.is_empty() { "." } else { &name };
         let mut header = tar::Header::new_gnu();
         header.set_mode(entry.mode);
@@ -966,8 +1006,42 @@ pub fn write_tar(root: &Path, output: impl Write) -> Result<()> {
         }
         emitted.insert(name, entry);
     }
+    if let (Some((name, entry)), Some(out2)) = (deferred_tail, tail_out.as_mut()) {
+        // Leave prefix_out WITHOUT tar EOF zero-blocks so frame 1 + frame 2 concatenate cleanly.
+        let mut prefix_writer = writer.into_inner()?;
+        prefix_writer.flush()?;
+        drop(prefix_writer);
+        let full_path = root.join(&name);
+        let mut file = File::open(&full_path)?;
+        let size = file.metadata()?.len();
+        let sha256 = match &entry.sha256 {
+            Some(digest) => digest.clone(),
+            None => hash_all(&[full_path.as_path()])?
+                .into_iter()
+                .next()
+                .context("hashing tail file")?,
+        };
+        let mut tail_writer = tar::Builder::new(out2);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(entry.mode);
+        header.set_uid(entry.uid.into());
+        header.set_gid(entry.gid.into());
+        header.set_mtime(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(size);
+        tail_writer.append_data(&mut header, &name, &mut file)?;
+        tail_writer.finish()?;
+        return Ok(Some(TarTail {
+            path: name,
+            size,
+            sha256,
+            mode: entry.mode,
+            uid: entry.uid,
+            gid: entry.gid,
+        }));
+    }
     writer.finish()?;
-    Ok(())
+    Ok(None)
 }
 
 /// Declare an owned path absent in the next system selection.

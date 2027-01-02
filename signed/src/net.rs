@@ -105,6 +105,15 @@ pub enum CallError {
 /// Ask for `url`, or the bytes `range` of it, following at most [`MAX_REDIRECTS`] redirects and
 /// none from https to http.
 pub fn request(url: &str, range: Option<&str>) -> std::result::Result<ureq::Response, CallError> {
+    request_with_etag(url, range, None)
+}
+
+/// Like [`request`], optionally sending `If-None-Match`.
+pub fn request_with_etag(
+    url: &str,
+    range: Option<&str>,
+    if_none_match: Option<&str>,
+) -> std::result::Result<ureq::Response, CallError> {
     let mut require_https = validate_http_scheme(url).map_err(CallError::Refused)?;
     let mut current = url.to_owned();
     let agent = agent();
@@ -113,6 +122,9 @@ pub fn request(url: &str, range: Option<&str>) -> std::result::Result<ureq::Resp
         let mut req = agent.get(&current);
         if let Some(r) = range {
             req = req.set("Range", r);
+        }
+        if let Some(etag) = if_none_match {
+            req = req.set("If-None-Match", etag);
         }
         let response = match req.call() {
             Ok(r) => r,
@@ -190,27 +202,123 @@ fn describe(error: ureq::Error, url: &str) -> anyhow::Error {
     }
 }
 
-/// Download a small file into memory; refuse more than `limit` bytes.
-pub fn get_bounded(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let response = match request(url, None) {
-        Ok(r) => r,
-        Err(CallError::Status(code, req_url)) => {
-            return Err(anyhow::Error::new(NetError::Status { url: req_url, code }));
+/// Transient backoff delays (seconds) for small metadata fetches.
+const META_PAUSES: [u64; 3] = [1, 2, 4];
+
+/// Outcome of a conditional bounded GET.
+pub enum ConditionalBytes {
+    /// Server answered HTTP `304 Not Modified`.
+    NotModified,
+    /// Server answered with body bytes and optional `ETag` header.
+    Ok { bytes: Vec<u8>, etag: Option<String> },
+}
+
+fn is_retryable_call(err: &CallError) -> bool {
+    matches!(
+        err,
+        CallError::Transport(_) | CallError::Status(429 | 500..=599, _)
+    )
+}
+
+fn is_failover_error(err: &anyhow::Error) -> bool {
+    matches!(
+        net_error(err),
+        Some(
+            NetError::Transport { .. }
+                | NetError::Status { code: 404 | 429 | 500..=599, .. }
+        )
+    )
+}
+
+/// Try each URL in order, falling back only on transport, 404, 429, or 5xx errors.
+pub fn try_mirrors<T>(urls: &[String], mut f: impl FnMut(&str) -> Result<T>) -> Result<T> {
+    ensure!(!urls.is_empty(), "no URLs provided");
+    let mut last_err = None;
+    for (idx, url) in urls.iter().enumerate() {
+        match f(url) {
+            Ok(val) => return Ok(val),
+            Err(err) if idx + 1 < urls.len() && is_failover_error(&err) => {
+                eprintln!(
+                    "{}: warning: {err:#}; trying next mirror",
+                    crate::program()
+                );
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
         }
-        Err(CallError::Transport(err) | CallError::Refused(err)) => return Err(err),
-    };
+    }
+    Err(last_err.expect("urls is non-empty"))
+}
+
+/// Download a small file into memory; refuse more than `limit` bytes.
+/// Retries transient transport, 429, and 5xx failures with short backoff.
+pub fn get_bounded(url: &str, limit: u64) -> Result<Vec<u8>> {
+    match get_bounded_conditional(url, limit, None)? {
+        ConditionalBytes::Ok { bytes, .. } => Ok(bytes),
+        ConditionalBytes::NotModified => Err(anyhow::Error::new(NetError::Status {
+            url: url.to_owned(),
+            code: 304,
+        })),
+    }
+}
+
+/// Like [`get_bounded`], optionally sending `If-None-Match` and returning
+/// [`ConditionalBytes::NotModified`] on HTTP `304`.
+pub fn get_bounded_conditional(
+    url: &str,
+    limit: u64,
+    if_none_match: Option<&str>,
+) -> Result<ConditionalBytes> {
     let take_limit = limit
         .checked_add(1)
         .ok_or_else(|| anyhow!("invalid download limit {limit}"))?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(take_limit)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {url}"))?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "{url} is larger than the {limit} byte limit"
-    );
-    Ok(bytes)
+    let mut tries = 0usize;
+    loop {
+        let response = match request_with_etag(url, None, if_none_match) {
+            Ok(r) => r,
+            Err(err) if is_retryable_call(&err) && tries < META_PAUSES.len() => {
+                let pause = META_PAUSES[tries];
+                tries += 1;
+                let msg = match err {
+                    CallError::Status(code, req_url) => {
+                        NetError::Status { url: req_url, code }.to_string()
+                    }
+                    CallError::Transport(e) | CallError::Refused(e) => format!("{e:#}"),
+                };
+                eprintln!("{}: {msg}; retrying in {pause} s", crate::program());
+                std::thread::sleep(Duration::from_secs(pause));
+                continue;
+            }
+            Err(CallError::Status(code, req_url)) => {
+                return Err(anyhow::Error::new(NetError::Status { url: req_url, code }));
+            }
+            Err(CallError::Transport(err) | CallError::Refused(err)) => return Err(err),
+        };
+        if response.status() == 304 && if_none_match.is_some() {
+            return Ok(ConditionalBytes::NotModified);
+        }
+        let etag = response.header("ETag").map(str::to_string);
+        let mut bytes = Vec::new();
+        match response
+            .into_reader()
+            .take(take_limit)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {url}"))
+        {
+            Ok(_) => {}
+            Err(err) if tries < META_PAUSES.len() => {
+                let pause = META_PAUSES[tries];
+                tries += 1;
+                eprintln!("{}: {err:#}; retrying in {pause} s", crate::program());
+                std::thread::sleep(Duration::from_secs(pause));
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+        ensure!(
+            bytes.len() as u64 <= limit,
+            "{url} is larger than the {limit} byte limit"
+        );
+        return Ok(ConditionalBytes::Ok { bytes, etag });
+    }
 }

@@ -201,7 +201,7 @@ pub(crate) fn release_state(cli: &Cli) -> Result<()> {
         return finish(
             cli,
             serde_json::json!({"schema_version": 1, "root": root, "os": null, "version": null,
-                "serial": null, "unfinished": [], "complete": true}),
+                "serial": null, "unfinished": [], "complete": true, "supports_base_prefix": true}),
             format!("{} records no system release.", root.display()),
         );
     };
@@ -228,7 +228,8 @@ pub(crate) fn release_state(cli: &Cli) -> Result<()> {
         cli,
         serde_json::json!({"schema_version": 1, "root": root, "os": installed.os,
             "version": installed.version, "serial": installed.serial,
-            "unfinished": state.unfinished, "complete": state.complete}),
+            "unfinished": state.unfinished, "complete": state.complete,
+            "supports_base_prefix": true}),
         text,
     )
 }
