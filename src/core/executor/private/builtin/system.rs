@@ -11,6 +11,7 @@ use crate::helpers::{acquire, confine};
 use crate::needs::PathKind;
 use crate::pins::Format;
 use anyhow::{Context, Result, bail};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,10 +33,22 @@ const NOT_OWNED: [&str; 12] = [
     "var/lock",
 ];
 
+/// The links at the top of every system made of RPM packages. Its `filesystem`
+/// package makes them, which no group carries, and some packages still name
+/// their files through them (`/lib64/libtirpc.so.3`).
+const RPM_LINKS: [(&str, &str); 4] = [
+    ("bin", "usr/bin"),
+    ("sbin", "usr/sbin"),
+    ("lib", "usr/lib"),
+    ("lib64", "usr/lib64"),
+];
+
 /// Section 2.6 step 2, for a recipe with `PACKAGES` and no `build`: every
 /// pinned package into the one output tree, natively, without running its
 /// scripts, in pin order: first the packages whose `var/` is not kept, then
 /// `var/` is deleted, then the packages whose `var/` is kept as state seeds.
+/// RPM packages unpack through [`RPM_LINKS`], as `rpm` itself does; the links
+/// belong to the base and leave the tree again.
 pub(crate) fn unpack_packages(
     declared: &Declared,
     fetched: &Fetched,
@@ -53,6 +66,14 @@ pub(crate) fn unpack_packages(
     // A fresh tree: what a restored earlier result left is not this run's.
     remove_any(tree)?;
     confine::mkdir_all(tree).with_context(|| format!("cannot create {}", tree.display()))?;
+    let links: &[(&str, &str)] = match format {
+        Format::Rpm => &RPM_LINKS,
+        Format::Apk => &[],
+    };
+    for (link, folder) in links {
+        confine::mkdir_all(&tree.join(folder))?;
+        confine::symlink(Path::new(folder), &tree.join(link))?;
+    }
     let total = fetched.packages.len() as u64;
     let mut done = 0u64;
     for kept in [false, true] {
@@ -85,6 +106,14 @@ pub(crate) fn unpack_packages(
         }
         if !kept {
             remove_any(&tree.join("var"))?;
+        }
+    }
+    for (link, folder) in links {
+        remove_any(&tree.join(link))?;
+        // No package put anything there: the group does not own the folder.
+        let folder = tree.join(folder);
+        if fs::read_dir(&folder)?.next().is_none() {
+            remove_any(&folder)?;
         }
     }
     output::progress_report(done, total, "packages");

@@ -494,7 +494,9 @@ no `build` function (every catalog group except `lib32`):
 1. Download every pin for this system, as sources (offline cache first).
 2. Unpack every package into the output tree, natively, without scripts, in
    pin order: first the packages whose `var/` is not kept, then delete
-   `var/`, then the packages whose `var/` is kept as state seeds.
+   `var/`, then the packages whose `var/` is kept as state seeds. What an RPM
+   has under `/bin`, `/sbin`, `/lib` or `/lib64` goes in the same folder under
+   `/usr`, where those links lead on the system.
 3. Place `FILES`.
 4. Call `configure(tree)` or `configure(tree, src)`.
 5. Finish the tree (section 2.8).

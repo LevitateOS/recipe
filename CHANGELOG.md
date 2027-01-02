@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A group with an RPM that has files under `/lib64`, `/lib`, `/bin` or `/sbin` installs. They go in the same folder under `/usr`; the change was refused before with "directory conflicts with an unowned path".
 - A download that failed on the way is tried again on new connections. After a redirect, as for a GitHub release file, the next attempt could be sent on an old connection that was dead too, and waited for its answer without a limit.
 
 ## [0.5.1] - 2026-12-28
